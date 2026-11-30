@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>LEASED_HOME</key>
+		<string>/Users/edo/.lx/p5</string>
+		<key>LEASED_MIN_RUNTIME</key>
+		<string>1</string>
+	</dict>
+	<key>Label</key>
+	<string>dev.lease.proof.p5</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/edo/.lx/p5/bin/leased</string>
+		<string>daemon</string>
+	</array>
+	<key>Sockets</key>
+	<dict>
+		<key>Listener</key>
+		<dict>
+			<key>SockPathMode</key>
+			<integer>384</integer>
+			<key>SockPathName</key>
+			<string>/Users/edo/.lx/p5/d.sock</string>
+		</dict>
+	</dict>
+	<key>StandardErrorPath</key>
+	<string>/Users/edo/.lx/p5/stderr.log</string>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+</dict>
+</plist>

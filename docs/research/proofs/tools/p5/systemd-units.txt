@@ -1,0 +1,12 @@
+[Socket]
+TriggerLimitIntervalSec=0
+ListenStream=%h/.lx/p5/d.sock
+SocketMode=0600
+[Install]
+WantedBy=sockets.target
+---
+[Unit]
+StartLimitIntervalSec=0
+[Service]
+ExecStart=%h/.lx/p5/bin/leased daemon
+Environment=LEASED_HOME=%h/.lx/p5 LEASED_SCOPE=1 LEASED_MIN_RUNTIME=0

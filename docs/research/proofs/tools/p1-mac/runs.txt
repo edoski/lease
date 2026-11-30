@@ -1,0 +1,15 @@
+rep=1 load1=7.15 mode=all members=31 ports=10 calls=1000 p50=0.117ms p99=0.140ms max=0.436ms errors=0 sockets_per_call=70
+rep=1 load1=7.15 mode=one members=31 ports=10 calls=1000 p50=0.021ms p99=0.071ms max=0.097ms errors=0 sockets_per_call=17
+rep=1 load1=7.15 mode=worst members=31 ports=10 calls=1000 p50=0.116ms p99=0.134ms max=0.246ms errors=0 sockets_per_call=70
+rep=2 load1=7.15 mode=all members=31 ports=10 calls=1000 p50=0.117ms p99=0.178ms max=0.377ms errors=0 sockets_per_call=70
+rep=2 load1=7.15 mode=one members=31 ports=10 calls=1000 p50=0.021ms p99=0.073ms max=0.116ms errors=0 sockets_per_call=17
+rep=2 load1=7.15 mode=worst members=31 ports=10 calls=1000 p50=0.117ms p99=0.252ms max=1.779ms errors=0 sockets_per_call=70
+rep=3 load1=7.15 mode=all members=31 ports=10 calls=1000 p50=0.119ms p99=0.639ms max=7.453ms errors=0 sockets_per_call=70
+rep=3 load1=7.15 mode=one members=31 ports=10 calls=1000 p50=0.022ms p99=0.069ms max=0.109ms errors=0 sockets_per_call=17
+rep=3 load1=7.15 mode=worst members=31 ports=10 calls=1000 p50=0.115ms p99=0.181ms max=0.542ms errors=0 sockets_per_call=70
+rep=4 load1=7.15 mode=all members=31 ports=10 calls=1000 p50=0.117ms p99=0.164ms max=0.319ms errors=0 sockets_per_call=70
+rep=4 load1=7.15 mode=one members=31 ports=10 calls=1000 p50=0.022ms p99=0.071ms max=0.098ms errors=0 sockets_per_call=17
+rep=4 load1=7.15 mode=worst members=31 ports=10 calls=1000 p50=0.115ms p99=0.137ms max=0.338ms errors=0 sockets_per_call=70
+rep=5 load1=7.15 mode=all members=31 ports=10 calls=1000 p50=0.116ms p99=0.139ms max=0.413ms errors=0 sockets_per_call=70
+rep=5 load1=7.15 mode=one members=31 ports=10 calls=1000 p50=0.021ms p99=0.071ms max=0.136ms errors=0 sockets_per_call=17
+rep=5 load1=7.15 mode=worst members=31 ports=10 calls=1000 p50=0.115ms p99=0.169ms max=0.229ms errors=0 sockets_per_call=70

@@ -1,0 +1,92 @@
+{
+ "version": "postgres (PostgreSQL) 17.12 (Ubuntu 17.12-1.pgdg26.04+1)",
+ "datadir_inode": 527357,
+ "datadir_inode_hex": "0x80bfd",
+ "postmaster.pid": [
+  "25695",
+  "/home/edo.guest/.lx/p2/l/d",
+  "1796060490",
+  "20517",
+  "/home/edo.guest/.lx/p2/l/s",
+  "",
+  "   527357         9",
+  "ready   "
+ ],
+ "created_by_start": [
+  [
+   "m",
+   "9",
+   "0x00080bfd"
+  ]
+ ],
+ "children_exit_after_kill_s": 0.05,
+ "left_after_SIGKILL": [
+  [
+   "m",
+   "9",
+   "0x00080bfd"
+  ]
+ ],
+ "left_detail": [
+  "0x00080bfd 9          edo        600        56         0                       "
+ ],
+ "postmaster.pid_after_kill_exists": true,
+ "restart_reused_or_removed": {
+  "old_still_present": [],
+  "new": [
+   [
+    "m",
+    "10",
+    "0x00080bfd"
+   ]
+  ]
+ },
+ "after_restart_and_fast_stop_left": [],
+ "fast_shutdown_runs": [
+  {
+   "run": 1,
+   "clients": "22",
+   "load1": 0.6,
+   "INT_to_exit_s": 0.177,
+   "pid_gone": true,
+   "ipc_left": [],
+   "pidfile_left": false
+  },
+  {
+   "run": 2,
+   "clients": "22",
+   "load1": 0.6,
+   "INT_to_exit_s": 0.228,
+   "pid_gone": true,
+   "ipc_left": [],
+   "pidfile_left": false
+  },
+  {
+   "run": 3,
+   "clients": "22",
+   "load1": 0.8,
+   "INT_to_exit_s": 0.147,
+   "pid_gone": true,
+   "ipc_left": [],
+   "pidfile_left": false
+  },
+  {
+   "run": 4,
+   "clients": "22",
+   "load1": 0.7,
+   "INT_to_exit_s": 0.193,
+   "pid_gone": true,
+   "ipc_left": [],
+   "pidfile_left": false
+  },
+  {
+   "run": 5,
+   "clients": "22",
+   "load1": 0.6,
+   "INT_to_exit_s": 0.176,
+   "pid_gone": true,
+   "ipc_left": [],
+   "pidfile_left": false
+  }
+ ]
+}

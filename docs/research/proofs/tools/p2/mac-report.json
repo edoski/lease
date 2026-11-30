@@ -1,0 +1,197 @@
+{
+ "version": "postgres (PostgreSQL) 17.11 (Homebrew)",
+ "datadir_inode": 1070651978,
+ "datadir_inode_hex": "0x3fd0da4a",
+ "postmaster.pid": [
+  "26486",
+  "/Users/edo/.lx/p2/m/d",
+  "1796060395",
+  "20517",
+  "/Users/edo/.lx/p2/m/s",
+  "",
+  "1070651978 131923973",
+  "ready   "
+ ],
+ "created_by_start": [
+  [
+   "m",
+   "131923973",
+   "0x3fd0da4a"
+  ],
+  [
+   "s",
+   "113836149",
+   "0x3fd0da51"
+  ],
+  [
+   "s",
+   "114163828",
+   "0x3fd0da50"
+  ],
+  [
+   "s",
+   "119275635",
+   "0x3fd0da4f"
+  ],
+  [
+   "s",
+   "121634927",
+   "0x3fd0da4b"
+  ],
+  [
+   "s",
+   "122552434",
+   "0x3fd0da4e"
+  ],
+  [
+   "s",
+   "125304944",
+   "0x3fd0da4c"
+  ],
+  [
+   "s",
+   "125304945",
+   "0x3fd0da4d"
+  ]
+ ],
+ "children_exit_after_kill_s": 0.06,
+ "left_after_SIGKILL": [
+  [
+   "m",
+   "131923973",
+   "0x3fd0da4a"
+  ],
+  [
+   "s",
+   "113836149",
+   "0x3fd0da51"
+  ],
+  [
+   "s",
+   "114163828",
+   "0x3fd0da50"
+  ],
+  [
+   "s",
+   "119275635",
+   "0x3fd0da4f"
+  ],
+  [
+   "s",
+   "121634927",
+   "0x3fd0da4b"
+  ],
+  [
+   "s",
+   "122552434",
+   "0x3fd0da4e"
+  ],
+  [
+   "s",
+   "125304944",
+   "0x3fd0da4c"
+  ],
+  [
+   "s",
+   "125304945",
+   "0x3fd0da4d"
+  ]
+ ],
+ "left_detail": [
+  "m 131923973 0x3fd0da4a --rw-------      edo    staff      0"
+ ],
+ "postmaster.pid_after_kill_exists": true,
+ "restart_reused_or_removed": {
+  "old_still_present": [],
+  "new": [
+   [
+    "m",
+    "131989509",
+    "0x3fd0da4a"
+   ],
+   [
+    "s",
+    "113901685",
+    "0x3fd0da51"
+   ],
+   [
+    "s",
+    "114229364",
+    "0x3fd0da50"
+   ],
+   [
+    "s",
+    "119341171",
+    "0x3fd0da4f"
+   ],
+   [
+    "s",
+    "121700463",
+    "0x3fd0da4b"
+   ],
+   [
+    "s",
+    "122617970",
+    "0x3fd0da4e"
+   ],
+   [
+    "s",
+    "125370480",
+    "0x3fd0da4c"
+   ],
+   [
+    "s",
+    "125370481",
+    "0x3fd0da4d"
+   ]
+  ]
+ },
+ "after_restart_and_fast_stop_left": [],
+ "fast_shutdown_runs": [
+  {
+   "run": 1,
+   "clients": "22",
+   "load1": 22.1,
+   "INT_to_exit_s": 0.136,
+   "pid_gone": true,
+   "ipc_left": [],
+   "pidfile_left": false
+  },
+  {
+   "run": 2,
+   "clients": "22",
+   "load1": 22.3,
+   "INT_to_exit_s": 0.139,
+   "pid_gone": true,
+   "ipc_left": [],
+   "pidfile_left": false
+  },
+  {
+   "run": 3,
+   "clients": "22",
+   "load1": 21.6,
+   "INT_to_exit_s": 0.123,
+   "pid_gone": true,
+   "ipc_left": [],
+   "pidfile_left": false
+  },
+  {
+   "run": 4,
+   "clients": "22",
+   "load1": 20.5,
+   "INT_to_exit_s": 0.142,
+   "pid_gone": true,
+   "ipc_left": [],
+   "pidfile_left": false
+  },
+  {
+   "run": 5,
+   "clients": "22",
+   "load1": 19.1,
+   "INT_to_exit_s": 0.133,
+   "pid_gone": true,
+   "ipc_left": [],
+   "pidfile_left": false
+  }
+ ]
+}

@@ -1,0 +1,21 @@
+base proc rep=1 p50=4.775ms p99=10.235ms max=33.411ms errors=0 sockets_per_call=70 table_rows_per_call=5105
+base diag rep=1 p50=0.268ms p99=1.033ms max=2.263ms errors=0 sockets_per_call=70 table_rows_per_call=15
+base proc rep=2 p50=4.737ms p99=12.379ms max=26.325ms errors=0 sockets_per_call=70 table_rows_per_call=5105
+base diag rep=2 p50=0.269ms p99=0.988ms max=2.945ms errors=0 sockets_per_call=70 table_rows_per_call=15
+base proc rep=3 p50=4.563ms p99=8.496ms max=12.271ms errors=0 sockets_per_call=70 table_rows_per_call=5105
+base diag rep=3 p50=0.263ms p99=0.469ms max=0.898ms errors=0 sockets_per_call=70 table_rows_per_call=15
+base proc rep=4 p50=4.593ms p99=8.942ms max=14.590ms errors=0 sockets_per_call=70 table_rows_per_call=5105
+base diag rep=4 p50=0.273ms p99=0.694ms max=1.624ms errors=0 sockets_per_call=70 table_rows_per_call=15
+base proc rep=5 p50=4.810ms p99=9.149ms max=24.962ms errors=0 sockets_per_call=70 table_rows_per_call=5105
+base diag rep=5 p50=0.269ms p99=0.608ms max=1.252ms errors=0 sockets_per_call=70 table_rows_per_call=15
+noise10k proc rep=1 p50=23.172ms p99=81.130ms max=107.713ms errors=0 sockets_per_call=70 table_rows_per_call=12389
+noise10k diag rep=1 p50=0.297ms p99=6.855ms max=15.695ms errors=0 sockets_per_call=70 table_rows_per_call=16
+noise10k proc rep=2 p50=19.690ms p99=60.719ms max=83.111ms errors=0 sockets_per_call=70 table_rows_per_call=10076
+noise10k diag rep=2 p50=0.299ms p99=1.914ms max=5.439ms errors=0 sockets_per_call=70 table_rows_per_call=16
+noise10k proc rep=3 p50=16.884ms p99=26.718ms max=36.906ms errors=0 sockets_per_call=70 table_rows_per_call=10076
+noise10k diag rep=3 p50=0.294ms p99=0.968ms max=7.684ms errors=0 sockets_per_call=70 table_rows_per_call=16
+noise10k proc rep=4 p50=16.874ms p99=65.288ms max=130.058ms errors=0 sockets_per_call=70 table_rows_per_call=10076
+noise10k diag rep=4 p50=0.326ms p99=10.697ms max=42.000ms errors=0 sockets_per_call=70 table_rows_per_call=16
+noise10k proc rep=5 p50=29.455ms p99=100.903ms max=161.215ms errors=0 sockets_per_call=70 table_rows_per_call=10076
+noise10k diag rep=5 p50=0.335ms p99=8.786ms max=62.352ms errors=0 sockets_per_call=70 table_rows_per_call=16
+left: 0
