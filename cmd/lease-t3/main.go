@@ -4,16 +4,23 @@
 //	lease-t3 [--db PATH]                    serve lease-owner/1 on stdin and stdout (the daemon runs this)
 //	lease-t3 [--db PATH] phase OWNER…       print each owner's phase and why, one line each
 //	lease-t3 [--db PATH] ancestors OWNER    print the owner's ancestors, parent first
+//	lease-t3 hook stamp                     Claude Code PreToolUse hook: the stamper
+//	lease-t3 hook kill-guard                Claude Code PreToolUse hook: the kill guard
 //
 // The database defaults to $T3CODE_HOME/userdata/statev2.sqlite (~/.t3).
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"time"
 
 	"github.com/edoski/lease/owner"
 	"github.com/edoski/lease/t3"
@@ -22,7 +29,7 @@ import (
 func main() {
 	db := flag.String("db", t3.DefaultDB(), "T3's state database")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: lease-t3 [--db PATH] [phase OWNER… | ancestors OWNER]")
+		fmt.Fprintln(os.Stderr, "usage: lease-t3 [--db PATH] [phase OWNER… | ancestors OWNER | hook stamp | hook kill-guard]")
 	}
 	flag.Parse()
 	args := flag.Args()
@@ -45,6 +52,11 @@ func main() {
 		for _, a := range anc {
 			fmt.Println(a)
 		}
+	case "hook":
+		if len(args) != 2 {
+			usage()
+		}
+		hook(args[1])
 	default:
 		usage()
 	}
@@ -61,6 +73,45 @@ func serve(db string) {
 		}
 	}()
 	check(conn.Serve(os.Stdin, src))
+}
+
+// hook runs one Claude Code PreToolUse hook. A hook never blocks a call
+// through its own failure: on any error it prints nothing and exits 0.
+func hook(name string) {
+	b, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return
+	}
+	var in t3.HookInput
+	if json.Unmarshal(b, &in) != nil {
+		return
+	}
+	thread := os.Getenv("T3CODE_THREAD_ID")
+	var out t3.HookOutput
+	switch name {
+	case "stamp":
+		out = t3.Stamp(in, thread)
+	case "kill-guard":
+		caller := os.Getenv("LEASE_OWNER")
+		if thread != "" {
+			caller = t3.Owner{Thread: thread, Agent: in.AgentID}.String()
+		}
+		out = t3.KillGuard(in, caller, run)
+	default:
+		usage()
+	}
+	os.Stdout.Write(out.JSON())
+}
+
+// run runs a read-only resolver with a two-second bound.
+func run(name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	err := cmd.Run()
+	return out.String(), err
 }
 
 func open(db string) *t3.Reader {
