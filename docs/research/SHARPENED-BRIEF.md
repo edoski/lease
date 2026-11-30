@@ -36,3 +36,14 @@ Find the long-term ideal architecture for `lease`, designed from first principle
 ## Output
 
 One markdown file per lane, `lane-<letter>-<name>.md`, in the folder above. End with a section `## For the architects`: the 5 to 10 facts or constraints the design must respect, each one line. Reply in 25 lines or fewer: path, top findings, open questions for Edo.
+
+## Edo's later rulings (30 Nov, binding)
+
+- **Clean break, no legacy.** `lease` carries no legacy shims and no backwards compatibility with v1, with earlier designs or with old repo tooling, wherever the change is safe and touches only Edo's developer work. It must never touch Amoreg's clients or production.
+- **Every lifecycle hook is generic.** Any per-project behaviour, such as a graceful stop before a kill, a resume or a readiness check, is declared in the project's recipe through the generic adapter interface. The core never contains eve-, gtm- or Amoreg-specific logic.
+- **On demand, the boat.dev philosophy.** Start each resource only when an agent actually needs it and stop it when none does, shared resources included (the Docker VM, Postgres toolchains, templates). Do not literally give each lease its own VM.
+- **No machine-wide memory-cap logic** unless proven necessary.
+- **The core is written in Go.** The GitHub repo is `edoski/lease` (private); the local checkout is `~/dev/lease`, which is also a T3 project.
+- **Postgres comes only from each machine's own packages,** with pgvector (Homebrew 17 on the Mac, apt 17 on OVH). Never built from source, and never in Docker for eve's test databases. CI stays on 16 for now; aligning it with production is a later eve cleanup.
+- **Full handover, coupled the right way round.** eve's and gtm's sandboxes stop managing resources themselves and use `lease`'s core primitives as thin clients, coupled as minimally and cleanly as possible. None of their code enters `lease`; the core stays project-agnostic.
+- **Production changes need a clean fit.** Academy, Railway and production changes are approved only if they fit cleanly and orthodoxly into the existing setup and reduce cost or problems, or at least leave everything unchanged. Default: `lease` does not run in production. The practice host keeps the minimal mechanism it runs today, separated from the dev sandbox. The cloud fixer may run `lease` once proven.

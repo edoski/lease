@@ -1,0 +1,42 @@
+# amoreg-gtm/lease.toml: how lease runs gtm's sandbox on an agent machine.
+lease = 1
+
+# gtm's sandbox CLI, unchanged. Its root is <state home>/iris-sandbox/<checkout hash>,
+# so a private state home gives each lease its own sandbox in one checkout.
+[recipe.sandbox]
+summary = "gtm sandbox: server; API, web or dev on request"
+args = "pass"
+dirs = ["home"]
+socket_tail = 40
+env = { XDG_STATE_HOME = "${dir.home}", IRIS_SEED_CACHE = "${home}/.local/state/iris-sandbox/seed-cache" }
+export = { SERVER = "${out.url}", API = "${out.api_url}", WEB = "${out.web_url}" }
+
+[[recipe.sandbox.step]]
+job = "up"
+run = ["pnpm", "-s", "sandbox", "up", "--no-open", "${args}", "--json"]
+leaves = true
+output = "json"
+stop = ["pnpm", "-s", "sandbox", "stop"]
+
+# WorkOS redirects only to localhost:5173, so one such sandbox runs per machine.
+[recipe.workos]
+summary = "gtm sandbox signed in through WorkOS on port 5173"
+args = "pass"
+dirs = ["home"]
+ports = { workos = { fixed = 5173 } }
+socket_tail = 40
+env = { XDG_STATE_HOME = "${dir.home}", IRIS_SEED_CACHE = "${home}/.local/state/iris-sandbox/seed-cache" }
+export = { WEB = "${out.web_url}", API = "${out.api_url}" }
+
+[[recipe.workos.step]]
+job = "up"
+run = ["pnpm", "-s", "sandbox", "up", "--web", "--workos-env", "--no-open", "${args}", "--json"]
+leaves = true
+output = "json"
+stop = ["pnpm", "-s", "sandbox", "stop"]
+
+# The throwaway LinkedIn database that `pnpm verify` checks, on CI's PostgreSQL 18.
+[recipe.gate-db]
+summary = "gtm release-gate database"
+needs = { pg = { use = "pg", major = "18", user = "iris", databases = ["iris_local"], comment = "iris-local-throwaway" } }
+export = { LINKEDIN_DATABASE_URL = "${need.pg.url.iris_local}", LINKEDIN_DB_ENV = "local" }

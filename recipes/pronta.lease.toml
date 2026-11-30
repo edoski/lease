@@ -1,0 +1,31 @@
+# ~/dev/pronta/lease.toml (Next.js 16, PostgreSQL 17, Drizzle, Playwright).
+# pronta already reads every value below from its environment: no code change.
+lease = 1
+
+[recipe.db]
+summary = "PostgreSQL 17 with pronta's three databases, migrated"
+needs = { pg = { use = "pg", major = "17", user = "pronta", databases = ["pronta", "pronta_test", "pronta_e2e"], template = { db = "pronta", run = ["pnpm", "db:migrate"], inputs = ["drizzle/**", "drizzle.config.ts"], env = { DATABASE_URL = "${url}" } } } }
+export = { DATABASE_URL = "${need.pg.url.pronta}", TEST_DATABASE_URL = "${need.pg.url.pronta_test}", E2E_DATABASE_URL = "${need.pg.url.pronta_e2e}" }
+
+[recipe.dev]
+summary = "pronta's dev server on its own database"
+needs = { db = { recipe = "db" } }
+ports = ["web"]
+dirs = ["storage"]
+env = { DATABASE_URL = "${need.db.DATABASE_URL}", APP_URL = "http://127.0.0.1:${port.web}", STORAGE_DRIVER = "local", STORAGE_DIR = "${dir.storage}", BETTER_AUTH_SECRET = "local-only-better-auth-secret-0123456789abcdef", SECRETS_KEY = "bG9jYWwtb25seS1zZWNyZXRzLWtleS0zMi1ieXRlcyE=", CRON_SECRET = "local-only-cron-secret-0123456789abcdef", MESSAGING_PROVIDER = "log" }
+export = { WEB = "http://127.0.0.1:${port.web}" }
+
+[[recipe.dev.step]]
+proc = "next"
+run = ["pnpm", "exec", "next", "dev", "-p", "${port.web}", "-H", "127.0.0.1"]
+ready = "http:web/api/health"
+
+# pronta's S3 storage path against MinIO, the image its docker-compose.yml runs.
+[recipe.s3]
+summary = "MinIO with pronta's private bucket"
+needs = { minio = { use = "container", image = "cgr.dev/chainguard/minio:latest", cmd = ["server", "/data"], ports = { api = 9000 }, data = "/data", env = { MINIO_ROOT_USER = "pronta", MINIO_ROOT_PASSWORD = "pronta-minio-secret" }, ready = "http:api/minio/health/ready" } }
+export = { STORAGE_DRIVER = "s3", S3_ENDPOINT = "http://${need.minio.addr.api}", S3_REGION = "us-east-1", S3_BUCKET = "pronta", S3_ACCESS_KEY_ID = "pronta", S3_SECRET_ACCESS_KEY = "pronta-minio-secret", S3_FORCE_PATH_STYLE = "true" }
+
+[[recipe.s3.step]]
+job = "bucket"   # once per lease; the bucket lives in the lease's data folder
+run = ["curl", "-fsS", "-X", "PUT", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "pronta:pronta-minio-secret", "http://${need.minio.addr.api}/pronta"]

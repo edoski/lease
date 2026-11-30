@@ -1,0 +1,29 @@
+# A stock Rails 8 app with PostgreSQL, Redis and Sidekiq. Nothing in lease was written for it.
+lease = 1
+
+[recipe.db]
+summary = "PostgreSQL 17 with the app's schema and seeds loaded"
+needs = { pg = { use = "pg", major = "17", databases = ["app_development", "app_test"], template = { db = "app_development", run = ["bin/rails", "db:prepare"], inputs = ["db/schema.rb", "db/migrate/**", "db/seeds.rb"], env = { DATABASE_URL = "${url}" } } } }
+export = { DATABASE_URL = "${need.pg.url.app_development}", TEST_DATABASE_URL = "${need.pg.url.app_test}" }
+
+[recipe.dev]
+summary = "puma, sidekiq and redis on the app's database"
+needs = { db = { recipe = "db" } }
+ports = ["web", "redis"]
+dirs = ["redis"]
+env = { DATABASE_URL = "${need.db.DATABASE_URL}", REDIS_URL = "redis://127.0.0.1:${port.redis}/0", RAILS_ENV = "development" }
+export = { WEB = "http://127.0.0.1:${port.web}" }
+
+[[recipe.dev.step]]
+proc = "redis"
+run = ["redis-server", "--port", "${port.redis}", "--bind", "127.0.0.1", "--dir", "${dir.redis}"]
+ready = "tcp:redis"
+
+[[recipe.dev.step]]
+proc = "web"   # -P: puma's default tmp/pids/server.pid would collide across leases in one checkout
+run = ["bin/rails", "server", "-b", "127.0.0.1", "-p", "${port.web}", "-P", "${dir.scratch}/server.pid"]
+ready = "http:web/up"
+
+[[recipe.dev.step]]
+proc = "sidekiq"
+run = ["bundle", "exec", "sidekiq"]
