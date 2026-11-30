@@ -113,9 +113,8 @@ func TestKillGuard(t *testing.T) {
 			"pgrep node":                       "600\n700\n",
 			"sh -c lsof -ti:5173":              "600\n",
 			"sh -c lsof -ti :3000 2>/dev/null": "500\n",
-			"sh -c ps aux | grep vite | awk '{print $2}'": "600\n",
-			"pgrep -g 4400": "4400\n4401\n",
-			"ps -A -o pid=": "1\n500\n600\n700\n",
+			"pgrep -g 4400":                    "4400\n4401\n",
+			"ps -A -o pid=":                    "1\n500\n600\n700\n",
 		},
 		leased: map[int][2]string{
 			500:  {"web-aaaaa", me},
@@ -124,6 +123,7 @@ func TestKillGuard(t *testing.T) {
 			4401: {"app-ddddd", "t3:thread/mcp:launch:other"},
 		},
 	}
+	w.out["sh -c ps aux | grep vite | awk '{print $2}'"] = "600\n"
 	for _, c := range []struct {
 		cmd     string
 		refused bool
