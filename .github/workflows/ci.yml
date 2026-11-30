@@ -1,0 +1,26 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l core dst scripts)"
+      - name: vet
+        run: go vet ./core/... ./dst/... ./scripts/...
+      - name: go-sumtype (every sealed interface's switches exhaustive)
+        run: go tool go-sumtype ./core/ ./dst/
+      - name: core tests and 10,000 simulation seeds
+        run: go test ./core/... ./dst/... -count=1 -timeout 30m -v
+      - name: each guard of I1 to I16 removed fails a seed
+        run: go run ./scripts/guards
