@@ -232,7 +232,12 @@ func deepCopy(m map[string]any) map[string]any {
 	return out
 }
 
+// writeAtomic replaces the file a symlinked config points at, never the
+// link, and syncs the new file before the rename.
 func writeAtomic(path string, b []byte) error {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
 	mode := os.FileMode(0o644)
 	if fi, err := os.Stat(path); err == nil {
 		mode = fi.Mode().Perm()
@@ -250,6 +255,10 @@ func writeAtomic(path string, b []byte) error {
 		return err
 	}
 	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		return err
 	}

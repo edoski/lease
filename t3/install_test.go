@@ -3,6 +3,7 @@ package t3
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -100,5 +101,25 @@ func TestInstallRefusesOddLayouts(t *testing.T) {
 		if b, _ := os.ReadFile(path); string(b) != before {
 			t.Errorf("changed %q to %q", before, b)
 		}
+	}
+}
+
+// A symlinked config keeps its link; the file it points at is edited.
+func TestInstallThroughSymlink(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.toml")
+	link := filepath.Join(dir, "config.toml")
+	os.WriteFile(real, []byte("[owner]\nfrom = [\"$LEASE_OWNER\"]\n"), 0o644)
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(link); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("the link was replaced by a file")
+	}
+	if b, _ := os.ReadFile(real); !strings.Contains(string(b), OwnerEntry) {
+		t.Fatalf("the target was not edited: %s", b)
 	}
 }
