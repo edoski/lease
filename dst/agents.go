@@ -1,0 +1,571 @@
+package dst
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/edoski/lease/core"
+)
+
+// ---------- owner sources ----------
+
+type owner struct {
+	uri    core.OwnerURI
+	active bool
+	cache  *core.Answer
+}
+
+func (s *Sim) addOwner(name string) core.OwnerURI {
+	u, err := core.ParseOwner("t3:thread/" + name)
+	if err != nil {
+		panic(err)
+	}
+	s.owners[u] = &owner{uri: u, active: true}
+	return u
+}
+
+func (s *Sim) ownerList() []core.OwnerURI {
+	var out []core.OwnerURI
+	for u := range s.owners {
+		out = append(out, u)
+	}
+	slices.SortFunc(out, func(a, b core.OwnerURI) int { return strings.Compare(a.String(), b.String()) })
+	return out
+}
+
+// ask is the owner source: it reads each owner's durable phase, with the
+// faults a real source shows: unknown answers, a dead source, a misread that
+// corrects itself, and stale cached answers when not asked fresh.
+func (s *Sim) ask(a core.AskOwners) {
+	s.o.asked(a)
+	s.at(s.dur(1, 20), true, func() {
+		got := map[core.OwnerURI]core.Answer{}
+		truth := map[core.OwnerURI]bool{}
+		for _, u := range a.Owners {
+			ow := s.owners[u]
+			if ow == nil {
+				continue
+			}
+			truth[u] = ow.active
+			if s.sourceDead {
+				continue
+			}
+			ans := core.Answer{Phase: phase(ow.active), Known: true, Fresh: a.Fresh, Why: "thread"}
+			switch {
+			case s.cfg.Faults && s.rng.IntN(20) == 0:
+				ans = core.Answer{Why: "schema not pinned"}
+			case !a.Outside && s.now < s.misreadUntil:
+				ans.Phase = core.Ended // a misread of the durable record
+			case s.cfg.Faults && !a.Fresh && ow.cache != nil && s.rng.IntN(3) == 0:
+				ans = *ow.cache
+				ans.Fresh = false
+			default:
+				c := ans
+				ow.cache = &c
+			}
+			got[u] = ans
+		}
+		s.o.answered(a, truth, got)
+		s.deliver(core.Answers{Batch: a.Batch, Got: got})
+	})
+}
+
+func phase(active bool) core.Phase {
+	if active {
+		return core.Active
+	}
+	return core.Ended
+}
+
+// ---------- requests ----------
+
+type req struct {
+	id      core.ReqID
+	onReply func(core.Reply)
+	retry   func()
+	kind    string
+}
+
+// request sends one CLI request, waits for its reply up to max, and retries
+// once the daemon is back if it crashed meanwhile.
+func (s *Sim) request(kind string, max core.Instant, build func(core.ReqID) core.Input, onReply func(core.Reply)) {
+	s.nextReq++
+	id := s.nextReq
+	r := &req{id: id, onReply: onReply, kind: kind}
+	r.retry = func() { s.request(kind, max, build, onReply) }
+	s.reqs[id] = r
+	if s.st == nil {
+		return
+	}
+	s.deliver(build(id))
+	if _, pending := s.reqs[id]; !pending {
+		return
+	}
+	s.at(max, false, func() {
+		if _, pending := s.reqs[id]; !pending || s.st == nil {
+			return
+		}
+		s.deliver(core.Expired{Req: id})
+		if _, pending := s.reqs[id]; pending {
+			s.violate("I12", "request %d (%s) got no reply at its --max", id, kind)
+		}
+	})
+}
+
+func (s *Sim) replied(rep core.Reply) {
+	r := s.reqs[rep.Req]
+	if r == nil {
+		return
+	}
+	delete(s.reqs, rep.Req)
+	s.o.reply(rep, r)
+	if r.onReply != nil {
+		r.onReply(rep)
+	}
+}
+
+// ---------- recipes ----------
+
+func (s *Sim) key() core.Key {
+	const b32 = "abcdefghijklmnopqrstuvwxyz234567"
+	var k [5]byte
+	for i := range k {
+		k[i] = b32[s.rng.IntN(32)]
+	}
+	return core.Key(k[:])
+}
+
+func (s *Sim) freeze(name string, params map[string]string, args []string) (core.FrozenPlan, string, error) {
+	in := core.FreezeInput{
+		Name: name, Params: params, Args: args, PATH: "/usr/bin:/bin", Resolve: map[string]core.AbsPath{},
+		Checkout: "/src/app", Home: "/Users/edo", Layout: core.Layout{Root: root, SocketLimit: 100},
+	}
+	for _, p := range s.file.Programs(name) {
+		if p != "missing-tool" {
+			in.Resolve[p] = core.AbsPath("/usr/bin/" + p)
+		}
+	}
+	return s.file.Freeze(in)
+}
+
+// genRecipes writes a lease.toml for this seed. Step names carry their
+// behaviour: hang* never readies, bad* exits 1.
+func (s *Sim) genRecipes() string {
+	var b strings.Builder
+	b.WriteString("lease = 1\n")
+	n := 2 + s.rng.IntN(3)
+	for i := range n {
+		name := fmt.Sprintf("r%d", i)
+		fmt.Fprintf(&b, "\n[recipe.%s]\nsummary = \"generated\"\nargs = \"pass\"\n", name)
+		dirs := []string{"home"}
+		if s.cfg.Faults && s.rng.IntN(25) == 0 {
+			dirs = append(dirs, "../escape")
+		}
+		fmt.Fprintf(&b, "dirs = [%s]\n", quoteAll(dirs))
+		if s.rng.IntN(12) == 0 {
+			b.WriteString("ports = { p1 = { fixed = 5173 } }\n")
+		} else {
+			b.WriteString("ports = [\"p1\", \"p2\"]\n")
+		}
+		tail := 10 + s.rng.IntN(50)
+		if s.cfg.Faults && s.rng.IntN(25) == 0 {
+			tail = 80
+		}
+		fmt.Fprintf(&b, "socket_tail = %d\n", tail)
+		if s.cfg.Faults && s.rng.IntN(8) == 0 {
+			b.WriteString("env = { X = \"1\", TMPDIR = \"/tmp/runtime\" }\n")
+		} else {
+			b.WriteString("env = { X = \"1\" }\n")
+		}
+		var needs []string
+		if i > 0 && s.rng.IntN(3) == 0 {
+			needs = append(needs, "db = { recipe = \"r0\" }")
+		}
+		if s.rng.IntN(4) == 0 {
+			needs = append(needs, "pg = { use = \"pg\", major = \"17\" }")
+		}
+		if s.rng.IntN(6) == 0 {
+			needs = append(needs, "s3 = { use = \"container\", image = \"x\" }")
+		}
+		if len(needs) > 0 {
+			fmt.Fprintf(&b, "needs = { %s }\n", strings.Join(needs, ", "))
+		}
+		exports := []string{"WEB = \"http://127.0.0.1:${port.p1}\""}
+		launcher := s.rng.IntN(3) == 0
+		if launcher {
+			exports = append(exports, "UP = \"${out.url}\"")
+		}
+		fmt.Fprintf(&b, "export = { %s }\n", strings.Join(exports, ", "))
+		if s.rng.IntN(3) == 0 {
+			job := "migrate"
+			if s.cfg.Faults && s.rng.IntN(10) == 0 {
+				job = "bad-migrate"
+			}
+			fmt.Fprintf(&b, "\n[[recipe.%s.step]]\njob = %q\nrun = [\"migrate\"]\ninputs = [\"db/**\"]\n", name, job)
+		}
+		if launcher {
+			conv := s.rng.IntN(2) == 0
+			fmt.Fprintf(&b, "\n[[recipe.%s.step]]\njob = \"up\"\nrun = [\"launch\", \"--port\", \"${port.p2}\", \"${args}\"]\nleaves = true\nconverges = %v\noutput = \"json\"\nstop = [\"launch\", \"stop\"]\n", name, conv)
+		}
+		web := "web"
+		within := 0
+		switch {
+		case s.cfg.Faults && s.rng.IntN(15) == 0:
+			web, within = "hang-web", []int{0, 30, 5000}[s.rng.IntN(3)]
+		case s.rng.IntN(3) == 0:
+			within = 30
+		}
+		tool := "server"
+		if s.cfg.Faults && s.rng.IntN(30) == 0 {
+			tool = "missing-tool"
+		}
+		fmt.Fprintf(&b, "\n[[recipe.%s.step]]\nproc = %q\nrun = [%q, \"--port\", \"${port.p1}\"]\nready = \"tcp:p1\"\nstop = [\"server\", \"drain\"]\n", name, web, tool)
+		if within > 0 {
+			fmt.Fprintf(&b, "ready_within = %d\n", within)
+		}
+		if s.rng.IntN(2) == 0 {
+			fmt.Fprintf(&b, "\n[[recipe.%s.step]]\nproc = \"worker\"\nrun = [\"worker\"]\n", name)
+		}
+	}
+	return b.String()
+}
+
+func quoteAll(ss []string) string {
+	var q []string
+	for _, x := range ss {
+		q = append(q, fmt.Sprintf("%q", x))
+	}
+	return strings.Join(q, ", ")
+}
+
+// declaredWithin is the bound the recipe declares for a step, by name (I16).
+func declaredWithin(step string, src string) core.Seconds {
+	if strings.HasPrefix(step, "hang") {
+		for _, w := range []string{"5000", "30"} {
+			if strings.Contains(src, "proc = \""+step+"\"") && strings.Contains(src, "ready_within = "+w) {
+				return min(core.Seconds(atoi(w)), core.MaxReadyWithin)
+			}
+		}
+	}
+	return core.DefaultReadyWithin
+}
+
+func atoi(s string) int {
+	n := 0
+	for _, c := range s {
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
+// ---------- agents ----------
+
+// cli is one `lease run` or `lease exec` CLI process.
+type cli struct {
+	id    core.CallID
+	proc  *wproc
+	owner core.OwnerURI
+	cmd   *wproc
+	quiet bool
+}
+
+func (s *Sim) recipeNames() []string { return sortedKeys(s.file.Recipes) }
+
+func (s *Sim) pickOwner(active bool) (core.OwnerURI, bool) {
+	var cands []core.OwnerURI
+	for _, u := range s.ownerList() {
+		if s.owners[u].active == active {
+			cands = append(cands, u)
+		}
+	}
+	if len(cands) == 0 {
+		return core.OwnerURI{}, false
+	}
+	return cands[s.rng.IntN(len(cands))], true
+}
+
+func (s *Sim) pickLease() *core.Lease {
+	if s.st == nil || len(s.st.Leases) == 0 {
+		return nil
+	}
+	ls := sortedLeases(s.st)
+	return ls[s.rng.IntN(len(ls))]
+}
+
+func (s *Sim) inputs() map[string]core.Hash {
+	return map[string]core.Hash{"migrate": core.Hash(fmt.Sprint(s.w.inputs["migrate"])), "bad-migrate": core.Hash(fmt.Sprint(s.w.inputs["bad-migrate"]))}
+}
+
+// get is `lease get <recipe>` by an owner, or inside a call.
+func (s *Sim) get(owner, caller core.OwnerURI, call core.CallID, name string, then func(core.Reply)) {
+	var args []string
+	if s.file.Recipes[name].Args && s.rng.IntN(4) == 0 {
+		args = []string{"--pg"}
+	}
+	plan, ident, err := s.freeze(name, nil, args)
+	if err != nil {
+		if then != nil {
+			then(core.Reply{Code: core.Refused, Line: err.Error()})
+		}
+		return
+	}
+	key := s.key()
+	inputs := s.inputs()
+	s.request("get", 100*sec, func(id core.ReqID) core.Input {
+		return core.Get{Req: id, Now: s.now, Owner: owner, Caller: caller, Call: call, Name: name, Ident: ident, Plan: plan, Asked: map[string]string{}, Key: key, Inputs: inputs}
+	}, then)
+}
+
+func (s *Sim) use(id core.LeaseID, caller core.OwnerURI, call core.CallID, then func(core.Reply)) {
+	inputs := s.inputs()
+	s.request("use", 100*sec, func(rid core.ReqID) core.Input {
+		return core.Use{Req: rid, Now: s.now, Caller: caller, Call: call, ID: id, Inputs: inputs}
+	}, then)
+}
+
+// run is `lease run [--quiet] <recipe|id> -- cmd`: a call whose CLI lives in
+// the agent's tree, its command marked by the call's TMPDIR.
+func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
+	tmp := "/tmp/agent/"
+	if parent != nil {
+		tmp = string(core.CallTmpDir(root, parent.id))
+	}
+	p := s.w.spawn(&wproc{tmpdir: tmp})
+	c := &cli{proc: p, owner: owner, quiet: parent == nil && s.rng.IntN(6) == 0}
+	c.id = core.CallID(fmt.Sprintf("%d@%d", p.pid, p.start))
+	p.call = c.id
+	s.calls[c.id] = c
+	call := core.Call{ID: c.id, CLI: s.w.handle(p), Owner: owner}
+	if parent != nil {
+		call.Admitted = parent.id
+	}
+	life := s.dur(10, 8000)
+	if s.cfg.Faults && s.rng.IntN(5) == 0 {
+		s.at(s.dur(1, 3000), false, func() { s.cliExit(c) }) // killed mid-call
+	}
+	maxWait := 100 * sec
+	if c.quiet {
+		maxWait = 3600 * sec
+	}
+	s.request("open", maxWait, func(id core.ReqID) core.Input {
+		return core.Open{Req: id, Now: s.now, Call: call, Quiet: c.quiet, Ports: []string{"E2E"}}
+	}, func(rep core.Reply) {
+		if rep.Code != core.OK || !p.alive {
+			s.cliExit(c)
+			return
+		}
+		body := func(core.Reply) {
+			if !p.alive {
+				return
+			}
+			c.cmd = s.w.spawn(&wproc{tmpdir: string(core.CallTmpDir(root, c.id)), call: c.id})
+			if c.quiet && s.rng.IntN(2) == 0 {
+				s.at(s.dur(1, 100), false, func() {
+					if p.alive {
+						s.runCall(owner, c) // work inside the quiet tree
+					}
+				})
+			}
+			s.at(life, false, func() { s.cliExit(c) })
+		}
+		names := s.recipeNames()
+		if l := s.pickLease(); l != nil && s.rng.IntN(3) == 0 {
+			s.use(l.ID, owner, c.id, body)
+			return
+		}
+		s.get(core.CallOwner(c.id), owner, c.id, names[s.rng.IntN(len(names))], body)
+	})
+}
+
+// exec is `lease exec <lease> -- cmd`.
+func (s *Sim) exec1(owner core.OwnerURI, id core.LeaseID) {
+	p := s.w.spawn(&wproc{tmpdir: "/tmp/agent/"})
+	c := &cli{proc: p, owner: owner}
+	c.id = core.CallID(fmt.Sprintf("%d@%d", p.pid, p.start))
+	p.call = c.id
+	s.calls[c.id] = c
+	call := core.Call{ID: c.id, CLI: s.w.handle(p), Owner: owner, Exec: id}
+	s.request("exec", 100*sec, func(rid core.ReqID) core.Input {
+		return core.Open{Req: rid, Now: s.now, Call: call}
+	}, func(rep core.Reply) {
+		if rep.Code != core.OK {
+			s.cliExit(c)
+			return
+		}
+		s.at(s.dur(10, 4000), false, func() { s.cliExit(c) })
+	})
+}
+
+// cliExit: the CLI process exits, however it dies; the daemon's watch ends
+// the call.
+func (s *Sim) cliExit(c *cli) {
+	if !c.proc.alive {
+		return
+	}
+	s.w.exit(c.proc)
+	s.at(s.dur(0, 3), true, func() { s.deliver(core.End{Call: c.id}) })
+}
+
+// ---------- the schedule ----------
+
+// tick is one agent or fault action, then the next tick.
+func (s *Sim) tick(left int) {
+	if left <= 0 || s.err != nil {
+		return
+	}
+	s.act()
+	s.at(s.dur(20, 1500), false, func() { s.tick(left - 1) })
+}
+
+func (s *Sim) act() {
+	if s.st == nil {
+		return
+	}
+	r := s.rng.IntN(100)
+	switch {
+	case r < 24:
+		if o, ok := s.pickOwner(true); ok {
+			names := s.recipeNames()
+			s.get(o, o, "", names[s.rng.IntN(len(names))], nil)
+		}
+	case r < 31:
+		if l := s.pickLease(); l != nil {
+			if o, ok := s.pickOwner(true); ok {
+				s.use(l.ID, o, "", nil)
+			}
+		}
+	case r < 35:
+		if l := s.pickLease(); l != nil {
+			s.request("stop", 100*sec, func(id core.ReqID) core.Input { return core.Stop{Req: id, Caller: l.Owner, ID: l.ID} }, nil)
+		}
+	case r < 38:
+		if l := s.pickLease(); l != nil {
+			s.request("rm", 100*sec, func(id core.ReqID) core.Input { return core.Rm{Req: id, Caller: l.Owner, ID: l.ID} }, nil)
+		}
+	case r < 52:
+		if o, ok := s.pickOwner(true); ok {
+			s.runCall(o, nil)
+		}
+	case r < 56:
+		if l := s.pickLease(); l != nil {
+			if o, ok := s.pickOwner(true); ok {
+				s.exec1(o, l.ID)
+			}
+		}
+	case r < 62:
+		s.client()
+	case r < 66:
+		s.deliver(core.Hint{})
+	case r < 71:
+		if o, ok := s.pickOwner(true); ok {
+			s.owners[o].active = false // the thread is settled
+		}
+	case r < 73:
+		if o, ok := s.pickOwner(false); ok {
+			s.owners[o].active = true // reopened
+		}
+	default:
+		if s.cfg.Faults {
+			s.fault()
+		}
+	}
+}
+
+func (s *Sim) client() {
+	l := s.pickLease()
+	if l == nil {
+		return
+	}
+	ms := s.w.members(l.ID, "")
+	peer, ok := core.Mark(nil), false
+	if len(ms) > 0 {
+		peer, ok = s.w.memberOf(ms[s.rng.IntN(len(ms))])
+	}
+	if s.cfg.Faults && s.rng.IntN(6) == 0 {
+		peer, ok = core.CallMark{ID: "1@1"}, true // a non-member, or a run command
+	}
+	if !ok {
+		return
+	}
+	name := fmt.Sprintf("svc%d", s.rng.IntN(3))
+	var m core.ClientMethod
+	switch s.rng.IntN(3) {
+	case 0:
+		exe := core.AbsPath("/usr/bin/svc")
+		if s.cfg.Faults && s.rng.IntN(5) == 0 {
+			exe = "svc"
+		}
+		m = core.ClientSpawn{Proc: core.Proc{Name: name, Exe: exe, Argv: []core.Word{core.Word(exe)}, StopSignal: "TERM"}}
+	case 1:
+		m = core.ClientPort{Name: "cp" + name}
+	default:
+		m = core.ClientRelease{Name: name}
+	}
+	s.request("client", 100*sec, func(id core.ReqID) core.Input {
+		return core.Client{Req: id, Now: s.now, Peer: peer, PeerOK: ok, Method: m}
+	}, nil)
+}
+
+func (s *Sim) fault() {
+	switch s.rng.IntN(11) {
+	case 0: // a member dies
+		if l := s.pickLease(); l != nil {
+			if ms := s.w.members(l.ID, ""); len(ms) > 0 {
+				p := ms[s.rng.IntN(len(ms))]
+				s.w.exit(p)
+				s.watchExit(p)
+			}
+		}
+	case 1: // a foreign listener takes a leased port that nothing serves
+		for _, p := range sortedPorts(s.st) {
+			if _, served := s.w.listen[p]; !served && s.st.Ports[p].Lease != "" && s.rng.IntN(3) == 0 {
+				f := s.w.spawn(&wproc{foreign: true, tmpdir: "/tmp/other/"})
+				s.w.bind(f, p)
+				s.at(s.dur(100, 20000), false, func() { s.w.exit(f) })
+				break
+			}
+		}
+	case 2: // pid churn: foreign processes take freed pids
+		for range 1 + s.rng.IntN(4) {
+			f := s.w.spawn(&wproc{foreign: true, tmpdir: "/tmp/other/"})
+			s.at(s.dur(10, 60000), false, func() { s.w.exit(f) })
+		}
+	case 3: // a data folder replaced by a link to a foreign folder
+		for _, path := range sortedKeys(s.w.folders) {
+			if strings.HasSuffix(path, "/home") && s.rng.IntN(3) == 0 {
+				s.w.inode++
+				s.w.folders[path] = &wfolder{dev: 9, ino: s.w.inode, foreign: true}
+				break
+			}
+		}
+	case 4: // a look-alike object, unlabelled, under a lease object's name
+		for _, ref := range sortedKeys(s.w.objects) {
+			if !s.w.objects[ref].foreign {
+				s.w.objects[ref] = &wobj{foreign: true, running: true}
+				break
+			}
+		}
+	case 5, 6: // an input changes
+		s.w.inputs["migrate"]++
+	case 7: // a toolchain goes, or comes back
+		s.w.toolGone["/usr/bin/server"] = !s.w.toolGone["/usr/bin/server"]
+	case 8:
+		if s.cfg.Crashes {
+			s.crash()
+		}
+	case 9: // an owner source misreads for a moment
+		s.misreadUntil = s.now + s.dur(1, 60)
+	case 10: // the source dies, or comes back
+		s.sourceDead = !s.sourceDead
+	}
+}
+
+func sortedPorts(st *core.State) []uint16 {
+	var out []uint16
+	for p := range st.Ports {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
+}

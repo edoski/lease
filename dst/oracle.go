@@ -1,0 +1,541 @@
+package dst
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/edoski/lease/core"
+)
+
+// oracle checks I1 to I16 after every step, from the core's state, the fake
+// world's truth and its own record of what happened. It reimplements the
+// rules it checks rather than calling the guards it tests.
+type oracle struct {
+	s        *Sim
+	deleting map[core.LeaseID]bool
+	stopped  map[core.LeaseID]bool // shed by `lease stop`, with no use since
+	uses     map[core.LeaseID]int
+	batches  map[uint64]core.AskOwners
+	truth    map[uint64]map[core.OwnerURI]bool
+	flights  map[core.LeaseID]flight
+}
+
+type flight struct {
+	at    core.Instant
+	bound core.Instant
+	step  string
+}
+
+func newOracle(s *Sim) *oracle {
+	return &oracle{
+		s: s, deleting: map[core.LeaseID]bool{}, stopped: map[core.LeaseID]bool{}, uses: map[core.LeaseID]int{},
+		batches: map[uint64]core.AskOwners{}, truth: map[uint64]map[core.OwnerURI]bool{}, flights: map[core.LeaseID]flight{},
+	}
+}
+
+type snap struct {
+	kinds map[core.LeaseID]string
+	holds map[core.LeaseID]int
+	shed  map[core.LeaseID]uint64
+}
+
+func (o *oracle) snapshot() snap {
+	sn := snap{kinds: map[core.LeaseID]string{}, holds: map[core.LeaseID]int{}, shed: map[core.LeaseID]uint64{}}
+	for _, l := range sortedLeases(o.s.st) {
+		sn.kinds[l.ID] = kindOf(l.State)
+		sn.holds[l.ID] = len(l.Holds)
+		if st, ok := l.State.(core.Shed); ok {
+			sn.shed[l.ID] = st.EndedSeen
+		}
+	}
+	return sn
+}
+
+func live(kind string) bool {
+	return strings.HasPrefix(kind, "starting") || kind == "ready" || kind == "degraded" || kind == "failed"
+}
+
+// wantOf is the release rule, written again: unknown is Active.
+func (o *oracle) wantOf(l *core.Lease) core.Grade {
+	st := o.s.st
+	ph := func(u core.OwnerURI) core.Grade {
+		if u.Scheme() == "call" {
+			if st.Calls[core.CallID(strings.TrimPrefix(u.String(), "call:"))] != nil {
+				return core.GradeRun
+			}
+			return core.GradeDelete
+		}
+		a, ok := st.Answers[u]
+		if !ok || !a.Known || a.Phase == core.Active {
+			return core.GradeRun
+		}
+		return core.GradeDelete
+	}
+	g := ph(l.Owner)
+	for h := range l.Holds {
+		switch h := h.(type) {
+		case core.HeldByOwner:
+			g = max(g, ph(h.URI))
+		case core.HeldByCall:
+			if st.Calls[h.ID] != nil {
+				g = max(g, core.GradeRun)
+			}
+		case core.HeldByLease:
+			if d := st.Leases[h.ID]; d != nil {
+				switch d.State.(type) {
+				case core.Shed:
+					g = max(g, core.GradeShed)
+				case core.Deleting:
+				default:
+					g = max(g, core.GradeRun)
+				}
+			}
+		}
+	}
+	return g
+}
+
+// afterReduce checks what one input changed.
+func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
+	s := o.s
+	st := s.st
+	o.noteUses(in)
+	for _, l := range sortedLeases(st) {
+		prev, existed := before.kinds[l.ID]
+		now := kindOf(l.State)
+		if !existed {
+			o.created(l, in)
+		}
+		if o.deleting[l.ID] && !strings.HasPrefix(now, "deleting") {
+			s.violate("I6", "%s left Deleting for %s", l.ID, now)
+		}
+		if strings.HasPrefix(now, "starting") {
+			delete(o.stopped, l.ID)
+		}
+		if stop, ok := in.(core.Stop); ok && stop.ID == l.ID && (strings.HasPrefix(now, "shedding") || now == "shed") {
+			o.stopped[l.ID] = true
+		}
+		// I4: a shed starts only when nothing wants the lease, or by `lease stop`
+		if live(prev) && (strings.HasPrefix(now, "shedding") || now == "shed") && !o.stopped[l.ID] && o.wantOf(l) == core.GradeRun {
+			s.violate("I4", "%s shed (%s→%s) while wanted", l.ID, prev, now)
+		}
+		if strings.HasPrefix(now, "deleting") && !strings.HasPrefix(prev, "deleting") && existed {
+			o.committed(l, in, prev, before)
+		}
+	}
+	for id := range before.kinds {
+		if st.Leases[id] == nil && !o.deleting[id] {
+			s.violate("I6", "%s vanished without a delete", id)
+		}
+	}
+	o.unique()
+	o.quiet()
+	if e, ok := in.(core.End); ok {
+		o.ended(e.Call)
+	}
+}
+
+// noteUses counts every use of a lease, for I4's epoch rule.
+func (o *oracle) noteUses(in core.Input) {
+	st := o.s.st
+	switch in := in.(type) {
+	case core.Get:
+		for _, l := range sortedLeases(st) {
+			if l.Owner == in.Owner && l.Name == in.Name {
+				o.uses[l.ID]++
+			}
+		}
+	case core.Use:
+		o.uses[in.ID]++
+	case core.Open:
+		if in.Call.Exec != "" {
+			o.uses[in.Call.Exec]++
+		}
+	default:
+	}
+}
+
+func (o *oracle) created(l *core.Lease, in core.Input) {
+	s := o.s
+	var asked map[string]string
+	switch in := in.(type) {
+	case core.Get:
+		asked = in.Asked
+	case core.Lowered:
+		asked = in.Asked
+	default:
+	}
+	// I9: exact or refused
+	for f, v := range asked {
+		if l.Plan.Resolved[f] != v {
+			s.violate("I9", "%s made with %s=%q, asked %q", l.ID, f, l.Plan.Resolved[f], v)
+		}
+	}
+	// I11: short sockets
+	for _, step := range l.Plan.Steps {
+		if d, ok := step.(core.Dir); ok {
+			n := len(fmt.Sprintf("%s/%s/%s/", root, l.Key, d.Name)) + l.Plan.SocketMax
+			if n > 100 {
+				s.violate("I11", "%s dir %s plus socket tail is %d bytes", l.ID, d.Name, n)
+			}
+		}
+	}
+}
+
+// committed checks a delete commit (I4 for rm, I5 for an owner's end).
+func (o *oracle) committed(l *core.Lease, in core.Input, prev string, before snap) {
+	s := o.s
+	o.deleting[l.ID] = true
+	switch in := in.(type) {
+	case core.Rm:
+		if before.holds[l.ID] > 0 {
+			s.violate("I4", "rm deleted %s while it was held", l.ID)
+		}
+		return
+	case core.Answers:
+		ask := o.batches[in.Batch]
+		seen, wasShed := before.shed[l.ID]
+		if !wasShed || seen == 0 || seen >= in.Batch {
+			s.violate("I5", "%s deleted from %s without an earlier journaled Ended read (seen %d, batch %d)", l.ID, prev, seen, in.Batch)
+		}
+		if !ask.Outside {
+			s.violate("I5", "%s deleted on batch %d, which no outside event triggered", l.ID, in.Batch)
+		}
+		owners := []core.OwnerURI{l.Owner}
+		for h := range l.Holds {
+			if ho, ok := h.(core.HeldByOwner); ok {
+				owners = append(owners, ho.URI)
+			}
+		}
+		for _, u := range owners {
+			if u.Scheme() == "call" {
+				continue
+			}
+			if active, read := o.truth[in.Batch][u]; !read || active {
+				s.violate("I5", "%s deleted while its owner %s was active when batch %d read it", l.ID, u, in.Batch)
+			}
+		}
+	default:
+		s.violate("I5", "%s entered Deleting on %T", l.ID, in)
+	}
+}
+
+// unique checks I7: one claim per port, one live lease per (owner, name).
+func (o *oracle) unique() {
+	st := o.s.st
+	ports := map[uint16]string{}
+	claim := func(p uint16, who string) {
+		if prev, ok := ports[p]; ok && prev != who {
+			o.s.violate("I7", "port %d claimed by %s and %s", p, prev, who)
+		}
+		ports[p] = who
+	}
+	names := map[string]core.LeaseID{}
+	for _, l := range sortedLeases(st) {
+		for _, run := range l.Runs {
+			if c, ok := run.(core.PortClaimed); ok {
+				claim(c.Port, string(l.ID))
+			}
+		}
+		for _, n := range sortedNames(l.Added) {
+			if c, ok := l.Added[n].Run.(core.PortClaimed); ok {
+				claim(c.Port, string(l.ID))
+			}
+		}
+		if _, del := l.State.(core.Deleting); !del {
+			k := l.Owner.String() + " " + l.Name
+			if other, ok := names[k]; ok {
+				o.s.violate("I7", "%s and %s share owner and name %q", other, l.ID, l.Name)
+			}
+			names[k] = l.ID
+		}
+	}
+	for _, id := range sortedKeys(callIDs(st)) {
+		for _, p := range st.Calls[core.CallID(id)].Ports {
+			claim(p, id)
+		}
+	}
+}
+
+func callIDs(st *core.State) map[string]bool {
+	m := map[string]bool{}
+	for id := range st.Calls {
+		m[string(id)] = true
+	}
+	return m
+}
+
+// quiet checks I15: nothing inside the holder's call tree waits on quiet.
+func (o *oracle) quiet() {
+	st := o.s.st
+	if len(st.QuietQ) == 0 {
+		return
+	}
+	head := st.Calls[st.QuietQ[0]]
+	if head == nil {
+		return
+	}
+	if _, held := head.Quiet.(core.QuietHeld); !held {
+		return
+	}
+	for id := range st.CallWaits {
+		c := st.Calls[id]
+		for i := 0; c != nil && i < 64; i++ {
+			if c.ID == head.ID && c.ID != id {
+				o.s.violate("I15", "call %s waits on quiet held by its own tree %s", id, head.ID)
+				return
+			}
+			c = st.Calls[c.Admitted]
+		}
+	}
+}
+
+// ended checks I12: a call's holds, ports and quiet go with its CLI.
+func (o *oracle) ended(id core.CallID) {
+	st := o.s.st
+	if st.Calls[id] != nil {
+		o.s.violate("I12", "call %s outlived its End", id)
+	}
+	for _, l := range sortedLeases(st) {
+		if _, held := l.Holds[core.HeldByCall{ID: id}]; held {
+			o.s.violate("I12", "%s still held by ended call %s", l.ID, id)
+		}
+	}
+	for p, c := range st.Ports {
+		if c.Call == id {
+			o.s.violate("I12", "port %d still claimed by ended call %s", p, id)
+		}
+	}
+	if slices.Contains(st.QuietQ, id) {
+		o.s.violate("I12", "ended call %s still queued for quiet", id)
+	}
+}
+
+// begin checks an effect as the executor starts it.
+func (o *oracle) begin(it item) {
+	s := o.s
+	if destructiveEffect(it.e) && s.durable < it.durable {
+		s.violate("I1", "%T ran before its record was on disk (%d of %d)", it.e, s.durable, it.durable)
+	}
+	id := core.LeaseOf(it.e)
+	l := s.st.Leases[id]
+	if l == nil {
+		return
+	}
+	switch e := it.e.(type) {
+	case core.StopStep, core.StopAdded:
+		if o.uses[id] > o.usesAt(it) && strings.HasPrefix(it.issuedIn, "shedding") {
+			s.violate("I4", "%T on %s ran after a use that came later than its decision", e, id)
+		}
+	case core.StartStep:
+		if e.Rerun {
+			if o.othersLive(l) || o.uses[id] > o.usesAt(it) {
+				s.violate("I4", "%s reran %s under another user", id, e.Step.StepName())
+			}
+		}
+		bound := core.Instant(declaredWithin(e.Step.StepName(), o.s.src))*sec + 61*sec + 2*sec
+		o.flights[id] = flight{at: s.now, bound: bound, step: e.Step.StepName()}
+	default:
+	}
+}
+
+// usesAt is the use count when it was issued.
+func (o *oracle) usesAt(it item) int { return it.uses }
+
+func (o *oracle) othersLive(l *core.Lease) bool {
+	n := 0
+	for h := range l.Holds {
+		switch h := h.(type) {
+		case core.HeldByCall:
+			if o.s.st.Calls[h.ID] != nil {
+				n++
+			}
+		case core.HeldByOwner:
+			n++
+		case core.HeldByLease:
+		}
+	}
+	return n > 0
+}
+
+func destructiveEffect(e core.Effect) bool {
+	switch e := e.(type) {
+	case core.StopStep, core.DeleteStep, core.RemoveLease, core.StopAdded:
+		return true
+	case core.StartStep:
+		_, obj := e.Step.(core.Object)
+		return e.Restart || e.Hook || e.Rerun || obj
+	default:
+		return false
+	}
+}
+
+// checkStart checks I2 and I10 on what a step is started with.
+func (o *oracle) checkStart(e core.StartStep) {
+	l := o.s.st.Leases[e.ID]
+	if l == nil {
+		return
+	}
+	switch st := e.Step.(type) {
+	case core.Proc:
+		o.checkSpawn("I10", st.Exe, e.Mark, e.Key, e.Env)
+		if planned, ok := l.Plan.Steps[e.Index].(core.Proc); !ok || planned.Exe != st.Exe {
+			o.s.violate("I10", "%s step %s runs %s, not its frozen program", e.ID, st.Name, st.Exe)
+		}
+	case core.Job:
+		o.checkSpawn("I10", st.Exe, e.Mark, e.Key, e.Env)
+	default:
+	}
+	if len(e.Env) == 0 || e.Env[0].Key != "PATH" || string(e.Env[0].Value) != l.Plan.PATH {
+		o.s.violate("I10", "%s step %s does not get the frozen PATH", e.ID, e.Mark.Step)
+	}
+}
+
+func (o *oracle) checkSpawn(inv string, exe core.AbsPath, m core.LeaseMark, key core.Key, env []core.EnvVar) {
+	if inv != "" && !strings.HasPrefix(string(exe), "/") {
+		o.s.violate(inv, "%s/%s spawns %q, found at run time", m.ID, m.Step, exe)
+	}
+	if want := string(core.TmpDir(root, key, m.Step)); firstTmp(env) != want {
+		o.s.violate("I2", "%s/%s is born with TMPDIR %q, not its mark %q", m.ID, m.Step, firstTmp(env), want)
+	}
+}
+
+func (o *oracle) asked(a core.AskOwners) { o.batches[a.Batch] = a }
+
+func (o *oracle) answered(a core.AskOwners, truth map[core.OwnerURI]bool, got map[core.OwnerURI]core.Answer) {
+	t := map[core.OwnerURI]bool{}
+	for u, active := range truth {
+		t[u] = active
+	}
+	o.truth[a.Batch] = t
+}
+
+// reply checks I6 and I8 on what a CLI is told.
+func (o *oracle) reply(rep core.Reply, r *req) {
+	s := o.s
+	if rep.Code != core.OK || rep.Lease == "" || rep.Exports == nil {
+		return
+	}
+	if o.deleting[rep.Lease] {
+		s.violate("I6", "%s served after its delete commit", rep.Lease)
+	}
+	l := s.st.Leases[rep.Lease]
+	if l == nil {
+		return
+	}
+	closure := map[core.LeaseID]bool{l.ID: true}
+	for changed := true; changed; {
+		changed = false
+		for id := range closure {
+			if x := s.st.Leases[id]; x != nil {
+				for _, run := range x.Runs {
+					if h, ok := run.(core.NeedHeld); ok && !closure[h.ID] {
+						closure[h.ID], changed = true, true
+					}
+				}
+			}
+		}
+	}
+	for _, port := range o.servedPorts(l, rep.Exports) {
+		pid, ok := s.w.listen[port]
+		if !ok {
+			s.violate("I8", "%s ready, but nothing serves port %d", l.ID, port)
+			continue
+		}
+		if p := s.w.procs[pid]; p.foreign || !closure[p.lease] {
+			s.violate("I8", "%s ready, but port %d is served by %s", l.ID, port, p.describe())
+		}
+	}
+}
+
+func (o *oracle) servedPorts(l *core.Lease, exports []core.EnvVar) []uint16 {
+	var ports []uint16
+	for _, e := range exports {
+		v := string(e.Value)
+		if i := strings.Index(v, "127.0.0.1:"); i >= 0 {
+			n := 0
+			for _, c := range v[i+len("127.0.0.1:"):] {
+				if c < '0' || c > '9' {
+					break
+				}
+				n = n*10 + int(c-'0')
+			}
+			if n > 0 {
+				ports = append(ports, uint16(n))
+			}
+		}
+	}
+	return ports
+}
+
+// afterRecover checks I12 and I13: calls live exactly as long as their CLI,
+// and journal and world agree on every process.
+func (o *oracle) afterRecover() {
+	s := o.s
+	for id := range s.st.Calls {
+		if c := s.calls[id]; c == nil || !c.proc.alive {
+			s.violate("I12", "call %s outlived its CLI across a restart", id)
+		}
+	}
+	for _, l := range sortedLeases(s.st) {
+		for i, run := range l.Runs {
+			if up, ok := run.(core.ProcUp); ok && !s.w.same(up.H) {
+				s.violate("I13", "%s step %s is recorded up, but its process is gone", l.ID, l.Plan.Steps[i].StepName())
+			}
+		}
+	}
+}
+
+// always runs after every event: I16's bound on every start.
+func (o *oracle) always() {
+	s := o.s
+	for id, f := range o.flights {
+		q := s.queues[id]
+		if q == nil || q.flight == nil {
+			delete(o.flights, id)
+			continue
+		}
+		if _, starting := q.flight.e.(core.StartStep); !starting {
+			delete(o.flights, id)
+			continue
+		}
+		if s.now-f.at > f.bound {
+			s.violate("I16", "%s step %s has been starting for %.0fs", id, f.step, float64(s.now-f.at)/float64(sec))
+		}
+	}
+}
+
+// quiescent checks L1 once every owner has ended and the run is quiet.
+func (o *oracle) quiescent() {
+	s := o.s
+	if s.st == nil {
+		s.violate("L1", "daemon down at the end")
+		return
+	}
+	for _, l := range sortedLeases(s.st) {
+		s.violate("L1", "%s is %s after every owner ended", l.ID, kindOf(l.State))
+		return
+	}
+	if len(s.st.Calls) > 0 || len(s.st.Ports) > 0 {
+		s.violate("L1", "%d calls and %d port claims left", len(s.st.Calls), len(s.st.Ports))
+	}
+	for _, pid := range sortedPids(s.w.procs) {
+		p := s.w.procs[pid]
+		if !p.foreign && (p.lease != "" || p.call != "" && p != s.calls[p.call].proc) {
+			s.violate("L1", "pid %d of %s still runs", pid, p.describe())
+			return
+		}
+	}
+	for _, ref := range sortedKeys(s.w.objects) {
+		if !s.w.objects[ref].foreign {
+			s.violate("L1", "object %s left", ref)
+		}
+	}
+	for _, path := range sortedKeys(s.w.folders) {
+		if !s.w.folders[path].foreign {
+			s.violate("L1", "folder %s left", path)
+			return
+		}
+	}
+}
