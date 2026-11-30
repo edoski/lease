@@ -1,0 +1,307 @@
+package journal_test
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"testing"
+
+	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/journal"
+)
+
+// variants lists every variant of each sealed interface a record holds.
+var variants = map[reflect.Type][]any{
+	reflect.TypeFor[core.Holder]():     {core.HeldByOwner{}, core.HeldByLease{}, core.HeldByCall{}},
+	reflect.TypeFor[core.LeaseState](): {core.Starting{}, core.Ready{}, core.Degraded{}, core.Failed{}, core.Shedding{}, core.Shed{}, core.Deleting{}},
+	reflect.TypeFor[core.Step]():       {core.Dir{}, core.Port{}, core.Proc{}, core.Job{}, core.Object{}, core.Need{}},
+	reflect.TypeFor[core.Probe]():      {core.ProbeNone{}, core.ProbeTCP{}, core.ProbeHTTP{}, core.ProbeCmd{}},
+	reflect.TypeFor[core.NeedTarget](): {core.NeedRecipe{}, core.NeedKind{}},
+	reflect.TypeFor[core.StepRun]():    {core.NotYet{}, core.DirMade{}, core.PortClaimed{}, core.ProcUp{}, core.ProcDown{}, core.JobDone{}, core.ObjectUp{}, core.NeedHeld{}},
+	reflect.TypeFor[core.QuietState](): {core.NoQuiet{}, core.QuietWaiting{}, core.QuietHeld{}},
+}
+
+// fill sets every field of v to a non-zero value. A slice or a map key of a
+// sealed interface holds every variant; a lone interface field takes
+// variant k, so k over 0..7 covers them all.
+func fill(v reflect.Value, k int) {
+	t := v.Type()
+	if t == reflect.TypeFor[core.OwnerURI]() {
+		o, _ := core.ParseOwner("t3:thread/" + strconv.Itoa(k))
+		v.Set(reflect.ValueOf(o))
+		return
+	}
+	each := func(t reflect.Type, f func(reflect.Value)) {
+		if vs, sealed := variants[t]; sealed {
+			for _, x := range vs {
+				e := reflect.New(reflect.TypeOf(x)).Elem()
+				fill(e, k)
+				f(e)
+			}
+			return
+		}
+		e := reflect.New(t).Elem()
+		fill(e, k)
+		f(e)
+	}
+	switch t.Kind() {
+	case reflect.String:
+		v.SetString("s" + strconv.Itoa(k))
+	case reflect.Int, reflect.Int64, reflect.Int32:
+		v.SetInt(int64(k + 3))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		v.SetUint(uint64(k + 3))
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Struct:
+		for i := range t.NumField() {
+			fill(v.Field(i), k)
+		}
+	case reflect.Slice:
+		s := reflect.MakeSlice(t, 0, 1)
+		each(t.Elem(), func(e reflect.Value) { s = reflect.Append(s, e) })
+		v.Set(s)
+	case reflect.Map:
+		m := reflect.MakeMap(t)
+		each(t.Key(), func(key reflect.Value) {
+			e := reflect.New(t.Elem()).Elem()
+			fill(e, k)
+			m.SetMapIndex(key, e)
+		})
+		v.Set(m)
+	case reflect.Interface:
+		vs := variants[t]
+		e := reflect.New(reflect.TypeOf(vs[k%len(vs)])).Elem()
+		fill(e, k)
+		v.Set(e)
+	default:
+		panic("fill: " + t.String())
+	}
+}
+
+func fullLease(k int) core.Lease {
+	var l core.Lease
+	fill(reflect.ValueOf(&l).Elem(), k)
+	l.ID = core.LeaseID("app-" + strconv.Itoa(k))
+	return l
+}
+
+func fullCall(k int) core.Call {
+	var c core.Call
+	fill(reflect.ValueOf(&c).Elem(), k)
+	c.ID = core.CallID(strconv.Itoa(100+k) + "@1")
+	return c
+}
+
+type buf struct{ bytes.Buffer }
+
+func (b *buf) Sync() error { return nil }
+
+// Every field of every record shape survives the journal: a lease and a
+// call with each field set, and each variant of each sealed interface.
+func TestEveryFieldRoundTrips(t *testing.T) {
+	for k := range 8 {
+		l, c := fullLease(k), fullCall(k)
+		var b buf
+		log := journal.NewLog(&b, 0)
+		if err := log.Append([]core.Effect{core.JournalLease{Lease: l}, core.JournalCall{Call: c}}, false); err != nil {
+			t.Fatal(err)
+		}
+		leases, calls, valid, err := journal.Replay(b.Bytes())
+		if err != nil || valid != b.Len() || len(leases) != 1 || len(calls) != 1 {
+			t.Fatalf("k=%d: replay gave %d leases, %d calls, %d of %d bytes, %v", k, len(leases), len(calls), valid, b.Len(), err)
+		}
+		if !reflect.DeepEqual(leases[0], l) {
+			t.Errorf("k=%d: lease changed in the journal:\n got %#v\nwant %#v", k, leases[0], l)
+		}
+		if !reflect.DeepEqual(calls[0], c) {
+			t.Errorf("k=%d: call changed in the journal:\n got %#v\nwant %#v", k, calls[0], c)
+		}
+		p, err := journal.DecodeLease(journal.EncodeLease(&l))
+		if err != nil || !reflect.DeepEqual(p, l) {
+			t.Errorf("k=%d: plan.json's record changed: %v", k, err)
+		}
+	}
+	empty := core.Lease{ID: "e-aaaaa"} // nil maps and slices, nil interfaces
+	p, err := journal.DecodeLease(journal.EncodeLease(&empty))
+	empty.Holds, empty.Added = map[core.Holder]struct{}{}, map[string]core.Added{}
+	if err != nil || !reflect.DeepEqual(p, empty) {
+		t.Errorf("an empty lease changed: %#v, %v", p, err)
+	}
+}
+
+// history is a log of records with what replaying each prefix must give.
+type history struct {
+	data   []byte
+	bounds []int // bounds[i]: the log's length after record i
+	want   []state
+}
+
+type state struct {
+	leases map[core.LeaseID]core.Lease
+	calls  map[core.CallID]core.Call
+}
+
+func sampleHistory(t *testing.T) history {
+	t.Helper()
+	recs := []core.Effect{
+		core.JournalLease{Lease: fullLease(0)},
+		core.JournalCall{Call: fullCall(1)},
+		core.JournalLease{Lease: fullLease(2)},
+		core.JournalLease{Lease: fullLease(0), Sync: true},
+		core.Tombstone{Call: fullCall(1).ID},
+		core.Tombstone{Lease: fullLease(2).ID},
+		core.JournalCall{Call: fullCall(3)},
+		core.JournalLease{Lease: fullLease(4)},
+	}
+	var b buf
+	log := journal.NewLog(&b, 0)
+	h := history{}
+	cur := state{leases: map[core.LeaseID]core.Lease{}, calls: map[core.CallID]core.Call{}}
+	snap := func() state {
+		s := state{leases: map[core.LeaseID]core.Lease{}, calls: map[core.CallID]core.Call{}}
+		for k, v := range cur.leases {
+			s.leases[k] = v
+		}
+		for k, v := range cur.calls {
+			s.calls[k] = v
+		}
+		return s
+	}
+	for _, r := range recs {
+		if err := log.Append([]core.Effect{r}, false); err != nil {
+			t.Fatal(err)
+		}
+		switch r := r.(type) {
+		case core.JournalLease:
+			cur.leases[r.Lease.ID] = r.Lease
+		case core.JournalCall:
+			cur.calls[r.Call.ID] = r.Call
+		case core.Tombstone:
+			delete(cur.leases, r.Lease)
+			delete(cur.calls, r.Call)
+		}
+		h.bounds = append(h.bounds, b.Len())
+		h.want = append(h.want, snap())
+	}
+	h.data = b.Bytes()
+	return h
+}
+
+func (h history) check(t *testing.T, data []byte, why string) {
+	t.Helper()
+	leases, calls, valid, err := journal.Replay(data)
+	if err != nil {
+		t.Fatalf("%s: %v", why, err)
+	}
+	want, wantValid := state{}, 0
+	for i, b := range h.bounds {
+		if b <= len(data) && bytes.Equal(data[:b], h.data[:b]) {
+			want, wantValid = h.want[i], b
+		}
+	}
+	if wantValid == 0 && len(data) >= len("lease-journal/1\n") {
+		wantValid = len("lease-journal/1\n")
+	}
+	if valid != wantValid || len(leases) != len(want.leases) || len(calls) != len(want.calls) {
+		t.Fatalf("%s: replay kept %d bytes, %d leases, %d calls; want %d bytes, %d, %d", why, valid, len(leases), len(calls), wantValid, len(want.leases), len(want.calls))
+	}
+	for _, l := range leases {
+		if !reflect.DeepEqual(l, want.leases[l.ID]) {
+			t.Fatalf("%s: lease %s is not its last valid record", why, l.ID)
+		}
+	}
+	for _, c := range calls {
+		if !reflect.DeepEqual(c, want.calls[c.ID]) {
+			t.Fatalf("%s: call %s is not its last valid record", why, c.ID)
+		}
+	}
+}
+
+// A log cut at every byte replays to its last valid record.
+func TestCutAtEveryByte(t *testing.T) {
+	h := sampleHistory(t)
+	for n := 0; n <= len(h.data); n++ {
+		h.check(t, h.data[:n], "cut at byte "+strconv.Itoa(n))
+	}
+	t.Logf("%d cuts of a %d-byte log of %d records, each replayed to its last valid record", len(h.data)+1, len(h.data), len(h.bounds))
+}
+
+// A byte flipped inside a record stops replay before that record.
+func TestCorruptRecordStopsReplay(t *testing.T) {
+	h := sampleHistory(t)
+	start := len("lease-journal/1\n")
+	for i, end := range h.bounds {
+		for _, at := range []int{start, start + 4, start + 8, (start + end) / 2, end - 1} {
+			data := bytes.Clone(h.data)
+			data[at] ^= 0x40
+			want := start
+			if i > 0 {
+				want = h.bounds[i-1]
+			}
+			_, _, valid, err := journal.Replay(data)
+			if err != nil || valid != want {
+				t.Fatalf("record %d flipped at byte %d: replay kept %d bytes, want %d (%v)", i, at, valid, want, err)
+			}
+		}
+		start = end
+	}
+	if _, _, _, err := journal.Replay([]byte("not a journal at all")); err == nil {
+		t.Fatal("a file that is no journal replayed")
+	}
+}
+
+// Open truncates a torn tail, appends after the last valid record, and a
+// reopened log replays both; a large log compacts at open to the same state.
+func TestOpenTruncatesAndCompacts(t *testing.T) {
+	h := sampleHistory(t)
+	path := filepath.Join(t.TempDir(), "journal")
+	torn := h.data[:h.bounds[len(h.bounds)-1]-3]
+	if err := os.WriteFile(path, torn, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log, leases, calls, err := journal.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leases) != 1 || len(calls) != 1 || log.Size() != int64(h.bounds[len(h.bounds)-2]) {
+		t.Fatalf("open kept %d leases, %d calls, %d bytes", len(leases), len(calls), log.Size())
+	}
+	last := fullLease(4)
+	if err := log.Append([]core.Effect{core.JournalLease{Lease: last}}, true); err != nil {
+		t.Fatal(err)
+	}
+	log.Close()
+	data, _ := os.ReadFile(path)
+	h.check(t, data, "reopened after a torn tail")
+
+	log, _, _, err = journal.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3000 { // megabytes of one lease's records
+		l := fullLease(0)
+		l.Epoch = uint64(i)
+		if err := log.Append([]core.Effect{core.JournalLease{Lease: l}}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	log.Close()
+	before, _ := os.ReadFile(path)
+	wantLeases, wantCalls, _, _ := journal.Replay(before)
+	log, leases, calls, err = journal.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.Close()
+	after, _ := os.ReadFile(path)
+	if len(after) >= len(before)/4 || !reflect.DeepEqual(leases, wantLeases) || !reflect.DeepEqual(calls, wantCalls) {
+		t.Fatalf("compaction: %d bytes to %d; same state %v", len(before), len(after), reflect.DeepEqual(leases, wantLeases))
+	}
+	again, _, _, _ := journal.Replay(after)
+	if !reflect.DeepEqual(again, wantLeases) {
+		t.Fatal("the compacted log replays to another state")
+	}
+}

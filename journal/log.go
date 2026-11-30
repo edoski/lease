@@ -1,0 +1,169 @@
+// Package journal is lease's redo log (docs/design.md §3, Storage): an
+// append-only file of records, each the whole resulting state of one lease
+// or call after a transition, or a tombstone. Each record is framed by its
+// length and a CRC-32C; replay keeps the last valid record per id and stops
+// at the first bad one.
+package journal
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"slices"
+
+	"github.com/edoski/lease/core"
+)
+
+// header opens every journal: a magic and the record format's major. A
+// release that changes a record's shape converts the log once at start.
+const header = "lease-journal/1\n"
+
+const maxRecord = 64 << 20
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// ErrFormat: the file is not a journal of this format.
+var ErrFormat = errors.New("journal: not a lease-journal/1 file")
+
+// File is where the log appends: an open file, or the simulation's disk.
+type File interface {
+	Write(p []byte) (int, error)
+	Sync() error
+}
+
+// Log appends records to a journal file.
+type Log struct {
+	f     File
+	size  int64
+	syncs uint64
+}
+
+// NewLog appends to f, whose valid content is size bytes long.
+func NewLog(f File, size int64) *Log { return &Log{f: f, size: size} }
+
+// Append writes recs (JournalLease, JournalCall, Tombstone) in one write,
+// then fsyncs once if sync. An error leaves the log unusable: the daemon
+// exits, and the next start replays what reached the file.
+func (l *Log) Append(recs []core.Effect, sync bool) error {
+	var buf []byte
+	if l.size == 0 {
+		buf = append(buf, header...)
+	}
+	for _, e := range recs {
+		buf = frame(buf, encode(e))
+	}
+	if len(buf) > 0 {
+		n, err := l.f.Write(buf)
+		l.size += int64(n)
+		if err != nil {
+			return fmt.Errorf("journal: append: %w", err)
+		}
+	}
+	if sync {
+		l.syncs++
+		if err := l.f.Sync(); err != nil {
+			return fmt.Errorf("journal: fsync: %w", err)
+		}
+	}
+	return nil
+}
+
+// Syncs counts the fsyncs this log has issued.
+func (l *Log) Syncs() uint64 { return l.syncs }
+
+// Size is the log's length in bytes.
+func (l *Log) Size() int64 { return l.size }
+
+// Close closes the file, if it is one.
+func (l *Log) Close() error {
+	if c, ok := l.f.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+func frame(buf, payload []byte) []byte {
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(payload)))
+	buf = binary.LittleEndian.AppendUint32(buf, crc32.Checksum(payload, castagnoli))
+	return append(buf, payload...)
+}
+
+// Replay reads a journal's bytes: the last record of every lease and call
+// still live, in id order, and the length of the valid prefix. It stops at
+// the first record that is cut short, fails its checksum or does not decode.
+func Replay(data []byte) (leases []core.Lease, calls []core.Call, valid int, err error) {
+	if len(data) == 0 {
+		return nil, nil, 0, nil
+	}
+	if len(data) < len(header) {
+		if string(data) == header[:len(data)] {
+			return nil, nil, 0, nil // the header itself was cut short
+		}
+		return nil, nil, 0, ErrFormat
+	}
+	if string(data[:len(header)]) != header {
+		return nil, nil, 0, ErrFormat
+	}
+	ls := map[core.LeaseID]core.Lease{}
+	cs := map[core.CallID]core.Call{}
+	valid = len(header)
+	for rest := data[valid:]; len(rest) >= 8; rest = data[valid:] {
+		n := binary.LittleEndian.Uint32(rest)
+		if n > maxRecord || uint64(len(rest)-8) < uint64(n) {
+			break
+		}
+		payload := rest[8 : 8+n]
+		if crc32.Checksum(payload, castagnoli) != binary.LittleEndian.Uint32(rest[4:]) {
+			break
+		}
+		e, derr := decode(payload)
+		if derr != nil {
+			break
+		}
+		switch e := e.(type) {
+		case core.JournalLease:
+			ls[e.Lease.ID] = e.Lease
+		case core.JournalCall:
+			cs[e.Call.ID] = e.Call
+		case core.Tombstone:
+			if e.Lease != "" {
+				delete(ls, e.Lease)
+			}
+			if e.Call != "" {
+				delete(cs, e.Call)
+			}
+		}
+		valid += 8 + int(n)
+	}
+	for _, id := range sortedKeys(ls) {
+		leases = append(leases, ls[id])
+	}
+	for _, id := range sortedKeys(cs) {
+		calls = append(calls, cs[id])
+	}
+	return leases, calls, valid, nil
+}
+
+func sortedKeys[K ~string, V any](m map[K]V) []K {
+	ks := make([]K, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	slices.Sort(ks)
+	return ks
+}
+
+// Compact is a journal holding only the live records: what replaying it
+// gives is what replaying the log it replaces gave.
+func Compact(leases []core.Lease, calls []core.Call) []byte {
+	buf := []byte(header)
+	for _, c := range calls {
+		buf = frame(buf, encode(core.JournalCall{Call: c}))
+	}
+	for _, l := range leases {
+		buf = frame(buf, encode(core.JournalLease{Lease: l}))
+	}
+	return buf
+}
