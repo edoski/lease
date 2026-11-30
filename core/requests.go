@@ -1,0 +1,300 @@
+package core
+
+import (
+	"fmt"
+	"slices"
+)
+
+// Requests from CLIs: get, use, stop, rm, and --max.
+
+// exact are the fields a kind resolves that must equal what was asked (I9).
+var exact = []string{"major", "extensions", "image", "platform", "cpus", "memory", "max_connections"}
+
+func (r *red) byName(owner OwnerURI, name string) *Lease {
+	for _, l := range sortedLeases(r.s) {
+		if l.Owner == owner && l.Name == name && !isDeleting(l) { // guard:I7
+			return l
+		}
+	}
+	return nil
+}
+
+func isDeleting(l *Lease) bool { _, ok := l.State.(Deleting); return ok }
+
+// create makes a lease in Starting, or refuses with a reply.
+func (r *red) create(req ReqID, owner OwnerURI, name, ident string, plan FrozenPlan, asked map[string]string, key Key) *Lease {
+	s := r.s
+	for _, f := range exact {
+		if v, ok := asked[f]; ok && plan.Resolved[f] != v { // guard:I9
+			r.refuse(req, "", Mismatch, "mismatch: %s=%s asked, %q resolved", f, v, plan.Resolved[f])
+			return nil
+		}
+	}
+	id := newLeaseID(name, key)
+	if _, taken := s.Leases[id]; taken {
+		r.refuse(req, "", Refused, "refused: key %s is taken; rerun", key)
+		return nil
+	}
+	for _, st := range plan.Steps {
+		if p, ok := st.(Port); ok && p.Fixed != 0 {
+			if c, taken := s.Ports[p.Fixed]; taken { // guard:I7
+				r.refuse(req, "", Refused, "refused: port %d is claimed by %s%s", p.Fixed, c.Lease, c.Call)
+				return nil
+			}
+		}
+	}
+	l := &Lease{
+		ID: id, Name: name, Owner: owner, Ident: ident, Key: key,
+		Holds: map[Holder]struct{}{}, Plan: plan, Runs: make([]StepRun, len(plan.Steps)),
+		Added: map[string]Added{}, State: Starting{}, LastUse: s.now,
+	}
+	for i, st := range plan.Steps {
+		l.Runs[i] = NotYet{}
+		if p, ok := st.(Port); ok && p.Fixed != 0 {
+			s.Ports[p.Fixed] = Claim{Lease: id}
+			l.Runs[i] = PortClaimed{Port: p.Fixed}
+		}
+	}
+	s.Leases[id] = l
+	r.trig = true
+	r.touch(l)
+	r.next(l)
+	return l
+}
+
+// heard: a request from an owner proves it active now, so an Ended read of
+// it is stale; it is unknown (Active) until the batch this request triggers.
+func (r *red) heard(o OwnerURI) {
+	if a, ok := r.s.Answers[o]; ok && a.Known && a.Phase == Ended {
+		delete(r.s.Answers, o)
+	}
+}
+
+func (r *red) get(in Get) {
+	s := r.s
+	r.heard(in.Caller)
+	if in.Call != "" && s.Calls[in.Call] == nil {
+		r.refuse(in.Req, "", Refused, "refused: call %s is not open", in.Call)
+		return
+	}
+	l := r.byName(in.Owner, in.Name)
+	if l == nil {
+		if l = r.create(in.Req, in.Owner, in.Name, in.Ident, in.Plan, in.Asked, in.Key); l == nil {
+			return
+		}
+	} else if l.Ident != in.Ident {
+		r.refuse(in.Req, l.ID, Refused, "conflict: %s was made with %q", l.ID, l.Ident)
+		return
+	}
+	if !in.Caller.IsZero() && in.Caller != l.Owner {
+		r.hold(l, HeldByOwner{in.Caller})
+	}
+	if in.Call != "" {
+		r.holdByCall(l, in.Call)
+	}
+	r.use(l, Wait{Req: in.Req}, in.Inputs, in.Caller, in.Call)
+}
+
+func (r *red) useByID(in Use) {
+	s := r.s
+	r.heard(in.Caller)
+	l := s.Leases[in.ID]
+	if l == nil {
+		r.refuse(in.Req, in.ID, Refused, "gone: %s does not exist", in.ID)
+		return
+	}
+	if in.Call != "" && s.Calls[in.Call] == nil {
+		r.refuse(in.Req, in.ID, Refused, "refused: call %s is not open", in.Call)
+		return
+	}
+	if isDeleting(l) { // guard:I6
+		r.refuse(in.Req, l.ID, Refused, "gone: %s is being deleted", l.ID)
+		return
+	}
+	if !in.Caller.IsZero() && in.Caller != l.Owner {
+		r.hold(l, HeldByOwner{in.Caller})
+	}
+	if in.Call != "" {
+		r.holdByCall(l, in.Call)
+	}
+	r.use(l, Wait{Req: in.Req}, in.Inputs, in.Caller, in.Call)
+}
+
+func (r *red) hold(l *Lease, h Holder) {
+	if _, ok := l.Holds[h]; !ok {
+		l.Holds[h] = struct{}{}
+		r.bump(l)
+	}
+}
+
+func (r *red) unhold(l *Lease, h Holder) {
+	if _, ok := l.Holds[h]; ok {
+		delete(l.Holds, h)
+		r.bump(l)
+	}
+}
+
+func (r *red) holdByCall(l *Lease, c CallID) {
+	r.hold(l, HeldByCall{c})
+	call := r.s.Calls[c]
+	if !slices.Contains(call.Uses, l.ID) {
+		call.Uses = append(call.Uses, l.ID)
+		r.calls = append(r.calls, JournalCall{Call: call.clone()})
+	}
+}
+
+// use is every use of a lease: a get, a run, an exec, a dependent starting.
+// It bumps the epoch, so a queued teardown effect is dropped (I4).
+func (r *red) use(l *Lease, w Wait, inputs map[string]Hash, caller OwnerURI, call CallID) {
+	l.LastUse = r.s.now
+	r.bump(l)
+	j := -1
+	if _, ready := l.State.(Ready); ready {
+		j = r.changedJob(l, inputs)
+	}
+	rerun := j >= 0
+	if rerun && r.othersUsing(l, caller, call) { // guard:I4
+		w.Warn = fmt.Sprintf("%s job %s inputs changed; rerun when free (held by another user)", l.ID, l.Plan.Steps[j].StepName())
+		rerun = false
+	}
+	if w.Req != 0 || w.Call != "" {
+		r.s.Waits[l.ID] = append(r.s.Waits[l.ID], w)
+	}
+	switch st := l.State.(type) {
+	case Starting:
+	case Ready:
+		if rerun {
+			r.rerun(l, j)
+			return
+		}
+		r.check(l)
+	case Shedding:
+		st.Resume = true
+		r.set(l, st)
+	case Failed:
+		if highestUp(l) >= 0 {
+			return // the cleanup's stops finish first; the waiter starts it then
+		}
+		r.next(l)
+	default: // Degraded, Shed: resume, same folder and claims
+		r.next(l)
+	}
+}
+
+func (r *red) changedJob(l *Lease, inputs map[string]Hash) int {
+	for i, st := range l.Plan.Steps {
+		j, ok := st.(Job)
+		if !ok || len(j.Inputs) == 0 {
+			continue
+		}
+		done, ok := l.Runs[i].(JobDone)
+		if h, given := inputs[j.Name]; ok && given && h != done.InputsHash {
+			return i
+		}
+	}
+	return -1
+}
+
+// othersUsing: a live call or holder other than the requester uses l.
+func (r *red) othersUsing(l *Lease, caller OwnerURI, call CallID) bool {
+	for h := range l.Holds {
+		switch h := h.(type) {
+		case HeldByCall:
+			if h.ID != call && r.s.Calls[h.ID] != nil {
+				return true
+			}
+		case HeldByOwner:
+			if h.URI != caller && gradeOfHolder(r.s, h) == GradeRun {
+				return true
+			}
+		case HeldByLease:
+			if gradeOfHolder(r.s, h) == GradeRun {
+				return true
+			}
+		}
+	}
+	return !caller.IsZero() && caller != l.Owner && phaseOf(r.s, l.Owner) == Active
+}
+
+// rerun restarts job j and every later step (§2.2).
+func (r *red) rerun(l *Lease, j int) {
+	for k := j; k < len(l.Runs); k++ {
+		switch run := l.Runs[k].(type) {
+		case ProcUp:
+			l.Runs[k] = ProcDown{Last: run.H, SysV: run.SysV}
+		case JobDone:
+			l.Runs[k] = NotYet{}
+		default:
+		}
+	}
+	r.set(l, Starting{Next: j})
+	r.startStep(l, j, true)
+}
+
+func (r *red) stop(in Stop) {
+	l := r.s.Leases[in.ID]
+	if l == nil || isDeleting(l) {
+		r.refuse(in.Req, in.ID, Refused, "gone: %s", in.ID)
+		return
+	}
+	if in.Caller != l.Owner {
+		r.refuse(in.Req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
+		return
+	}
+	for h := range l.Holds {
+		if _, other := h.(HeldByOwner); other {
+			r.refuse(in.Req, l.ID, Refused, "refused: %s is held by another owner", l.ID)
+			return
+		}
+	}
+	r.shed(l)
+	r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Line: "shedding"})
+}
+
+func (r *red) rm(in Rm) {
+	l := r.s.Leases[in.ID]
+	if l == nil || isDeleting(l) {
+		r.refuse(in.Req, in.ID, Refused, "gone: %s", in.ID)
+		return
+	}
+	if in.Caller != l.Owner {
+		r.refuse(in.Req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
+		return
+	}
+	if len(l.Holds) > 0 { // guard:I4
+		r.refuse(in.Req, l.ID, Refused, "refused: %s is held", l.ID)
+		return
+	}
+	r.commitDelete(l)
+	r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Line: "removed " + string(l.ID)})
+}
+
+func (r *red) expire(req ReqID) {
+	s := r.s
+	for _, id := range sortedWaitIDs(s) {
+		ws := s.Waits[id]
+		for i, w := range ws {
+			if w.Req == req { // guard:I12
+				s.Waits[id] = slices.Delete(ws, i, i+1)
+				r.reply(Reply{Req: req, Lease: id, Code: StillWait, Line: "waiting: " + kindOf(s.Leases[id].State)})
+				return
+			}
+		}
+	}
+	for c, q := range s.CallWaits {
+		if q == req {
+			delete(s.CallWaits, c)
+			r.reply(Reply{Req: req, Code: StillWait, Line: "waiting: quiet"})
+			return
+		}
+	}
+}
+
+func sortedWaitIDs(s *State) []LeaseID {
+	ids := make([]LeaseID, 0, len(s.Waits))
+	for id := range s.Waits {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}

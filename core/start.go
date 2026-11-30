@@ -1,0 +1,435 @@
+package core
+
+import (
+	"fmt"
+	"slices"
+)
+
+// Starting: steps up in order, needs, the listener check (I8), failure.
+
+// up reports whether step i of l is up.
+func (r *red) up(l *Lease, i int) bool {
+	switch run := l.Runs[i].(type) {
+	case DirMade, PortClaimed, ProcUp:
+		return true
+	case JobDone:
+		j := l.Plan.Steps[i].(Job)
+		return !j.Leaves || run.Live
+	case ObjectUp:
+		return run.Running
+	case NeedHeld:
+		c := r.s.Leases[run.ID]
+		if c == nil {
+			return false
+		}
+		_, ready := c.State.(Ready)
+		return ready
+	case NotYet, ProcDown:
+		return false
+	}
+	return false
+}
+
+// next moves l to Starting{first not up} and issues that step.
+func (r *red) next(l *Lease) {
+	for i := range l.Plan.Steps {
+		if r.up(l, i) {
+			continue
+		}
+		r.set(l, Starting{Next: i})
+		switch st := l.Plan.Steps[i].(type) {
+		case Port:
+			p, ok := r.claim(Claim{Lease: l.ID})
+			if !ok {
+				r.fail(l, i, Cause{"foreign", "no free port in the band"}, nil)
+				return
+			}
+			l.Runs[i] = PortClaimed{Port: p}
+			continue
+		case Need:
+			r.need(l, i, st)
+			return
+		default:
+			r.startStep(l, i, false)
+			return
+		}
+	}
+	r.set(l, Starting{Next: len(l.Plan.Steps)})
+	r.check(l)
+}
+
+// claim takes the lowest free port of the band.
+func (r *red) claim(c Claim) (uint16, bool) {
+	for p := BandLow; p <= BandHigh; p++ {
+		if _, taken := r.s.Ports[p]; taken { // guard:I7
+			continue
+		}
+		r.s.Ports[p] = c
+		return p, true
+	}
+	return 0, false
+}
+
+func (r *red) startStep(l *Lease, i int, rerun bool) {
+	step, err := expandStep(r.s, l, l.Plan.Steps[i])
+	if err != nil {
+		r.fail(l, i, Cause{"job", err.Error()}, nil)
+		return
+	}
+	prev := l.Runs[i]
+	_, notYet := prev.(NotYet)
+	restart := !notYet
+	hook := false
+	switch st := step.(type) {
+	case Proc:
+		hook = restart && len(st.Stop.Argv) > 0
+	case Job:
+		hook = restart && st.Leaves && !st.Converges
+	default:
+	}
+	r.emit(l, StartStep{
+		ID: l.ID, Key: l.Key, Epoch: l.Epoch, Index: i, Step: step,
+		Mark: LeaseMark{l.ID, step.StepName()}, Env: stepEnv(r.s, l, step),
+		Within: withinOf(step), Restart: restart, Hook: hook, Rerun: rerun,
+	})
+}
+
+func withinOf(st Step) Seconds {
+	switch st := st.(type) {
+	case Proc:
+		return st.ReadyWithin
+	case Job:
+		return st.ReadyWithin
+	default:
+		return 60
+	}
+}
+
+func (r *red) need(l *Lease, i int, n Need) {
+	if held, ok := l.Runs[i].(NeedHeld); ok {
+		if c := r.s.Leases[held.ID]; c != nil && !isDeleting(c) {
+			r.use(c, Wait{}, nil, OwnerURI{}, "")
+			return
+		}
+		l.Runs[i] = NotYet{}
+	}
+	r.emit(l, Lower{ID: l.ID, Index: i, Need: n, Owner: l.Owner, Name: l.Name + "." + n.Name})
+}
+
+func (r *red) lowered(l *Lease, in Lowered) {
+	switch st := l.State.(type) {
+	case Starting:
+		if st.Next != in.Index {
+			return
+		}
+	case Shedding:
+		if st.Next == in.Index {
+			r.afterInFlight(l, st)
+		}
+		return
+	default:
+		return
+	}
+	if in.Err != nil {
+		r.fail(l, in.Index, *in.Err, nil)
+		return
+	}
+	name := l.Name + "." + l.Plan.Steps[in.Index].StepName()
+	c := r.byName(l.Owner, name)
+	if c == nil {
+		if c = r.create(0, l.Owner, name, in.Ident, in.Plan, in.Asked, in.Key); c == nil {
+			r.fail(l, in.Index, Cause{"need", "refused: " + name}, nil)
+			return
+		}
+	} else if c.Ident != in.Ident {
+		r.fail(l, in.Index, Cause{"need", fmt.Sprintf("conflict: %s was made with %q", c.ID, c.Ident)}, nil)
+		return
+	}
+	l.Runs[in.Index] = NeedHeld{ID: c.ID}
+	r.hold(c, HeldByLease{l.ID})
+	if r.up(l, in.Index) {
+		r.next(l)
+		return
+	}
+	r.use(c, Wait{}, nil, OwnerURI{}, "")
+}
+
+func (r *red) started(l *Lease, in Started) {
+	if in.Index < 0 || in.Index >= len(l.Runs) {
+		return
+	}
+	l.Runs[in.Index] = in.Run
+	r.touch(l)
+	switch st := l.State.(type) {
+	case Starting:
+		if st.Next == in.Index {
+			r.next(l)
+		}
+	case Shedding:
+		if st.Next == in.Index {
+			r.afterInFlight(l, st)
+		}
+	default:
+	}
+}
+
+// afterInFlight: step Next's start or lowering returned while shedding.
+func (r *red) afterInFlight(l *Lease, st Shedding) {
+	if st.Resume {
+		r.next(l)
+		return
+	}
+	r.shedNext(l, st.Next)
+}
+
+func (r *red) startFailed(l *Lease, in StartFailed) {
+	switch st := l.State.(type) {
+	case Starting:
+		if st.Next == in.Index {
+			r.fail(l, in.Index, in.Cause, in.Tail)
+		}
+	case Shedding:
+		if st.Next != in.Index {
+			return
+		}
+		if st.Resume {
+			r.fail(l, in.Index, in.Cause, in.Tail)
+			return
+		}
+		r.shedNext(l, in.Index-1)
+	default:
+	}
+}
+
+// fail enters Failed, answers the waiters and starts the cleanup.
+func (r *red) fail(l *Lease, i int, c Cause, tail []string) {
+	r.set(l, Failed{Step: l.Plan.Steps[i].StepName(), Cause: c, Tail: tail})
+	code := StartFail
+	if c.Kind == "foreign" {
+		code = ForeignCode
+	}
+	r.answerWaits(l, code, fmt.Sprintf("%s: %s: %s %s", l.ID, c.Kind, l.Plan.Steps[i].StepName(), c.Line))
+	r.failDependents(l)
+	r.cleanup(l)
+}
+
+// cleanup stops the highest step still up after a failed start, hook first.
+func (r *red) cleanup(l *Lease) {
+	if j := highestUp(l); j >= 0 {
+		r.stopStep(l, j)
+	}
+}
+
+// highestUp is the highest step a failed start's cleanup still has to stop:
+// one that runs. Failed has no cursor, so a stopped step must not count.
+func highestUp(l *Lease) int {
+	for j := len(l.Runs) - 1; j >= 0; j-- {
+		switch run := l.Runs[j].(type) {
+		case ProcUp:
+			return j
+		case JobDone:
+			if run.Live {
+				return j
+			}
+		case ObjectUp:
+			if run.Running {
+				return j
+			}
+		case DirMade:
+			if d, ok := l.Plan.Steps[j].(Dir); ok && d.Class == Scratch {
+				return j
+			}
+		case NotYet, PortClaimed, ProcDown, NeedHeld:
+		}
+	}
+	return -1
+}
+
+func (r *red) answerWaits(l *Lease, code Code, line string) {
+	ws := r.s.Waits[l.ID]
+	delete(r.s.Waits, l.ID)
+	for _, w := range ws {
+		req := w.Req
+		if w.Call != "" {
+			req = r.s.CallWaits[w.Call]
+			delete(r.s.CallWaits, w.Call)
+		}
+		if req != 0 {
+			r.reply(Reply{Req: req, Lease: l.ID, Code: code, Line: line})
+		}
+	}
+}
+
+func (r *red) failDependents(l *Lease) {
+	for _, d := range sortedLeases(r.s) {
+		if st, ok := d.State.(Starting); ok && st.Next < len(d.Runs) {
+			if h, ok := d.Runs[st.Next].(NeedHeld); ok && h.ID == l.ID {
+				r.fail(d, st.Next, Cause{"need", fmt.Sprintf("%s failed", l.ID)}, nil)
+			}
+		}
+	}
+}
+
+// check asks who serves every probed port and exported loopback URL (I8).
+func (r *red) check(l *Lease) {
+	r.emit(l, CheckListeners{ID: l.ID, Ports: checkedPorts(r.s, l)})
+}
+
+func (r *red) checked(l *Lease, in Checked) {
+	for _, lst := range in.Listeners {
+		if !r.mine(l, lst) { // guard:I8
+			r.notMine(l, lst)
+			return
+		}
+	}
+	switch st := l.State.(type) {
+	case Starting:
+		if st.Next != len(l.Plan.Steps) {
+			return
+		}
+		if k := r.firstNotUp(l); k >= 0 {
+			r.next(l)
+			return
+		}
+		r.set(l, Ready{At: in.Now, Load: in.Load})
+		r.served(l)
+		r.readyDependents(l)
+	case Ready:
+		r.served(l)
+	default:
+	}
+}
+
+func (r *red) firstNotUp(l *Lease) int {
+	for i := range l.Runs {
+		if !r.up(l, i) {
+			return i
+		}
+	}
+	return -1
+}
+
+func (r *red) notMine(l *Lease, lst Listener) {
+	line := fmt.Sprintf("port %d answers from outside %s", lst.Port, l.ID)
+	if !lst.Found {
+		line = fmt.Sprintf("nothing listens on port %d", lst.Port)
+	}
+	switch st := l.State.(type) {
+	case Starting:
+		if st.Next == len(l.Plan.Steps) {
+			r.fail(l, len(l.Plan.Steps)-1, Cause{"foreign", line}, nil)
+		}
+	case Ready:
+		r.set(l, Degraded{Cause: Cause{"foreign", line}})
+		r.answerWaits(l, ForeignCode, "foreign: "+line)
+	default:
+	}
+}
+
+// mine: the listener is a member of l, of a lease l needs, or an object
+// carrying one of their marks (I8).
+func (r *red) mine(l *Lease, lst Listener) bool {
+	if !lst.Found {
+		return false
+	}
+	m, ok := lst.Owner.(LeaseMark)
+	if !ok {
+		return false
+	}
+	return slices.Contains(r.closure(l), m.ID)
+}
+
+func (r *red) closure(l *Lease) []LeaseID {
+	ids := []LeaseID{l.ID}
+	for i := 0; i < len(ids); i++ {
+		x := r.s.Leases[ids[i]]
+		if x == nil {
+			continue
+		}
+		for _, run := range x.Runs {
+			if h, ok := run.(NeedHeld); ok && !slices.Contains(ids, h.ID) {
+				ids = append(ids, h.ID)
+			}
+		}
+	}
+	return ids
+}
+
+// served answers every waiter of a ready lease: gets with exports, exec
+// opens by starting their command.
+func (r *red) served(l *Lease) {
+	ws := r.s.Waits[l.ID]
+	delete(r.s.Waits, l.ID)
+	exports, err := expandExports(r.s, l)
+	for _, w := range ws {
+		switch {
+		case w.Call != "":
+			c := r.s.Calls[w.Call]
+			if c == nil {
+				continue
+			}
+			mark := LeaseMark{l.ID, "exec-" + string(c.ID)}
+			r.emit(l, StartExec{Call: c.ID, ID: l.ID, Key: l.Key, Mark: mark, Env: stepEnv(r.s, l, Proc{Name: mark.Step})})
+		case w.Req != 0 && err != nil:
+			r.reply(Reply{Req: w.Req, Lease: l.ID, Code: StartFail, Line: err.Error()})
+		case w.Req != 0:
+			rep := Reply{Req: w.Req, Lease: l.ID, Code: OK, Exports: exports}
+			if w.Warn != "" {
+				rep.Warn = []string{w.Warn}
+			}
+			r.reply(rep)
+		}
+	}
+}
+
+func (r *red) readyDependents(l *Lease) {
+	for _, d := range sortedLeases(r.s) {
+		if st, ok := d.State.(Starting); ok && st.Next < len(d.Runs) {
+			if h, ok := d.Runs[st.Next].(NeedHeld); ok && h.ID == l.ID {
+				r.next(d)
+			}
+		}
+	}
+}
+
+func (r *red) exited(l *Lease, in Exited) {
+	for i, st := range l.Plan.Steps {
+		if st.StepName() != in.Step {
+			continue
+		}
+		switch run := l.Runs[i].(type) {
+		case ProcUp:
+			if run.H != in.H {
+				return // an old process of this step; not the one up now
+			}
+			l.Runs[i] = ProcDown{Last: run.H, Exit: in.Exit, SysV: run.SysV}
+		case JobDone:
+			if _, isProc := st.(Proc); isProc || !run.Live {
+				return
+			}
+			run.Live = false
+			l.Runs[i] = run
+		default:
+			return
+		}
+		r.degrade(l, in)
+		return
+	}
+	if a, ok := l.Added[in.Step]; ok {
+		if run, up := a.Run.(ProcUp); up && run.H == in.H {
+			l.Added[in.Step] = Added{Step: a.Step, Run: ProcDown{Last: run.H, Exit: in.Exit}}
+			r.degrade(l, in)
+		}
+	}
+}
+
+func (r *red) degrade(l *Lease, in Exited) {
+	r.touch(l)
+	if _, ok := l.State.(Ready); ok {
+		kind := "exit"
+		if in.Exit.OOM {
+			kind = "oom"
+		}
+		r.set(l, Degraded{Step: in.Step, Cause: Cause{kind, fmt.Sprintf("exit %d", in.Exit.Code)}})
+	}
+}
