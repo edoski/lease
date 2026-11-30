@@ -36,7 +36,7 @@ func KillGuard(in HookInput, caller string, run Runner) HookOutput {
 	}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
-		if len(f) < 3 || sameOwner(caller, f[2]) {
+		if len(f) < 3 || !slices.Contains(args[1:], f[0]) || sameOwner(caller, f[2]) {
 			continue
 		}
 		return HookOutput{&hookSpecific{
@@ -72,6 +72,9 @@ func killTargets(cmd string, run Runner) []int {
 			case "kill":
 				pids = append(pids, killArgs(a[1:], run)...)
 			case "pkill":
+				if len(a) > 1 && a[1] == "-0" {
+					continue // a liveness probe
+				}
 				pids = append(pids, pgrep(run, pkillArgs(a[1:])...)...)
 			case "killall":
 				for _, args := range killallArgs(a[1:]) {
@@ -101,10 +104,13 @@ func killArgs(args []string, run Runner) []int {
 			continue
 		}
 		if opts && strings.HasPrefix(w, "-") && i == 0 {
-			if w == "-l" || w == "-L" {
-				return nil
+			if w == "-l" || w == "-L" || w == "-0" || w == "-SIG0" {
+				return nil // a list or a liveness probe: no signal sent
 			}
 			if w == "-s" || w == "-n" {
+				if i+1 < len(args) && args[i+1] == "0" {
+					return nil
+				}
 				i++
 			}
 			continue
@@ -209,24 +215,23 @@ func xargsKills(args []string) bool {
 }
 
 // resolvable: every command only reads, so the guard may run it ahead of
-// the agent to learn the pids.
+// the agent to learn the pids. Each stage is a bare allowlisted tool, found
+// on PATH, with no assignment prefix, substitution or redirect to a file.
 func resolvable(cmds []simple) bool {
 	for _, c := range cmds {
-		a := argv(c.words)
-		if len(a) == 0 || !readOnly[base(a[0])] {
+		if len(c.words) == 0 || !readOnly[c.words[0]] {
 			return false
 		}
 		for _, w := range c.words {
-			if strings.Contains(w, ">") && !harmlessRedirect[w] {
-				return false
-			}
-			if strings.Contains(w, "$(") {
+			if strings.ContainsAny(w, "`") || strings.Contains(w, "$(") || strings.Contains(w, "<(") ||
+				(strings.Contains(w, ">") && !harmlessRedirect[w]) {
 				return false
 			}
 		}
-		if base(a[0]) == "awk" {
-			for _, w := range a[1:] {
-				if strings.Contains(w, "system") || strings.Contains(w, "|") || strings.Contains(w, "getline") || strings.Contains(w, ">") {
+		if c.words[0] == "awk" {
+			for _, w := range c.words[1:] {
+				if w == "-f" || strings.HasPrefix(w, "--") || strings.HasPrefix(w, "-i") || strings.HasPrefix(w, "-l") || strings.HasPrefix(w, "-E") ||
+					strings.Contains(w, "system") || strings.Contains(w, "getline") || strings.Contains(w, "|") || strings.Contains(w, "@") {
 					return false
 				}
 			}
@@ -237,7 +242,7 @@ func resolvable(cmds []simple) bool {
 
 var readOnly = map[string]bool{
 	"lsof": true, "pgrep": true, "pidof": true, "ps": true, "grep": true, "egrep": true, "fgrep": true,
-	"awk": true, "cut": true, "head": true, "tail": true, "sort": true, "uniq": true, "tr": true,
+	"awk": true, "cut": true, "head": true, "tail": true, "tr": true,
 }
 
 var harmlessRedirect = map[string]bool{">/dev/null": true, "2>/dev/null": true, "2>&1": true, "&>/dev/null": true}

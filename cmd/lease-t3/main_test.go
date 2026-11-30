@@ -7,19 +7,44 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
 
-// build compiles lease-t3 and a fake `lease` whose `owns` names one leased
-// pid, owned by another thread.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if binPath != "" {
+		os.RemoveAll(filepath.Dir(binPath))
+	}
+	os.Exit(code)
+}
+
+var (
+	buildOnce sync.Once
+	binPath   string
+	buildErr  error
+)
+
+// build compiles lease-t3 once, and writes a fake `lease` whose `owns` names
+// one leased pid, owned by another thread.
 func build(t *testing.T, leasedPid int) (bin, path string) {
 	t.Helper()
-	dir := t.TempDir()
-	bin = filepath.Join(dir, "lease-t3")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
+	buildOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "lease-t3-bin-")
+		if err != nil {
+			buildErr = err
+			return
+		}
+		binPath = filepath.Join(dir, "lease-t3")
+		if out, err := exec.Command("go", "build", "-o", binPath, ".").CombinedOutput(); err != nil {
+			buildErr = fmt.Errorf("%v\n%s", err, out)
+		}
+	})
+	if buildErr != nil {
+		t.Fatalf("build: %v", buildErr)
 	}
+	dir := t.TempDir()
 	fake := fmt.Sprintf(`#!/bin/sh
 [ "$1" = owns ] || exit 2
 shift
@@ -29,7 +54,7 @@ exit 0
 	if err := os.WriteFile(filepath.Join(dir, "lease"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return bin, dir + string(os.PathListSeparator) + os.Getenv("PATH")
+	return binPath, dir + string(os.PathListSeparator) + os.Getenv("PATH")
 }
 
 func runHook(t *testing.T, bin, path, name, cmd, agent string) map[string]any {
@@ -108,6 +133,19 @@ func TestInstallBinary(t *testing.T) {
 		out, err := exec.Command(bin, "install", "--config", cfg).CombinedOutput()
 		if err != nil || !strings.Contains(string(out), want) {
 			t.Fatalf("run %d: %v %s", i, err, out)
+		}
+	}
+}
+
+// A misconfigured hook passes the call: exit 2 would block every Bash call.
+func TestMisconfiguredHookPasses(t *testing.T) {
+	bin, _ := build(t, 0)
+	for _, args := range [][]string{{"hook", "killguard"}, {"hook"}, {"hook", "stamp", "extra"}} {
+		c := exec.Command(bin, args...)
+		c.Stdin = strings.NewReader(`{"tool_name":"Bash","tool_input":{"command":"kill 1"}}`)
+		out, err := c.Output()
+		if err != nil || len(out) != 0 {
+			t.Errorf("%v: err=%v stdout=%q", args, err, out)
 		}
 	}
 }

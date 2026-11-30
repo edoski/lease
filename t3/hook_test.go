@@ -208,3 +208,64 @@ func TestSplitShell(t *testing.T) {
 		t.Fatal("pipe marks wrong")
 	}
 }
+
+// Nothing that could write, run code or pick its own binary is ever run
+// ahead of the agent.
+func TestKillGuardRunsOnlyReadOnly(t *testing.T) {
+	for _, cmd := range []string{
+		"grep \"`touch /tmp/p`\" /dev/null | xargs kill",
+		"kill $(grep \"`touch /tmp/p`\" f)",
+		"grep $(touch /tmp/p) f | xargs kill",
+		"sort -o /tmp/x f | xargs kill",
+		"uniq in out | xargs kill",
+		"PATH=/tmp/x ps aux | xargs kill",
+		"LD_PRELOAD=/tmp/x.so lsof -ti:1 | xargs kill",
+		"./ps | xargs kill",
+		"sudo lsof -ti:1 | xargs kill",
+		"awk -f evil.awk f | xargs kill",
+		"awk '@include \"x\"' f | xargs kill",
+		"grep x <(touch /tmp/p) | xargs kill",
+		"ps > /tmp/out | xargs kill",
+	} {
+		w := &world{}
+		KillGuard(bash(cmd, ""), "t3:thread/me", w.run)
+		for _, r := range w.ran {
+			if strings.HasPrefix(r, "sh -c") {
+				t.Errorf("%q: ran %q", cmd, r)
+			}
+		}
+	}
+}
+
+// Commands that send no signal, or only write a script, pass untouched.
+func TestKillGuardPassesNonKills(t *testing.T) {
+	w := &world{
+		out:    map[string]string{"pgrep -f vite": "600\n"},
+		leased: map[int][2]string{600: {"web-bbbbb", "t3:thread/other"}},
+	}
+	for _, cmd := range []string{
+		"kill -0 600",
+		"kill -s 0 600",
+		"pkill -0 -f vite",
+		"cat > stop.sh <<'EOF'\npkill -f vite\nkill 600\nEOF",
+		"cat <<EOF | sh -n\nkill 600\nEOF",
+	} {
+		w.ran = nil
+		if out := KillGuard(bash(cmd, ""), "t3:thread/me", w.run); out.Specific != nil {
+			t.Errorf("%q: refused (ran %q)", cmd, w.ran)
+		}
+	}
+	if out := KillGuard(bash(`kill "$(echo ")")" 600`, ""), "t3:thread/me", w.run); out.Specific == nil {
+		t.Error("a quoted ) inside $(…) hid the kill of 600")
+	}
+}
+
+// Only lines naming a pid the guard asked about can refuse.
+func TestKillGuardReadsOnlyAskedPids(t *testing.T) {
+	run := func(name string, args ...string) (string, error) {
+		return "WARN lease is shedding x\n77 web-x t3:thread/other\n", nil
+	}
+	if out := KillGuard(bash("kill 600", ""), "t3:thread/me", run); out.Specific != nil {
+		t.Fatalf("refused on a line about another pid: %s", out.Specific.Reason)
+	}
+}

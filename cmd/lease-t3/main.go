@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/edoski/lease/owner"
@@ -54,10 +55,7 @@ func main() {
 			fmt.Println(a)
 		}
 	case "hook":
-		if len(args) != 2 {
-			usage()
-		}
-		hook(args[1])
+		hook(args[1:])
 	case "install":
 		fs := flag.NewFlagSet("install", flag.ExitOnError)
 		config := fs.String("config", "", "machine config to edit")
@@ -91,8 +89,14 @@ func serve(db string) {
 }
 
 // hook runs one Claude Code PreToolUse hook. A hook never blocks a call
-// through its own failure: on any error it prints nothing and exits 0.
-func hook(name string) {
+// through its own failure: on any error, a misconfigured name included, it
+// prints nothing on stdout and exits 0 (exit 2 would block every Bash call).
+func hook(args []string) {
+	if len(args) != 1 || (args[0] != "stamp" && args[0] != "kill-guard") {
+		fmt.Fprintln(os.Stderr, "lease-t3: unknown hook; use hook stamp or hook kill-guard")
+		return
+	}
+	name := args[0]
 	b, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		return
@@ -112,17 +116,19 @@ func hook(name string) {
 			caller = t3.Owner{Thread: thread, Agent: in.AgentID}.String()
 		}
 		out = t3.KillGuard(in, caller, run)
-	default:
-		usage()
 	}
 	os.Stdout.Write(out.JSON())
 }
 
-// run runs a read-only resolver with a two-second bound.
+// run runs a read-only resolver with a two-second bound, in its own process
+// group, so the bound also ends every stage of a pipeline it started.
 func run(name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 500 * time.Millisecond
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	err := cmd.Run()

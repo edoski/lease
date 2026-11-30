@@ -109,6 +109,11 @@ func splitShell(s string) []simple {
 			}
 			word.WriteString("$(" + s[i+1:i+1+j] + ")")
 			i += j + 1
+		case c == '<' && i+1 < len(s) && s[i+1] == '<':
+			// A heredoc's body is data, not commands: stop here, so the
+			// guard resolves fewer targets rather than reading the body.
+			flushCmd(i, false)
+			return out
 		default:
 			mark(i)
 			word.WriteByte(c)
@@ -128,6 +133,12 @@ func closeParen(s string, open int) int {
 		case '\'':
 			if j := strings.IndexByte(s[i+1:], '\''); j >= 0 {
 				i += j + 1
+			}
+		case '"':
+			for i++; i < len(s) && s[i] != '"'; i++ {
+				if s[i] == '\\' {
+					i++
+				}
 			}
 		case '(':
 			depth++
