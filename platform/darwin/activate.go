@@ -38,7 +38,10 @@ func Listener() (*net.UnixListener, error) {
 	if r != 0 {
 		return nil, fmt.Errorf("launch_activate_socket: %w", unix.Errno(r))
 	}
-	if fds == nil || cnt < 1 {
+	if cnt < 1 {
+		if fds != nil {
+			syscall_syscall(libc_free_trampoline_addr, uintptr(unsafe.Pointer(fds)), 0, 0)
+		}
 		return nil, fmt.Errorf("launch_activate_socket: no socket for %q", SocketName)
 	}
 	all := unsafe.Slice(fds, cnt)

@@ -5,6 +5,7 @@ package darwin
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -27,7 +28,10 @@ import (
 
 // testd is a minimal daemon over the real activation and platform, shaped
 // like P5's leased: `get` spawns or reuses a lease's process, `rm` kills
-// it, and it exits once it supervises nothing, no sooner than Floor.
+// it, and it exits once it supervises nothing, no sooner than Floor. Only
+// the accepting goroutine exits, after one last non-blocking accept under
+// the lock, so no accepted connection is ever dropped by the exit; that
+// last accept is also the idle check at activation (P5).
 func testd() {
 	launched := time.Now()
 	root := os.Getenv("LEASE_TESTD_ROOT")
@@ -44,7 +48,7 @@ func testd() {
 		logf("platform: %v", err)
 		os.Exit(1)
 	}
-	d := &daemon{p: p, live: map[core.ProcHandle]bool{}, launched: launched, logf: logf}
+	d := &daemon{p: p, ln: ln, live: map[core.ProcHandle]bool{}, launched: launched, logf: logf}
 	ents, _ := os.ReadDir(root)
 	for _, e := range ents { // adoption: what a killed daemon left runs on
 		if len(e.Name()) == 5 && e.IsDir() {
@@ -56,34 +60,39 @@ func testd() {
 	}
 	logf("activated in %v, adopted %d", time.Since(launched), len(d.live))
 	d.mu.Lock()
-	if d.idle() {
-		c, err := platform.AcceptNow(ln)
-		switch {
-		case err != nil:
-			logf("accept now: %v", err)
-		case c == nil:
-			d.maybeExit("activated with nothing pending")
-		default:
-			d.conns++
-			go d.serve(c)
-		}
-	}
+	d.maybeExit("activated")
 	d.mu.Unlock()
 	for {
 		c, err := ln.Accept()
-		if err != nil {
+		d.mu.Lock()
+		switch {
+		case err == nil:
+			d.conns++
+			go d.serve(c)
+		case errors.Is(err, os.ErrDeadlineExceeded): // maybeExit woke us
+			ln.SetDeadline(time.Time{})
+			if d.idle() && time.Since(d.launched) >= Floor {
+				c, err := platform.AcceptNow(ln)
+				if err == nil && c == nil {
+					logf("idle exit")
+					os.Exit(0)
+				}
+				if c != nil {
+					d.conns++
+					go d.serve(c)
+				}
+			}
+		default:
 			logf("accept: %v", err)
 			os.Exit(1)
 		}
-		d.mu.Lock()
-		d.conns++
 		d.mu.Unlock()
-		go d.serve(c)
 	}
 }
 
 type daemon struct {
 	p        *Darwin
+	ln       *net.UnixListener
 	mu       sync.Mutex
 	conns    int
 	live     map[core.ProcHandle]bool
@@ -93,8 +102,9 @@ type daemon struct {
 
 func (d *daemon) idle() bool { return d.conns == 0 && len(d.live) == 0 }
 
-// maybeExit: no timer but the OS floor; called at activation, on every
-// connection close and on every exit it watches. Holds d.mu.
+// maybeExit wakes the accepting goroutine to decide the exit when the
+// daemon is idle: at activation, on every connection close and on every
+// exit it watches. No timer but the OS floor. Holds d.mu.
 func (d *daemon) maybeExit(why string) {
 	if !d.idle() {
 		return
@@ -103,8 +113,7 @@ func (d *daemon) maybeExit(why string) {
 		time.AfterFunc(left, func() { d.mu.Lock(); defer d.mu.Unlock(); d.maybeExit(why + ", at the floor") })
 		return
 	}
-	d.logf("idle exit (%s)", why)
-	os.Exit(0)
+	d.ln.SetDeadline(time.Now())
 }
 
 func (d *daemon) supervise(h core.ProcHandle) {

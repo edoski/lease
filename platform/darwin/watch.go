@@ -3,6 +3,7 @@
 package darwin
 
 import (
+	"fmt"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -56,11 +57,11 @@ func (w *watcher) loop() {
 	evs := make([]unix.Kevent_t, 64)
 	for {
 		n, err := unix.Kevent(w.kq, nil, evs, nil)
-		if err != nil {
-			if err == unix.EINTR {
-				continue
-			}
-			return
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil { // a watch that can never fire would keep the daemon up for good
+			panic(fmt.Sprintf("darwin: kevent on the exit watcher: %v", err))
 		}
 		for _, ev := range evs[:n] {
 			w.fire(int(ev.Ident), nil)

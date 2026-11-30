@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Agent is the LaunchAgent that socket-activates the daemon: launchd holds
@@ -113,8 +114,16 @@ func (a Agent) Uninstall(dir string) error {
 	return err
 }
 
+// bootout unloads the agent and waits, at most 5 s, until launchd has let
+// go of it: a bootstrap straight after a bootout can fail with "Operation
+// already in progress".
 func (a Agent) bootout() {
-	exec.Command("launchctl", "bootout", domain()+"/"+a.Label).Run()
+	if exec.Command("launchctl", "bootout", domain()+"/"+a.Label).Run() != nil {
+		return
+	}
+	for deadline := time.Now().Add(5 * time.Second); a.Loaded() && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // Loaded reports whether launchd knows the agent's label.

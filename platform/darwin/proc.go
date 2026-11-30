@@ -3,8 +3,6 @@
 package darwin
 
 import (
-	"bytes"
-	"encoding/binary"
 	"os"
 	"sync"
 
@@ -32,17 +30,13 @@ func handleOf(pid int) (core.ProcHandle, bool) {
 	return core.ProcHandle{Pid: pid, StartUs: startUs(k)}, true
 }
 
-// args is what KERN_PROCARGS2 gives for one process: its executable and
-// the TMPDIR of its initial environment ("" when unreadable or unset). An
-// exec keeps the pid and start time but changes the command name, so the
-// cache key carries the name.
-type args struct {
-	exe, tmpdir string
-}
-
+// An exec keeps the pid and start time, so the cache key also carries the
+// command name and whether the process has exec'd since its fork: a fork
+// read before its exec shows its parent's arguments.
 type argsKey struct {
-	h    core.ProcHandle
-	comm [17]byte
+	h     core.ProcHandle
+	comm  [17]byte
+	execd bool
 }
 
 // fill reads the arguments of processes not seen before. After a daemon's
@@ -52,18 +46,22 @@ func (t *table) fill(miss []argsKey) {
 	got := make([]args, len(miss))
 	workers := min(8, 1+len(miss)/64)
 	var wg sync.WaitGroup
+	ok := make([]bool, len(miss))
 	for w := range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := w; i < len(miss); i += workers {
-				got[i] = readArgs(miss[i].h.Pid)
+				got[i], ok[i] = readArgs(miss[i].h.Pid)
 			}
 		}()
 	}
 	wg.Wait()
 	for i, k := range miss {
-		t.cache[k] = got[i]
+		t.got[k] = got[i]
+		if ok[i] {
+			t.cache[k] = got[i]
+		}
 	}
 }
 
@@ -73,11 +71,14 @@ type table struct {
 	mu    sync.Mutex
 	uid   uint32
 	cache map[argsKey]args
+	got   map[argsKey]args // this read's answers, cached or not
 }
 
 func newTable() *table {
 	return &table{uid: uint32(os.Getuid()), cache: map[argsKey]args{}}
 }
+
+const pExec = 0x4000 // P_EXEC: the process exec'd since its fork
 
 func (t *table) read() ([]proc, error) {
 	ks, err := unix.SysctlKinfoProcSlice("kern.proc.all")
@@ -87,6 +88,7 @@ func (t *table) read() ([]proc, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	seen := make(map[argsKey]bool, len(ks))
+	t.got = map[argsKey]args{}
 	keys := make([]argsKey, 0, len(ks)/2)
 	out := make([]proc, 0, len(ks)/2)
 	var miss []argsKey
@@ -95,8 +97,10 @@ func (t *table) read() ([]proc, error) {
 		if k.Eproc.Ucred.Uid != t.uid || k.Proc.P_stat == szomb || k.Proc.P_pid <= 1 {
 			continue
 		}
-		key := argsKey{h: core.ProcHandle{Pid: int(k.Proc.P_pid), StartUs: startUs(k)}, comm: k.Proc.P_comm}
-		if _, ok := t.cache[key]; !ok && !seen[key] {
+		key := argsKey{h: core.ProcHandle{Pid: int(k.Proc.P_pid), StartUs: startUs(k)}, comm: k.Proc.P_comm, execd: k.Proc.P_flag&pExec != 0}
+		if c, ok := t.cache[key]; ok {
+			t.got[key] = c
+		} else if !seen[key] {
 			miss = append(miss, key)
 		}
 		seen[key] = true
@@ -105,8 +109,8 @@ func (t *table) read() ([]proc, error) {
 	}
 	t.fill(miss)
 	for i, key := range keys {
-		a := t.cache[key]
-		out[i].exe, out[i].tmpdir = a.exe, a.tmpdir
+		a := t.got[key]
+		out[i].exe, out[i].env, out[i].tmpdir = a.exe, a.env, a.tmpdir
 	}
 	for key := range t.cache {
 		if !seen[key] {
@@ -116,41 +120,12 @@ func (t *table) read() ([]proc, error) {
 	return out, nil
 }
 
-// readArgs parses KERN_PROCARGS2: argc, the exec path, padding, argc
-// arguments, then the environment. On macOS 27 a non-root reader gets no
-// environment for Apple binaries and Postgres backends (E1).
-func readArgs(pid int) args {
+// readArgs reads one process's KERN_PROCARGS2; false when it cannot,
+// such as for a process mid-exec or exiting.
+func readArgs(pid int) (args, bool) {
 	b, err := unix.SysctlRaw("kern.procargs2", pid)
-	if err != nil || len(b) < 4 {
-		return args{}
+	if err != nil {
+		return args{}, false
 	}
-	argc := int(binary.LittleEndian.Uint32(b))
-	b = b[4:]
-	i := bytes.IndexByte(b, 0)
-	if i < 0 {
-		return args{}
-	}
-	a := args{exe: string(b[:i])}
-	b = b[i:]
-	for len(b) > 0 && b[0] == 0 {
-		b = b[1:]
-	}
-	for n := 0; len(b) > 0; n++ {
-		i := bytes.IndexByte(b, 0)
-		if i < 0 {
-			i = len(b)
-		}
-		s := b[:i]
-		if i == 0 {
-			break // the end of the strings area
-		}
-		if n >= argc {
-			if v, ok := bytes.CutPrefix(s, []byte("TMPDIR=")); ok {
-				a.tmpdir = string(v)
-				break
-			}
-		}
-		b = b[min(i+1, len(b)):]
-	}
-	return a
+	return parseArgs(b)
 }

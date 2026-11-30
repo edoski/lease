@@ -142,20 +142,19 @@ func helper() {
 	noTmp := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TMPDIR=") })
 	switch mode {
 	case "sleep":
-	case "tree": // children the closure must find, as eve's services and Postgres need
-		self, _ := os.Executable()
-		session := exec.Command(self)
+	case "tree": // children whose env macOS hides, as Postgres backends and Apple binaries
+		session := exec.Command("/bin/sleep", "3600")
 		session.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		report(args[0], map[string]int{
 			"plain":   start(os.Environ(), "sleep"),
-			"noTmp":   start(noTmp, "sleep"),
-			"session": startCmd(session, append(noTmp, helperVar+"=sleep")), // its own group: only its parent links it
+			"session": startCmd(session, os.Environ()), // its own group: only its parent links it
 			"sh":      startCmd(exec.Command("/bin/sh", "-c", "/bin/sleep 3600 & wait"), os.Environ()),
+			"noTmp":   start(noTmp, "sleep"), // a readable env without TMPDIR: no member
 		})
-	case "orphaner": // a child with no TMPDIR, then exit on USR1
+	case "orphaner": // a child whose env macOS hides, then exit on USR1
 		c := make(chan os.Signal, 1)
 		signal.Notify(c, syscall.SIGUSR1)
-		report(args[0], start(noTmp, "sleep"))
+		report(args[0], startCmd(exec.Command("/bin/sleep", "3600"), os.Environ()))
 		<-c
 		os.Exit(0)
 	case "forker": // on TERM, start a child and keep running
@@ -270,24 +269,33 @@ func (m *mac) step(step string) map[int]core.ProcHandle {
 	return out
 }
 
-// TestClosure: children with no TMPDIR to read are members through their
-// parent or group leader: one in its own session, an Apple binary whose env
-// macOS hides, and an orphan whose parent exited, also for a restarted
-// daemon. With the parent rule removed, the session child is lost.
+// TestClosure: children whose env macOS hides are members through their
+// parent or group leader: one in its own session, a shell's child, and an
+// orphan whose parent exited, also for a restarted daemon. A child whose
+// env is readable but has no TMPDIR is no member, as on Linux. With the
+// parent rule removed, the session child is lost.
 func TestClosure(t *testing.T) {
 	m := setupMac(t)
 	h := m.spawn("app", "tree", filepath.Join(m.dir, "tree"))
 	var tree map[string]int
 	m.read("tree", &tree)
-	time.Sleep(100 * time.Millisecond) // the shell starts its sleep
-	ms := m.step("app")
-	for name, pid := range tree {
-		if _, ok := ms[pid]; !ok {
-			t.Errorf("%s child %d is no member", name, pid)
+	t.Cleanup(func() { syscall.Kill(tree["noTmp"], syscall.SIGKILL) })
+	var ms map[int]core.ProcHandle
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if ms = m.step("app"); len(ms) >= 5 { // tree, plain, session, sh and sh's sleep
+			break
 		}
 	}
-	if _, ok := ms[h.Pid]; !ok || len(ms) != 6 { // tree, plain, noTmp, session, sh and sh's sleep
-		t.Errorf("%d members, want 6: %v", len(ms), ms)
+	for _, name := range []string{"plain", "session", "sh"} {
+		if _, ok := ms[tree[name]]; !ok {
+			t.Errorf("%s child %d is no member", name, tree[name])
+		}
+	}
+	if _, ok := ms[tree["noTmp"]]; ok {
+		t.Error("a child with a readable env and no TMPDIR is a member")
+	}
+	if _, ok := ms[h.Pid]; !ok || len(ms) != 5 {
+		t.Errorf("%d members, want 5: %v", len(ms), ms)
 	}
 
 	o := m.spawn("orph", "orphaner", filepath.Join(m.dir, "orph"))

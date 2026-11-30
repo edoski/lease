@@ -3,8 +3,8 @@
 package darwin
 
 import (
-	"unsafe"
-	_ "unsafe" // for go:linkname
+	"encoding/binary"
+	"unsafe" // and go:linkname
 
 	"golang.org/x/sys/unix"
 )
@@ -66,14 +66,14 @@ func listens(pid int, port uint16) bool {
 	}
 	si := make([]byte, sizeofSocketFDInfo)
 	for off := 0; off+sizeofProcFDInfo <= n; off += sizeofProcFDInfo {
-		fd := int(int32(le32(fds[off:])))
-		if le32(fds[off+4:]) != proxFDTypeSocket {
+		fd := int(int32(binary.LittleEndian.Uint32(fds[off:])))
+		if binary.LittleEndian.Uint32(fds[off+4:]) != proxFDTypeSocket {
 			continue
 		}
 		if procPidfdinfo(pid, fd, procPidFDSocketInfo, si) != sizeofSocketFDInfo {
 			continue
 		}
-		if le32(si[offSoiKind:]) != sockinfoTCP || le32(si[offTcpsiState:]) != tsiSListen {
+		if binary.LittleEndian.Uint32(si[offSoiKind:]) != sockinfoTCP || binary.LittleEndian.Uint32(si[offTcpsiState:]) != tsiSListen {
 			continue
 		}
 		if uint16(si[offInsiLport])<<8|uint16(si[offInsiLport+1]) == port {

@@ -17,7 +17,8 @@ type proc struct {
 	h          core.ProcHandle
 	ppid, pgid int
 	exe        string // the executable's path; "" when unreadable
-	tmpdir     string // TMPDIR of its initial environment; "" when unreadable or unset
+	env        bool   // its initial environment is readable
+	tmpdir     string // TMPDIR of that environment; "" when unreadable or unset
 }
 
 // mark is what a member belongs to: a step of a lease (step "" when its
@@ -29,11 +30,13 @@ type mark struct {
 }
 
 // member is a live process and its mark. The backend remembers each one it
-// spawned or found (§6's stamps) until its process exits and no live
-// process is in the group it led.
+// spawned or found (§6's stamps) until its process exits. seq orders the
+// stamps against table reads, so a scan never prunes a stamp added after
+// its table was read.
 type member struct {
-	h core.ProcHandle
-	m mark
+	h   core.ProcHandle
+	m   mark
+	seq uint64
 }
 
 // resolve applies §6's membership rules to one table of live processes and
@@ -41,41 +44,30 @@ type member struct {
 //
 //  1. a stamp whose handle the process still matches;
 //  2. (Linux only: the cgroup);
-//  3. a TMPDIR under the root names a step, a lease or a call; a TMPDIR
-//     anywhere else names nothing, and no closure overrides it;
-//  4. with no TMPDIR to read: the call whose CLI is its parent, else its
-//     parent's mark, else its group leader's (a live member, or a stamped
-//     leader that exited while its group lives on).
+//  3. a readable environment decides alone: a TMPDIR under the root names a
+//     step, a lease or a call; any other TMPDIR, or none, names nothing;
+//  4. an unreadable environment: the call whose CLI is its parent, else its
+//     parent's mark, else its live group leader's.
 //
 // A process whose executable, or any ancestor's, is in skip is no member.
-// calls are the open calls' ids, each its CLI's handle.
-func resolve(root core.AbsPath, skip []core.AbsPath, procs []proc, stamps []member, calls []core.CallID) map[int]member {
+// skip holds absolute paths with symlinks resolved. calls are the open
+// calls' ids, each its CLI's handle.
+func resolve(root core.AbsPath, skip map[string]bool, procs []proc, stamps []member, calls []core.CallID) map[int]member {
 	r := &resolver{
 		root:    root,
-		skip:    map[string]bool{},
+		skip:    skip,
 		procs:   make(map[int]*proc, len(procs)),
 		stamped: map[int]member{},
-		leaders: map[int]mark{},
 		clis:    map[int]core.CallID{},
 		memo:    map[int]memo{},
 		skipped: map[int]bool{},
-	}
-	for _, s := range skip {
-		r.skip[string(s)] = true
-		if real, err := filepath.EvalSymlinks(string(s)); err == nil {
-			r.skip[real] = true
-		}
 	}
 	for i := range procs {
 		r.procs[procs[i].h.Pid] = &procs[i]
 	}
 	for _, s := range stamps {
-		p, live := r.procs[s.h.Pid]
-		switch {
-		case live && s.h.Same(p.h):
+		if p, live := r.procs[s.h.Pid]; live && s.h.Same(p.h) {
 			r.stamped[s.h.Pid] = s
-		case !live:
-			r.leaders[s.h.Pid] = s.m // its pid stays reserved while its group lives
 		}
 	}
 	for _, id := range calls {
@@ -89,6 +81,19 @@ func resolve(root core.AbsPath, skip []core.AbsPath, procs []proc, stamps []memb
 	for pid, p := range r.procs {
 		if m, ok := r.of(pid); ok {
 			out[pid] = member{h: p.h, m: m}
+		}
+	}
+	return out
+}
+
+// skipSet is [members] skip as resolve reads it: each path and the path
+// its symlinks resolve to.
+func skipSet(skip []core.AbsPath) map[string]bool {
+	out := map[string]bool{}
+	for _, s := range skip {
+		out[string(s)] = true
+		if real, err := filepath.EvalSymlinks(string(s)); err == nil {
+			out[real] = true
 		}
 	}
 	return out
@@ -116,7 +121,6 @@ type resolver struct {
 	skip    map[string]bool
 	procs   map[int]*proc
 	stamped map[int]member // stamps of live processes
-	leaders map[int]mark   // stamps of exited processes, by the pid their group keeps
 	clis    map[int]core.CallID
 	memo    map[int]memo
 	skipped map[int]bool
@@ -140,7 +144,7 @@ func (r *resolver) resolve(pid int) (mark, bool) {
 	if s, ok := r.stamped[pid]; ok {
 		return s.m, true
 	}
-	if p.tmpdir != "" {
+	if p.env {
 		k, step, call, ok := platform.MarkOfTmp(r.root, p.tmpdir)
 		if !ok {
 			return mark{}, false
@@ -166,12 +170,7 @@ func (r *resolver) closure(p *proc) (mark, bool) {
 		}
 	}
 	if p.pgid > 1 && p.pgid != p.h.Pid {
-		if _, live := r.procs[p.pgid]; live {
-			return r.of(p.pgid)
-		}
-		if m, ok := r.leaders[p.pgid]; ok {
-			return m, true
-		}
+		return r.of(p.pgid)
 	}
 	return mark{}, false
 }
@@ -190,22 +189,21 @@ func (r *resolver) isSkipped(pid, depth int) bool {
 	return v
 }
 
-// remember folds a scan's members into the stamps, and drops each stamp
-// whose process is gone and whose group is empty. It reports whether the
-// set changed, so the backend persists only then.
-func remember(stamps []member, found map[int]member, procs []proc) ([]member, bool) {
+// remember folds a scan's members into the stamps, as seq, and drops each
+// stamp whose process the scan's table, read at gen, shows gone. A stamp
+// added after the table was read (seq > gen) is kept: a spawn during the
+// read is not in the table, and only a later scan may prune it. It reports
+// whether the set changed, so the backend persists only then.
+func remember(stamps []member, found map[int]member, procs []proc, gen, seq uint64) ([]member, bool) {
 	live := map[int]core.ProcHandle{}
-	groups := map[int]bool{}
 	for _, p := range procs {
 		live[p.h.Pid] = p.h
-		groups[p.pgid] = true
 	}
 	var out []member
 	have := map[core.ProcHandle]bool{}
 	changed := false
 	for _, s := range stamps {
-		h, ok := live[s.h.Pid]
-		if (ok && s.h.Same(h)) || (!ok && groups[s.h.Pid]) {
+		if h, ok := live[s.h.Pid]; s.seq > gen || ok && s.h.Same(h) {
 			out = append(out, s)
 			have[s.h] = true
 			continue
@@ -220,6 +218,7 @@ func remember(stamps []member, found map[int]member, procs []proc) ([]member, bo
 	for _, pid := range pids {
 		m := found[pid]
 		if !have[m.h] {
+			m.seq = seq
 			out = append(out, m)
 			have[m.h] = true
 			changed = true

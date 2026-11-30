@@ -9,6 +9,7 @@
 package darwin
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,12 +39,14 @@ type Config struct {
 
 // Darwin is the backend. It is safe for concurrent use.
 type Darwin struct {
-	cfg Config
-	tab *table
-	w   *watcher
+	cfg  Config
+	skip map[string]bool
+	tab  *table
+	w    *watcher
 
 	mu     sync.Mutex
 	stamps []member       // persisted in <root>/stamps.json
+	seq    uint64         // bumped at every stamp added and every table read
 	kids   map[int]*child // processes this daemon spawned, until reaped
 	exited map[core.ProcHandle]core.ExitInfo
 }
@@ -70,7 +73,7 @@ func New(cfg Config) (*Darwin, error) {
 	if err := os.MkdirAll(string(cfg.Root), 0o700); err != nil {
 		return nil, err
 	}
-	d := &Darwin{cfg: cfg, tab: newTable(), kids: map[int]*child{}, exited: map[core.ProcHandle]core.ExitInfo{}}
+	d := &Darwin{cfg: cfg, skip: skipSet(cfg.Skip), tab: newTable(), kids: map[int]*child{}, exited: map[core.ProcHandle]core.ExitInfo{}}
 	w, err := newWatcher(d.Same)
 	if err != nil {
 		return nil, err
@@ -106,8 +109,6 @@ func (d *Darwin) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.Proc
 		}
 		files[i] = f
 	}
-	d.mu.Lock() // the reaper must find the child once it is started
-	defer d.mu.Unlock()
 	pr, err := os.StartProcess(string(s.Exe), s.Argv, &os.ProcAttr{
 		Dir: string(s.Dir), Env: platform.StepEnv(s.Env, d.cfg.Root, k, step, d.cfg.DropEnv), Files: files,
 		Sys: &syscall.SysProcAttr{Setsid: true},
@@ -123,9 +124,12 @@ func (d *Darwin) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.Proc
 	}
 	h := core.ProcHandle{Pid: pr.Pid, StartUs: startUs(kp)}
 	c := &child{h: h, done: make(chan struct{})}
-	d.kids[h.Pid] = c
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.kids[h.Pid] = c // before Spawn returns, so Watch finds it
 	go d.reap(pr, c)
-	stamps := append(slices.Clone(d.stamps), member{h: h, m: mark{key: k, step: step}})
+	d.seq++
+	stamps := append(slices.Clone(d.stamps), member{h: h, m: mark{key: k, step: step}, seq: d.seq})
 	if err := writeStamps(d.stampsPath(), stamps); err != nil {
 		unix.Kill(h.Pid, unix.SIGKILL) // a spawn a restarted daemon could not adopt is no spawn
 		return core.ProcHandle{}, err
@@ -209,6 +213,9 @@ func (d *Darwin) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
 // scan reads the process table once, resolves membership, and remembers
 // every member found until its process exits (§6).
 func (d *Darwin) scan() (map[int]member, error) {
+	d.mu.Lock()
+	gen := d.seq
+	d.mu.Unlock()
 	procs, err := d.tab.read()
 	if err != nil {
 		return nil, err
@@ -216,8 +223,9 @@ func (d *Darwin) scan() (map[int]member, error) {
 	calls := d.calls()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	found := resolve(d.cfg.Root, d.cfg.Skip, procs, d.stamps, calls)
-	if stamps, changed := remember(d.stamps, found, procs); changed {
+	found := resolve(d.cfg.Root, d.skip, procs, d.stamps, calls)
+	d.seq++
+	if stamps, changed := remember(d.stamps, found, procs, gen, d.seq); changed {
 		d.stamps = stamps
 		if err := writeStamps(d.stampsPath(), stamps); err != nil {
 			return nil, err
@@ -240,8 +248,9 @@ func (d *Darwin) calls() []core.CallID {
 
 // Kill signals every member of the step ("" the whole lease) by verified
 // stamp, waits up to grace for them to exit, then KILLs until none is left.
-// Members that appear while it waits, such as a launcher's late children,
-// get the same treatment.
+// While it waits it checks the known members every 5 ms, and rescans the
+// table when one exits or every 100 ms, so members born during the stop,
+// such as a launcher's late children, get the same treatment.
 func (d *Darwin) Kill(k core.Key, step string, sig core.Signal, grace time.Duration) error {
 	s, ok := signals[sig]
 	if !ok {
@@ -249,16 +258,21 @@ func (d *Darwin) Kill(k core.Key, step string, sig core.Signal, grace time.Durat
 	}
 	deadline := time.Now().Add(grace)
 	sent := map[core.ProcHandle]bool{}
-	var killing time.Time
+	var killing, scanned time.Time
+	var ms []member
 	for {
-		ms, err := d.of(k, step)
-		if err != nil {
-			return err
-		}
-		if len(ms) == 0 {
-			return nil
-		}
 		now := time.Now()
+		gone := slices.ContainsFunc(ms, func(m member) bool { return !d.Same(m.h) })
+		if ms == nil || gone || now.Sub(scanned) >= 100*time.Millisecond || !killing.IsZero() {
+			var err error
+			if ms, err = d.of(k, step); err != nil {
+				return err
+			}
+			if len(ms) == 0 {
+				return nil
+			}
+			scanned = now
+		}
 		if killing.IsZero() && !now.Before(deadline) {
 			killing = now
 		}
@@ -336,8 +350,8 @@ func (d *Darwin) Load() core.LoadStamp {
 	var ls core.LoadStamp
 	if raw, err := unix.SysctlRaw("vm.loadavg"); err == nil && len(raw) >= 24 {
 		// struct loadavg { fixpt_t ldavg[3]; long fscale; }
-		l1 := uint64(le32(raw[0:4]))
-		scale := uint64(le32(raw[16:20])) | uint64(le32(raw[20:24]))<<32
+		l1 := uint64(binary.LittleEndian.Uint32(raw[0:4]))
+		scale := binary.LittleEndian.Uint64(raw[16:24])
 		if scale > 0 {
 			ls.Load1Milli = int(l1 * 1000 / scale)
 		}
@@ -346,10 +360,6 @@ func (d *Darwin) Load() core.LoadStamp {
 		ls.Cores = int(n)
 	}
 	return ls
-}
-
-func le32(b []byte) uint32 {
-	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
 }
 
 var signals = map[core.Signal]syscall.Signal{

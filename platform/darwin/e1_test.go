@@ -19,20 +19,19 @@ import (
 	"github.com/edoski/lease/platform"
 )
 
-// TestE1EveSandbox ports E1 (docs/research/experiments/E1.md) to the real
-// backend: eve's sandbox, spawned from Go by Backend.Spawn, must be found
-// whole by TMPDIR plus the closure. Truth is lineage: a 5 ms watch of the
-// process table from before the spawn, as E1's ptrack did. Members are also
-// checked against an independent closure over `ps` and every listener
-// against `lsof`. Set LEASE_E1_EVE to an eve checkout's apps/server.
-func TestE1EveSandbox(t *testing.T) {
-	eve := os.Getenv("LEASE_E1_EVE")
-	if eve == "" {
-		t.Skip("LEASE_E1_EVE is unset")
-	}
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Fatal(err)
+// TestE1Launcher ports E1 (docs/research/experiments/E1.md) to the real
+// backend: a launcher spawned from Go by Spawn, such as a dev sandbox's
+// `up`, must be found whole by TMPDIR plus the closure. Truth is lineage: a
+// 5 ms watch of the process table from before the spawn, as E1's ptrack
+// did. Members are also checked against an independent closure over `ps`
+// and every listener against `lsof`. LEASE_E1_UP and LEASE_E1_DOWN are the
+// launcher's start and teardown commands, run in LEASE_E1_DIR with HOME
+// and XDG_STATE_HOME inside the lease folder; LEASE_E1_ENV adds K=V words
+// (docs/macos.md has eve's).
+func TestE1Launcher(t *testing.T) {
+	up, down, dir := strings.Fields(os.Getenv("LEASE_E1_UP")), strings.Fields(os.Getenv("LEASE_E1_DOWN")), os.Getenv("LEASE_E1_DIR")
+	if len(up) == 0 || len(down) == 0 || dir == "" {
+		t.Skip("LEASE_E1_UP, LEASE_E1_DOWN or LEASE_E1_DIR is unset")
 	}
 	home, _ := os.UserHomeDir()
 	root := core.AbsPath(filepath.Join(home, ".lx", "l3e1"))
@@ -40,22 +39,25 @@ func TestE1EveSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := core.Key("eveaa")
+	key := core.Key("e1aaa")
 	folder := filepath.Join(string(root), string(key))
 	for _, d := range []string{"h", "s"} {
 		os.MkdirAll(filepath.Join(folder, d), 0o700)
 	}
-	env := []string{
+	env := append([]string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + folder + "/h", "XDG_STATE_HOME=" + folder + "/s",
-		"USER=" + os.Getenv("USER"), "LANG=en_US.UTF-8", "BUN_INSTALL_CACHE_DIR=" + home + "/.bun/install/cache",
-	}
-	sandbox := func(step string, args ...string) core.ProcHandle {
+		"USER=" + os.Getenv("USER"), "LANG=en_US.UTF-8",
+	}, strings.Fields(os.Getenv("LEASE_E1_ENV"))...)
+	run := func(step string, argv []string) core.ProcHandle {
 		t.Helper()
+		exe, err := exec.LookPath(argv[0])
+		if err != nil {
+			t.Fatal(err)
+		}
 		log, _ := os.Create(filepath.Join(folder, step+".log"))
 		defer log.Close()
 		h, err := b.Spawn(key, step, platform.SpawnSpec{
-			Exe: core.AbsPath(node), Argv: append([]string{node, "scripts/sandbox/cli.ts"}, args...),
-			Dir: core.AbsPath(eve), Env: env, Stdio: [3]*os.File{nil, log, log},
+			Exe: core.AbsPath(exe), Argv: argv, Dir: core.AbsPath(dir), Env: env, Stdio: [3]*os.File{nil, log, log},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -63,8 +65,7 @@ func TestE1EveSandbox(t *testing.T) {
 		return h
 	}
 	t.Cleanup(func() {
-		down := sandbox("down", "down", "--wipe", "--instance", "61")
-		<-b.Watch(down)
+		<-b.Watch(run("down", down))
 		if err := b.Kill(key, "", "TERM", 10*time.Second); err != nil {
 			t.Error(err)
 		}
@@ -75,14 +76,14 @@ func TestE1EveSandbox(t *testing.T) {
 	})
 
 	lin := watchLineage()
-	up := sandbox("up", "up", "--pg", "--api", "--instance", "61")
-	lin.root(up)
+	h := run("up", up)
+	lin.root(h)
 	t0 := time.Now()
-	info := <-b.Watch(up)
+	info := <-b.Watch(h)
 	t.Logf("up exited %+v after %v", info, time.Since(t0).Round(time.Millisecond))
 	if info.Code != 0 {
 		out, _ := os.ReadFile(filepath.Join(folder, "up.log"))
-		t.Fatalf("eve's up failed:\n%s", tail(string(out), 30))
+		t.Fatalf("the launcher failed:\n%s", tail(string(out), 30))
 	}
 	time.Sleep(2 * time.Second) // let services settle after up returns
 	truth := lin.stop()
