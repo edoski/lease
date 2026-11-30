@@ -7,6 +7,13 @@ import "slices"
 func (r *red) open(in Open) {
 	s := r.s
 	if c := s.Calls[in.Call.ID]; c != nil {
+		if l := s.Leases[c.Exec]; l != nil && !isDeleting(l) {
+			// an exec re-attaching: its command may never have started, so it
+			// waits for its lease again; StartExec is idempotent by its mark
+			s.CallWaits[c.ID] = in.Req
+			r.use(l, Wait{Call: c.ID}, nil, c.Owner, c.ID)
+			return
+		}
 		r.reply(Reply{Req: in.Req, Code: OK, Ports: c.Ports})
 		return
 	}
@@ -29,25 +36,25 @@ func (r *red) open(in Open) {
 		s.QuietQ = append(s.QuietQ, c.ID)
 	}
 	s.Calls[c.ID] = &c
-	r.calls = append(r.calls, JournalCall{Call: c.clone()})
-	if c.Exec != "" {
-		l := s.Leases[c.Exec]
-		if l == nil || isDeleting(l) {
-			r.end(c.ID)
-			r.refuse(in.Req, c.Exec, Refused, "gone: %s", c.Exec)
-			return
-		}
-		s.CallWaits[c.ID] = in.Req
-		r.hold(l, HeldByCall{c.ID})
-		c.Uses = append(c.Uses, l.ID)
-		r.use(l, Wait{Call: c.ID}, nil, c.Owner, c.ID)
+	s.CallWaits[c.ID] = in.Req
+	if c.Exec == "" {
+		r.calls = append(r.calls, JournalCall{Call: c.clone()})
 		return
 	}
-	s.CallWaits[c.ID] = in.Req
+	l := s.Leases[c.Exec]
+	if l == nil || isDeleting(l) {
+		r.calls = append(r.calls, JournalCall{Call: c.clone()})
+		r.end(c.ID)
+		r.refuse(in.Req, c.Exec, Refused, "gone: %s", c.Exec)
+		return
+	}
+	r.holdByCall(l, c.ID)
+	r.use(l, Wait{Call: c.ID}, nil, c.Owner, c.ID)
 }
 
-// end: the call's CLI exited. Everything carrying its mark stops, then its
-// holds, ports and quiet go; its own leases follow the release rule (I12).
+// end: the call's CLI exited. Its holds, ports and quiet go now (I12);
+// everything carrying its mark stops, and the record is tombstoned once that
+// is done (CallStopped). Its own leases follow the release rule.
 func (r *red) end(id CallID) {
 	s := r.s
 	c := s.Calls[id]
@@ -61,17 +68,18 @@ func (r *red) end(id CallID) {
 	} else {
 		r.global = append(r.global, stop)
 	}
-	for _, lid := range c.Uses {
-		if l := s.Leases[lid]; l != nil {
-			r.unhold(l, HeldByCall{id})
-			ws := s.Waits[lid][:0]
-			for _, w := range s.Waits[lid] {
-				if w.Call != id {
-					ws = append(ws, w)
-				}
-			}
-			s.Waits[lid] = ws
+	for _, l := range sortedLeases(s) {
+		r.unhold(l, HeldByCall{id})
+		if len(s.Waits[l.ID]) == 0 {
+			continue
 		}
+		ws := s.Waits[l.ID][:0]
+		for _, w := range s.Waits[l.ID] {
+			if w.Call != id {
+				ws = append(ws, w)
+			}
+		}
+		s.Waits[l.ID] = ws
 	}
 	for _, p := range c.Ports {
 		delete(s.Ports, p)
@@ -81,7 +89,9 @@ func (r *red) end(id CallID) {
 	}
 	delete(s.Calls, id)
 	delete(s.CallWaits, id)
-	r.calls = append(r.calls, Tombstone{Call: id})
+	// the record left until CallStopped claims nothing, so a restart only
+	// stops what carries its mark
+	r.calls = append(r.calls, JournalCall{Call: Call{ID: id, CLI: c.CLI, Owner: c.Owner, Exec: c.Exec, Quiet: NoQuiet{}}})
 	r.trig = true
 }
 

@@ -164,8 +164,8 @@ type Degraded struct {
 	Cause Cause
 }
 
-// Failed: a start failed. While any step is still up, its stop is in flight,
-// highest index first.
+// Failed: a start failed. While any step still runs, the cleanup's stop of
+// the highest one is in flight; a use or a shed waits for it to finish.
 type Failed struct {
 	Step  string
 	Cause Cause

@@ -182,6 +182,9 @@ type AddedStopped struct {
 // ExecStarted completes StartExec.
 type ExecStarted struct{ Call CallID }
 
+// CallStopped completes StopCall: nothing carries the call's mark any more.
+type CallStopped struct{ Call CallID }
+
 func (Get) input()          {}
 func (Use) input()          {}
 func (Stop) input()         {}
@@ -204,6 +207,7 @@ func (AddedUp) input()      {}
 func (AddedFailed) input()  {}
 func (AddedStopped) input() {}
 func (ExecStarted) input()  {}
+func (CallStopped) input()  {}
 
 // ---------- effects ----------
 
@@ -318,7 +322,9 @@ type StopAdded struct {
 	Hook  bool
 }
 
-// StartExec runs an exec call's command as step "exec-<call>" of the lease.
+// StartExec runs an exec call's command as step "exec-<call>" of the lease;
+// idempotent by that mark, since a call re-attaching after a restart asks
+// again.
 type StartExec struct {
 	Call CallID
 	ID   LeaseID
@@ -328,6 +334,7 @@ type StartExec struct {
 }
 
 // StopCall stops everything carrying the call's mark, and its exec step.
+// The call's record stays until it completes, so a restart stops it again.
 type StopCall struct {
 	Call CallID
 	Exec LeaseID

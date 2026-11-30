@@ -109,6 +109,8 @@ func (r *red) apply(in Input) {
 		if l := s.Leases[in.ID]; l != nil {
 			r.addedStopped(l, in)
 		}
+	case CallStopped:
+		r.calls = append(r.calls, Tombstone{Call: in.Call})
 	case ExecStarted:
 		if req, ok := s.CallWaits[in.Call]; ok {
 			delete(s.CallWaits, in.Call)
@@ -410,10 +412,8 @@ func (r *red) use(l *Lease, w Wait, inputs map[string]Hash, caller OwnerURI, cal
 		st.Resume = true
 		r.set(l, st)
 	case Failed:
-		if j := highestUp(l); j >= 0 {
-			// a cleanup stop is in flight: finish it, then start
-			r.set(l, Shedding{Next: j, Resume: true})
-			return
+		if highestUp(l) >= 0 {
+			return // the cleanup's stops finish first; the waiter starts it then
 		}
 		r.next(l)
 	default: // Degraded, Shed: resume, same folder and claims
@@ -754,11 +754,26 @@ func (r *red) cleanup(l *Lease) {
 	}
 }
 
-// highestUp is the highest step a failed start's cleanup still has to stop.
+// highestUp is the highest step a failed start's cleanup still has to stop:
+// one that runs. Failed has no cursor, so a stopped step must not count.
 func highestUp(l *Lease) int {
 	for j := len(l.Runs) - 1; j >= 0; j-- {
-		if needsStop(l, j) {
+		switch run := l.Runs[j].(type) {
+		case ProcUp:
 			return j
+		case JobDone:
+			if run.Live {
+				return j
+			}
+		case ObjectUp:
+			if run.Running {
+				return j
+			}
+		case DirMade:
+			if d, ok := l.Plan.Steps[j].(Dir); ok && d.Class == Scratch {
+				return j
+			}
+		case NotYet, PortClaimed, ProcDown, NeedHeld:
 		}
 	}
 	return -1
@@ -980,11 +995,10 @@ func (r *red) shed(l *Lease) {
 		r.stopAdded(l)
 		r.shedNext(l, len(l.Plan.Steps)-1)
 	case Failed:
-		r.stopAdded(l)
-		if j := highestUp(l); j >= 0 {
-			r.set(l, Shedding{Next: j})
-			return
+		if highestUp(l) >= 0 {
+			return // the cleanup finishes first; settle sheds after
 		}
+		r.stopAdded(l)
 		r.finishShed(l)
 	case Shedding, Shed, Deleting:
 	}
@@ -1076,6 +1090,9 @@ func (r *red) stopped(l *Lease, j int) {
 		r.shedNext(l, j-1)
 	case Failed:
 		r.cleanup(l)
+		if highestUp(l) < 0 && len(r.s.Waits[l.ID]) > 0 {
+			r.next(l) // a use waited for the cleanup
+		}
 	default:
 	}
 }
@@ -1209,8 +1226,9 @@ func (r *red) settle() {
 			}
 			switch l.State.(type) {
 			case Starting, Ready, Degraded, Failed:
+				before := kindOf(l.State)
 				r.shed(l)
-				moved = true
+				moved = moved || kindOf(l.State) != before
 			case Shedding, Shed, Deleting:
 			}
 		}
