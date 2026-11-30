@@ -1,5 +1,5 @@
 # amoreg-eve/lease.toml: how lease runs eve's own runtimes on an agent machine.
-# Stage-1 shape: the dev sandbox CLI runs inside a grant. Production never reads this file.
+# Stage-2 shape: the dev sandbox CLI runs inside a grant. Production never reads this file.
 lease = 1
 
 # eve's sandbox CLI, unchanged, in a state home the lease owns.

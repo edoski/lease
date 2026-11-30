@@ -31,6 +31,7 @@ export = { WEB = "${out.web_url}", API = "${out.api_url}" }
 [[recipe.workos.step]]
 job = "up"
 run = ["pnpm", "-s", "sandbox", "up", "--web", "--workos-env", "--no-open", "${args}", "--json"]
+ready = "tcp:workos"   # gtm binds 5173 itself; the probe makes I8 check its listener
 leaves = true
 output = "json"
 stop = ["pnpm", "-s", "sandbox", "stop"]
