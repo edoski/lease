@@ -41,7 +41,7 @@ An activation costs 15 to 34 ms, as in P5. An earlier build scanned the table in
 ## For L5
 
 - Stop a cluster with `Kill(k, step, "INT", 60*time.Second)`.
-- `Clone` is `clonefile` (`cow`) and keeps modes and links. A volume that cannot clone is refused, not copied: lease's root and templates live on the Mac's APFS volume.
+- `Clone` is `clonefile` (`cow`) and keeps modes and links. A source that is a link is refused, as on Linux. A volume that cannot clone is refused, not copied: lease's root and templates live on the Mac's APFS volume.
 
 ## Beyond the design's text
 

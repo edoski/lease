@@ -337,9 +337,12 @@ func (d *Darwin) ListenerOf(port uint16, among []core.ProcHandle) (int, bool) {
 }
 
 // Clone copies a folder by clonefile(2), copy-on-write on APFS, which keeps
-// modes and links. A volume that cannot clone is refused: lease's root and
-// its templates live on the Mac's APFS volume.
+// modes and links. A source that is a link, and a volume that cannot clone,
+// are refused: lease's root and its templates live on the Mac's APFS volume.
 func (d *Darwin) Clone(src, dst core.AbsPath) (core.CloneMode, error) {
+	if st, err := os.Lstat(string(src)); err != nil || !st.IsDir() {
+		return "", fmt.Errorf("clone: %s is not a folder (a link is refused: the clone would share its target)", src)
+	}
 	if err := unix.Clonefile(string(src), string(dst), unix.CLONE_NOFOLLOW); err != nil {
 		return "", fmt.Errorf("clonefile %s: %w", src, err)
 	}
