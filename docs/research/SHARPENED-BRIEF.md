@@ -1,0 +1,38 @@
+# `lease`, the ideal shape: shared brief (Edo, 30 Nov 2026)
+
+## Goal
+
+Find the long-term ideal architecture for `lease`, designed from first principles. `lease` is a machine-level tool through which agents, and only agents, request, use and release reserved computation on one machine. It takes resource management off agents' minds and standardises how they get resources, in one clean facade, with no hand-rolled scripts, and it guarantees cleanup once the owner is done. Many agents use it at once.
+
+## Edo's answers (30 Nov, binding)
+
+- **Agents only.** No human ever uses `lease` by hand. Design every surface for agents running alone and in parallel.
+- **A layer below the agent tools.** `lease` lives at the level of machine resources, not at the level of T3 or any agent provider. T3 threads must be supported first-class, because 100% of Edo's agent work runs in T3, but the core must not be coupled to T3.
+- **Project-agnostic.** The core knows nothing about any project or any kind of project. eve and gtm are both Amoreg repos, so no Amoreg-shaped assumption is allowed either. Project knowledge lives in each project's repo, as a recipe `lease` follows.
+- **Scope comes from evidence.** `lease` covers the resource failures agents demonstrably and repeatedly hit in Edo's transcripts (leaks, orphans, kills of others' things, collisions, overload, VMs, databases…). A kind with no recurring measured failure behind it is out. `lease` can be extended later. No scope creep.
+- **Lightweight, fast and algorithmically correct.** `lease` must never slow agents down compared with doing it themselves. Agents get exactly what they ask for (kind, version, size), with nothing missing, wrong or undersized. It must liberate agents, never constrain them in the wrong way.
+- **Platforms:** macOS (Edo's MacBook) and Linux (Edo's OVH bare-metal box). Same protocol and same agent-facing commands on both, with the plumbing adapted to each OS. No Windows. The OVH box is managed 100% by agents, and Edo reaches it only through T3.
+- **Production is untouched.** `lease` never runs inside Railway, the Academy, or the cloud fixer (Railway's on-demand machines, run by Hawk). Whatever direction we take, Railway, the Academy and the cloud fixer must run, function and behave exactly as today. Changes under their hood are allowed only if they stay behaviour-identical, or are proven better (cheaper, more efficient, simpler). Be especially careful with Railway, where production lives.
+- **Academy split (practice host out of eve's sandbox tooling):** only if the optimal `lease` architecture truly requires it. Investigate it deeply, and Edo decides before it enters the plan.
+- **Private tool built as if public:** no Amoreg names in the core.
+
+## Raw material
+
+- `L=/private/tmp/claude-501/-Users-edo--t3-scratch-2026-11-29-on-edo-s-mac-colima-bb163478/738c977e-b776-4523-aa2d-e0b9f790fa07/scratchpad/lease-research`
+  - `$L/REPORT.md`, `$L/findings/*.md`: the 29 Nov evidence (6,422 transcripts mined, 10 areas, prior art). `$L/index/` (`sessions.tsv`, `snippets/<category>.jsonl`): the raw index for recounting.
+  - `$L/designs/lease-design.md`: the current v1 design (`lease` wraps the repos' sandbox tools). `$L/plan-exec/shape-1.md`, `shape-2.md`, `shape-3.md`, `review.md`, `grounding.md` if present: the three boundary shapes and their review. This is the baseline to beat, not a constraint.
+- Repos (read only; use `git show origin/<branch>:<path>` and `git grep`, never check out or modify): `~/dev/amoreg/amoreg-eve` (trunk `dev`; sandbox and practice host in `apps/server/scripts/sandbox/`), `~/dev/amoreg/amoreg-gtm`, `~/dev/amoreg/amoreg-academy` (Railway deploy: `deploy.sh`, `stack-up.sh`, the pinned `EVE_SHA`), `~/dev/amoreg/amoreg-check`, the logbook skill at `~/.claude/skills/logbook`.
+- Edo's other projects in `~/dev` (vera, pronta, strillone, raccolta, filochiaro, web, python, java, t3-claude-pool…).
+- In-flight team work touching eve's sandbox code (last 14 days): `/private/tmp/claude-501/-Users-edo--t3-scratch-2026-11-29-on-edo-s-mac-colima-bb163478/2fc1dd32-49c5-458d-8592-9999afb0205f/scratchpad/lease-ideal/team-radar-eve.txt` (branches such as `fixer/sandbox-levers`, `t3/academy-railway-resource-audit`, `t3/daedalus-ovh-recording-trial`).
+- Transcripts: `~/.claude*/projects/<project>/<session>.jsonl`. Use `rg`, `jq` or `python3 -I`; never print a whole transcript. Skip paths containing `colima-bb163478`.
+
+## Fences
+
+- Read only. Do not start, stop, kill or delete any process, container, VM, database or file. Write only inside your lane's output file under `/private/tmp/claude-501/-Users-edo--t3-scratch-2026-11-29-on-edo-s-mac-colima-bb163478/2fc1dd32-49c5-458d-8592-9999afb0205f/scratchpad/lease-ideal/`.
+- No remote hosts: never ssh to, or run anything on, the OVH box, Railway or the cloud fixer. Learn about them from code, configs, docs and T3 thread history only.
+- No subagents of your own.
+- Label every claim measured (you counted or read it), inferred, or guess. Quote at most a line or two per piece of evidence.
+
+## Output
+
+One markdown file per lane, `lane-<letter>-<name>.md`, in the folder above. End with a section `## For the architects`: the 5 to 10 facts or constraints the design must respect, each one line. Reply in 25 lines or fewer: path, top findings, open questions for Edo.

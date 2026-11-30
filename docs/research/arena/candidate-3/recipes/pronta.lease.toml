@@ -1,0 +1,28 @@
+# pronta/lease.toml (Edo's ~/dev/pronta: Next.js 16, Postgres 17, Playwright).
+# Replaces scripts/db.sh's fixed port 54329 and the e2e suite's fixed 3140.
+lease = 1
+
+[recipe.db]
+summary = "Postgres 17 with pronta's three databases"
+use = "pg"
+with = { major = 17, user = "pronta", databases = ["pronta", "pronta_test", "pronta_e2e"] }
+out = { DATABASE_URL = "${url:pronta}", TEST_DATABASE_URL = "${url:pronta_test}", E2E_DATABASE_URL = "${url:pronta_e2e}" }
+
+[recipe.dev]
+summary = "pronta's dev server on its own database"
+needs.db = { recipe = "db" }
+ports = ["web"]
+dirs = { storage = "data" }
+
+[[recipe.dev.step]]
+kind = "job"
+argv = ["pnpm", "db:migrate"]
+env = { DATABASE_URL = "${needs.db.DATABASE_URL}" }
+
+[[recipe.dev.step]]
+kind = "proc"
+name = "next"
+argv = ["pnpm", "exec", "next", "dev", "-p", "${port.web}", "-H", "127.0.0.1"]
+env = { DATABASE_URL = "${needs.db.DATABASE_URL}", APP_URL = "http://127.0.0.1:${port.web}", STORAGE_DRIVER = "local", STORAGE_DIR = "${dir.storage}", BETTER_AUTH_SECRET = "local-only-better-auth-secret-0123456789abcdef", SECRETS_KEY = "bG9jYWwtb25seS1zZWNyZXRzLWtleS0zMi1ieXRlcyE=", CRON_SECRET = "local-only-cron-secret-0123456789abcdef", MESSAGING_PROVIDER = "log" }
+ready = { http = "web:/api/health" }
+out = { WEB = "http://127.0.0.1:${port.web}" }

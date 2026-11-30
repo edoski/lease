@@ -1,0 +1,45 @@
+# amoreg-eve/lease.toml: how `lease` runs this repo's stacks on an agent machine.
+# Read only by lease. Production, the fixer and teammates never read it.
+lease = 1
+
+# eve's own sandbox CLI, unchanged, in a state home that belongs to the lease.
+# `lease up sandbox --pg --api --seed` passes the flags through.
+[stack.sandbox]
+cwd = "apps/server"
+args = "pass"
+dirs.state = { keep = true, socket_tail = 67 }
+env.XDG_STATE_HOME = "${dir.state}"
+print = { WEB = "${out.up.webUrl}", SERVER = "${out.up.serverUrl}" }
+on.stop = ["pnpm", "-s", "sandbox", "stop", "--instance", "1"]
+on.delete = ["pnpm", "-s", "sandbox", "down", "--wipe", "--instance", "1"]
+
+[[stack.sandbox.step]]
+name = "up"
+task = ["pnpm", "-s", "sandbox", "up", "--instance", "1", "--json", "${args}"]
+capture = "stdout-json"
+deadline = "600s"
+
+# A practice host at the caller's commit, in its own state home.
+[stack.practice]
+cwd = "apps/server"
+args = "pass"
+dirs.state = { keep = true, socket_tail = 59 }
+env.XDG_STATE_HOME = "${dir.state}"
+print = { DOOR = "http://127.0.0.1:${out.up.ports.door}" }
+on.stop = ["pnpm", "-s", "sandbox", "practice", "down"]
+on.delete = ["pnpm", "-s", "sandbox", "practice", "down", "--wipe"]
+
+[[stack.practice.step]]
+name = "up"
+task = ["pnpm", "-s", "sandbox", "practice", "up", "--max-copies", "4", "${args}"]
+capture = { file = "${dir.state}/amoreg-eve-sandbox/practice/host.json" }
+deadline = "600s"
+
+# CI-parity test databases: PostgreSQL 16 as in ci.yml, pgvector for the satellites job.
+[stack.testdb]
+uses.pg = { provider = "pg", major = 16, extensions = ["vector"], databases = ["inbox_test", "replica_test", "query_test", "v2_test"] }
+env.AMOREG_INBOX_TEST_DATABASE_URL = "${uses.pg.url.inbox_test}"
+env.AMOREG_REPLICA_TEST_DATABASE_URL = "${uses.pg.url.replica_test}"
+env.AMOREG_QUERY_TEST_DATABASE_URL = "${uses.pg.url.query_test}"
+env.AMOREG_V2_TEST_DATABASE_URL = "${uses.pg.url.v2_test}"
+print = { DB = "${uses.pg.url.v2_test}" }

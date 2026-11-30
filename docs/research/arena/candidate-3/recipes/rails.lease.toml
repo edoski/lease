@@ -1,0 +1,39 @@
+# A stock Rails 8 app with Postgres, Redis and Sidekiq (Rails and Sidekiq read
+# DATABASE_URL and REDIS_URL by convention). Nothing in lease was written for it.
+lease = 1
+
+[recipe.dev]
+summary = "Rails web, Sidekiq, Redis and Postgres 16"
+needs.db = { recipe = "pg", with = { major = 16, databases = ["app_development", "app_test"] } }
+ports = ["web", "redis"]
+dirs = { redis = "data" }
+
+[[recipe.dev.step]]
+kind = "proc"
+name = "redis"
+argv = ["${tool:redis-server}", "--port", "${port.redis}", "--bind", "127.0.0.1", "--dir", "${dir.redis}", "--save", ""]
+ready = { tcp = "redis" }
+
+[[recipe.dev.step]]
+kind = "job"
+argv = ["bin/rails", "db:prepare"]
+
+[[recipe.dev.step]]
+kind = "proc"
+name = "web"
+argv = ["bin/rails", "server", "-b", "127.0.0.1", "-p", "${port.web}"]
+ready = { http = "web:/up" }
+
+[[recipe.dev.step]]
+kind = "proc"
+name = "sidekiq"
+argv = ["bundle", "exec", "sidekiq"]
+ready = { log = "Starting processing" }
+
+[recipe.dev.env]
+DATABASE_URL = "${needs.db.url:app_development}"
+REDIS_URL = "redis://127.0.0.1:${port.redis}/0"
+RAILS_ENV = "development"
+
+[recipe.dev.out]
+WEB = "http://127.0.0.1:${port.web}"

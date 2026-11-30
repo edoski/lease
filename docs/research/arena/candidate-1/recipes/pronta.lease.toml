@@ -1,0 +1,34 @@
+# ~/dev/pronta/lease.toml: no code change; pronta already reads every value below from env.
+lease = 1
+
+[stack.dev]
+ports.web = {}
+dirs.storage = { keep = true }
+uses.pg = { provider = "pg", major = 17, databases = ["pronta", "pronta_test", "pronta_e2e"] }
+env.DATABASE_URL = "${uses.pg.url.pronta}"
+env.TEST_DATABASE_URL = "${uses.pg.url.pronta_test}"
+env.E2E_DATABASE_URL = "${uses.pg.url.pronta_e2e}"
+env.APP_URL = "http://localhost:${port.web}"
+env.STORAGE_DRIVER = "local"
+env.STORAGE_DIR = "${dir.storage}"
+env.BETTER_AUTH_SECRET = "local-only-better-auth-secret-0123456789abcdef"
+env.SECRETS_KEY = "bG9jYWwtb25seS1zZWNyZXRzLWtleS0zMi1ieXRlcyE="
+env.CRON_SECRET = "local-only-cron-secret-0123456789abcdef"
+print = { WEB = "http://localhost:${port.web}", DB = "${uses.pg.url.pronta}" }
+
+[[stack.dev.step]]
+name = "migrate"
+task = ["pnpm", "db:migrate"]
+
+[[stack.dev.step]]
+name = "web"
+service = ["pnpm", "exec", "next", "dev", "--port", "${port.web}"]
+ready = { http = "http://localhost:${port.web}/api/health" }
+
+# `lease run --stack e2e -- pnpm e2e`: its own port and database for one call.
+[stack.e2e]
+scope = "call"
+ports.e2e = {}
+uses.pg = { provider = "pg", major = 17, databases = ["pronta_e2e"] }
+env.E2E_PORT = "${port.e2e}"
+env.E2E_DATABASE_URL = "${uses.pg.url.pronta_e2e}"

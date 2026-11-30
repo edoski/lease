@@ -1,0 +1,29 @@
+# A stock Rails 8 app with PostgreSQL, Redis and Sidekiq (no lease knowledge in it).
+lease = 1
+
+[stack.dev]
+ports.web = {}
+ports.redis = {}
+dirs.redis = { keep = true }
+uses.pg = { provider = "pg", major = 16, databases = ["app_development", "app_test"] }
+env.DATABASE_URL = "${uses.pg.url.app_development}"
+env.REDIS_URL = "redis://127.0.0.1:${port.redis}/0"
+print = { WEB = "http://127.0.0.1:${port.web}" }
+
+[[stack.dev.step]]
+name = "redis"
+service = ["redis-server", "--port", "${port.redis}", "--bind", "127.0.0.1", "--dir", "${dir.redis}"]
+ready = { tcp = "redis" }
+
+[[stack.dev.step]]
+name = "prepare"
+task = ["bin/rails", "db:prepare"]
+
+[[stack.dev.step]]
+name = "web"
+service = ["bin/rails", "server", "-p", "${port.web}", "-b", "127.0.0.1", "-P", "${lease.tmp}/server.pid"]
+ready = { http = "http://127.0.0.1:${port.web}/up" }
+
+[[stack.dev.step]]
+name = "worker"
+service = ["bundle", "exec", "sidekiq"]

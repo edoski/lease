@@ -1,0 +1,24 @@
+# amoreg-gtm/lease.toml
+lease = 1
+
+# gtm's own sandbox CLI, unchanged. Each lease gets its own state home, so any
+# number of sandboxes share one checkout; the machine's seed cache stays shared.
+[stack.sandbox]
+args = "pass"
+dirs.state = { keep = true }
+links = { "state/iris-sandbox/seed-cache" = "~/.local/state/iris-sandbox/seed-cache" }
+env.XDG_STATE_HOME = "${dir.state}"
+print = { WEB = "${out.up.web_url}", API = "${out.up.api_url}" }
+on.stop = ["pnpm", "-s", "sandbox", "stop"]
+on.delete = ["pnpm", "-s", "sandbox", "down"]
+
+[[stack.sandbox.step]]
+name = "up"
+task = ["pnpm", "-s", "sandbox", "up", "--no-open", "--pg-bin", "${tool.postgres-18}", "--json", "${args}"]
+capture = "stdout-json"
+deadline = "600s"
+
+# The one WorkOS redirect port: only one lease on the machine may hold it.
+[stack.workos]
+extends = "sandbox"
+ports.web = { fixed = 5173 }

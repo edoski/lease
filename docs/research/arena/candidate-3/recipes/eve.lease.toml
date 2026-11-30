@@ -1,0 +1,40 @@
+# amoreg-eve/lease.toml: how lease runs eve's own runtimes on an agent machine.
+# eve stays its own supervisor (`pnpm -s sandbox`); lease grants ports, a state
+# home, scratch and a mark, and eve reads them through LEASE_* (the grant seam).
+lease = 1
+
+[recipe.sandbox]
+summary = "eve dev sandbox at this checkout"
+params.profile = { default = ["pg", "api", "seed"], choices = ["pg", "api", "seed", "findings-next", "state-pg", "real-eve", "inspector"] }
+needs.docker = { recipe = "docker", if = "profile:inspector" }
+ports = ["postgres", "sink", "gate", "fake-eve", "eve", "eve-recorder", "inspector", "fake-gateway", "fake-blob", "fake-resend", "api", "server", "web", "server-backend"]
+dirs = { state = "data" }
+
+[[recipe.sandbox.step]]
+kind = "launch"
+cwd = "apps/server"
+up = ["pnpm", "-s", "sandbox", "up", "${each:profile:--%s}", "--instance", "1", "--json"]
+stop = ["pnpm", "-s", "sandbox", "stop", "--instance", "1"]
+env = { XDG_STATE_HOME = "${dir.state}" }
+timeout = "10m"
+out = { WEB = "${json:/webUrl}", API = "${json:/serverUrl}" }
+
+[recipe.practice]
+summary = "a private practice host at this checkout"
+ports = ["door", "broker", "minter", "pgbouncer", "postgres"]
+dirs = { state = "data" }
+
+[[recipe.practice.step]]
+kind = "launch"
+cwd = "apps/server"
+up = ["pnpm", "-s", "sandbox", "practice", "up", "--json"]
+stop = ["pnpm", "-s", "sandbox", "practice", "down"]
+env = { XDG_STATE_HOME = "${dir.state}" }
+timeout = "10m"
+out = { DOOR = "${json:/doorUrl}" }
+
+[recipe.test-db]
+summary = "CI's pgvector Postgres 16 for the plugins suite"
+use = "pg"
+with = { major = 16, ext = ["vector"], user = "postgres", password = "test", databases = ["plugin_connections_test", "replica_test"], class = "scratch" }
+out = { PLUGIN_CONNECTION_TEST_DATABASE_URL = "${url:plugin_connections_test}", AMOREG_REPLICA_TEST_DATABASE_URL = "${url:replica_test}" }

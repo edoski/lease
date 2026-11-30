@@ -1,0 +1,23 @@
+# amoreg-gtm/lease.toml. gtm's sandbox CLI stays the runtime; lease grants the
+# root, the ports and WorkOS's fixed redirect port, one holder at a time.
+lease = 1
+
+[recipe.sandbox]
+summary = "Iris dev sandbox at this checkout"
+params.mode = { default = "dev", choices = ["api", "web", "dev"] }
+ports = ["pg", "api", "web"]
+fixed_ports = { workos = { port = 5173, if = "mode:web,dev" } }
+dirs = { root = "data" }
+
+[[recipe.sandbox.step]]
+kind = "launch"
+up = ["pnpm", "-s", "sandbox", "up", "--${param.mode}", "--no-open", "--json"]
+stop = ["pnpm", "-s", "sandbox", "stop"]
+timeout = "10m"
+out = { WEB = "${json:/web_url}", API = "${json:/api_url}" }
+
+[recipe.gate]
+summary = "the throwaway LinkedIn database pnpm verify needs"
+use = "pg"
+with = { major = 18, user = "iris", databases = ["iris_local"], comment = "iris-local-throwaway", class = "scratch" }
+out = { LINKEDIN_DATABASE_URL = "${url:iris_local}", LINKEDIN_DB_ENV = "local" }
