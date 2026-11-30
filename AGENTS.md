@@ -1,0 +1,16 @@
+# lease: rules for agents working on this repo
+
+`lease` is a machine-level, project-agnostic tool through which agents, and only agents, request, use and release reserved computation on one machine: Edo's MacBook (macOS) and his OVH box (Linux). It takes resource management off agents' minds, and guarantees that nothing in use is destroyed and nothing leaks once its owner is done.
+
+Binding rulings from Edo (30 Nov 2026):
+
+- **Agents only.** No human surface.
+- **Below the agent tools.** The core knows machine resources and opaque owners. T3 is first-class, through an owner plug-in, never in the core.
+- **Project-agnostic.** No project, Amoreg or provider names in the core. Per-project behaviour (start, readiness, graceful stop, resume) is declared in each repo's recipe through the generic adapter interface.
+- **Scope from evidence.** Manage only resource kinds whose recurring failures are shown in the transcript evidence (`docs/research/lane-A-scope.md`). Extend later, never speculatively.
+- **On demand.** Start each resource only when an agent needs it and stop it when none does, shared ones included. No timers unless proven necessary; owner events decide.
+- **Lightweight, fast, exact.** Never slower than an agent doing it by hand. Agents get exactly the kind, version and size they ask for, or a refusal, never a substitute.
+- **Clean break.** No legacy shims, no backwards compatibility with earlier designs or old repo tooling, as long as the change is safe and confined to Edo's developer work.
+- **Production is untouched.** Railway, the Academy and the cloud fixer behave exactly as today unless a change is proven better. `lease` never runs there.
+- **No machine-wide memory-cap logic** unless proven necessary.
+- **Go,** one static binary, for macOS and Linux.
