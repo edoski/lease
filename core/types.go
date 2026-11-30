@@ -392,7 +392,7 @@ type ProcDown struct {
 type JobDone struct {
 	InputsHash Hash
 	Out        map[string]string
-	Live       bool // a launcher whose leaves are up
+	Live       bool // its result is current; for a launcher, its leaves are up
 }
 type ObjectUp struct {
 	H       DriverHandle
@@ -426,9 +426,10 @@ type SysVID struct {
 	ID   int64
 }
 type ExitInfo struct {
-	Code   int
-	Signal Signal
-	OOM    bool
+	Code    int
+	Signal  Signal
+	OOM     bool
+	ByLease bool // the core stopped it, with its whole step: nothing is left
 }
 
 // ---------- calls, quiet, the whole state ----------
@@ -479,11 +480,12 @@ type State struct {
 
 	// Not journaled: they die with the daemon's connections and sources.
 	Waits      map[LeaseID][]Wait
-	CallWaits  map[CallID]ReqID // an open waiting for quiet or its exec lease
-	now        Instant          // the latest clock reading an input carried
-	asking     bool             // a batch is in flight
-	askOutside bool             // that batch was triggered by an outside event
-	again      bool             // a trigger arrived while it was in flight
+	CallWaits  map[CallID]ReqID    // an open waiting for quiet or its exec lease
+	now        Instant             // the latest clock reading an input carried
+	heard      map[OwnerURI]uint64 // the last batch sent before the owner's latest request
+	asking     bool                // a batch is in flight
+	askOutside bool                // that batch was triggered by an outside event
+	again      bool                // a trigger arrived while it was in flight
 	againOut   bool
 }
 
@@ -495,6 +497,7 @@ func NewState() *State {
 		Ports:     map[uint16]Claim{},
 		Waits:     map[LeaseID][]Wait{},
 		CallWaits: map[CallID]ReqID{},
+		heard:     map[OwnerURI]uint64{},
 	}
 }
 

@@ -40,13 +40,16 @@ func Stale(s *State, e Effect) bool {
 	case StopStep:
 		id, epoch = e.ID, e.Epoch
 	case StopAdded:
+		if e.Release {
+			return false
+		}
 		id, epoch = e.ID, e.Epoch
 	case StartStep:
 		if !e.Rerun {
 			return false
 		}
 		id, epoch = e.ID, e.Epoch
-	default:
+	case JournalLease, JournalCall, Tombstone, AskOwners, DeleteStep, RemoveLease, Lower, CheckListeners, StartAdded, StartExec, StopCall, Reply:
 		return false
 	}
 	l := s.Leases[id]

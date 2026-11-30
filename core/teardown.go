@@ -12,10 +12,9 @@ import (
 func (r *red) shed(l *Lease) {
 	switch st := l.State.(type) {
 	case Starting:
-		r.stopAdded(l)
 		n := len(l.Plan.Steps)
 		if st.Next == n {
-			r.shedNext(l, n-1)
+			r.shedNext(l)
 			return
 		}
 		inFlight := true
@@ -27,27 +26,39 @@ func (r *red) shed(l *Lease) {
 			r.set(l, Shedding{Next: st.Next})
 			return
 		}
-		r.shedNext(l, st.Next-1)
+		r.shedNext(l)
 	case Ready, Degraded:
-		r.stopAdded(l)
-		r.shedNext(l, len(l.Plan.Steps)-1)
+		r.shedNext(l)
 	case Failed:
 		if highestUp(l) >= 0 {
 			return // the cleanup finishes first; settle sheds after
 		}
-		r.stopAdded(l)
 		r.finishShed(l)
 	case Shedding, Shed, Deleting:
 	}
 }
 
-func (r *red) stopAdded(l *Lease) {
+func (r *red) stopOneAdded(l *Lease, name string) {
+	if a, ok := l.Added[name]; ok {
+		r.emit(l, StopAdded{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Name: name, Run: a.Run, Mark: LeaseMark{l.ID, name}, Hook: true})
+	}
+}
+
+// addedRunning lists the added procs that may still run, by name.
+func addedRunning(l *Lease) []string {
+	var names []string
 	for _, name := range sortedAdded(l) {
-		a := l.Added[name]
-		if _, up := a.Run.(ProcUp); up {
-			r.emit(l, StopAdded{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Name: name, Run: a.Run, Mark: LeaseMark{l.ID, name}, Hook: true})
+		switch run := l.Added[name].Run.(type) {
+		case ProcUp:
+			names = append(names, name)
+		case ProcDown:
+			if !run.Exit.ByLease {
+				names = append(names, name)
+			}
+		default:
 		}
 	}
+	return names
 }
 
 func sortedAdded(l *Lease) []string {
@@ -59,12 +70,28 @@ func sortedAdded(l *Lease) []string {
 	return names
 }
 
-// needsStop: step j has something a shed stops.
+// needsStop: step j may have something running that a shed or a failed
+// start's cleanup stops. A proc that died on its own may have left children;
+// one the core stopped has left nothing. A finished plain job leaves nothing. Index
+// len(Steps) stands for the added procs, which a launcher started and which
+// stop first.
 func needsStop(l *Lease, j int) bool {
+	if j == len(l.Plan.Steps) {
+		return len(addedRunning(l)) > 0
+	}
 	switch st := l.Plan.Steps[j].(type) {
-	case Proc, Job:
-		_, notYet := l.Runs[j].(NotYet)
-		return !notYet
+	case Proc:
+		switch run := l.Runs[j].(type) {
+		case ProcUp:
+			return true
+		case ProcDown:
+			return !run.Exit.ByLease
+		default:
+			return false
+		}
+	case Job:
+		run, ran := l.Runs[j].(JobDone)
+		return ran && (st.Leaves || !run.Live) // a plain job runs until its result is current
 	case Object:
 		o, ok := l.Runs[j].(ObjectUp)
 		return ok && o.Running
@@ -77,18 +104,25 @@ func needsStop(l *Lease, j int) bool {
 	return false
 }
 
-func (r *red) shedNext(l *Lease, k int) {
-	for j := k; j >= 0; j-- {
-		if needsStop(l, j) {
-			r.set(l, Shedding{Next: j})
-			r.stopStep(l, j)
-			return
-		}
+// shedNext stops the highest step that still runs, or ends the shed. A
+// stopped step no longer counts, so the shed walks down without a cursor and
+// also covers steps above one that was starting, as in an input rerun.
+func (r *red) shedNext(l *Lease) {
+	if j := highestUp(l); j >= 0 {
+		r.set(l, Shedding{Next: j})
+		r.stopStep(l, j)
+		return
 	}
 	r.finishShed(l)
 }
 
 func (r *red) stopStep(l *Lease, j int) {
+	if j == len(l.Plan.Steps) {
+		for _, name := range addedRunning(l) {
+			r.stopOneAdded(l, name)
+		}
+		return
+	}
 	st := l.Plan.Steps[j]
 	r.emit(l, StopStep{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Index: j, Step: st, Run: l.Runs[j], Mark: LeaseMark{l.ID, st.StepName()}})
 }
@@ -99,12 +133,17 @@ func (r *red) stopped(l *Lease, j int) {
 	}
 	switch st := l.Plan.Steps[j].(type) {
 	case Proc:
-		if up, ok := l.Runs[j].(ProcUp); ok {
-			l.Runs[j] = ProcDown{Last: up.H, SysV: up.SysV}
+		switch run := l.Runs[j].(type) {
+		case ProcUp:
+			l.Runs[j] = ProcDown{Last: run.H, SysV: run.SysV, Exit: ExitInfo{ByLease: true}}
+		case ProcDown:
+			run.Exit.ByLease = true
+			l.Runs[j] = run
+		default:
 		}
 	case Job:
-		if st.Leaves {
-			l.Runs[j] = NotYet{}
+		if run, ok := l.Runs[j].(JobDone); ok && (st.Leaves || !run.Live) {
+			l.Runs[j] = NotYet{} // stopped before its result was current, or a launcher whose hook ran
 		}
 	case Object:
 		if o, ok := l.Runs[j].(ObjectUp); ok {
@@ -124,13 +163,19 @@ func (r *red) stopped(l *Lease, j int) {
 			r.next(l)
 			return
 		}
-		r.shedNext(l, j-1)
+		r.shedNext(l)
 	case Failed:
-		r.cleanup(l)
-		if highestUp(l) < 0 && len(r.s.Waits[l.ID]) > 0 {
-			r.next(l) // a use waited for the cleanup
-		}
+		r.cleanupNext(l)
 	default:
+	}
+}
+
+// cleanupNext goes on with a failed start's cleanup; once nothing runs, a use
+// or a dependent that waited for it starts the lease.
+func (r *red) cleanupNext(l *Lease) {
+	r.cleanup(l)
+	if highestUp(l) < 0 && (len(r.s.Waits[l.ID]) > 0 || r.awaited(l)) {
+		r.next(l)
 	}
 }
 
@@ -182,8 +227,23 @@ func (r *red) dropped(e Effect) {
 			r.next(l)
 		}
 	case StopAdded:
-		if l := s.Leases[e.ID]; l != nil {
-			r.answerAdded(l, e.Name, Refused, "dropped: the lease is in use")
+		l := s.Leases[e.ID]
+		if l == nil {
+			return
+		}
+		switch st := l.State.(type) {
+		case Shedding:
+			if st.Next != len(l.Plan.Steps) {
+				return
+			}
+			if st.Resume {
+				r.next(l)
+				return
+			}
+			r.stopOneAdded(l, e.Name)
+		case Failed:
+			r.stopOneAdded(l, e.Name)
+		default:
 		}
 	default:
 	}

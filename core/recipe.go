@@ -200,14 +200,12 @@ func parsePorts(v any) ([]Port, error) {
 	case map[string]any:
 		for _, n := range sortedKeys(v) {
 			p := Port{Name: n}
-			if t, ok := v[n].(map[string]any); ok {
-				if f, ok := t["fixed"].(int64); ok {
-					if f < 1 || f > 65535 {
-						return nil, fmt.Errorf("port %s: fixed %d", n, f)
-					}
-					p.Fixed = uint16(f)
-				}
+			t, ok := v[n].(map[string]any)
+			f, fixed := t["fixed"].(int64)
+			if !ok || !fixed || len(t) != 1 || f < 1 || f > 65535 {
+				return nil, fmt.Errorf("port %s: want { fixed = <1-65535> }", n)
 			}
+			p.Fixed = uint16(f)
 			ports = append(ports, p)
 		}
 	default:

@@ -13,8 +13,7 @@ func (r *red) up(l *Lease, i int) bool {
 	case DirMade, PortClaimed, ProcUp:
 		return true
 	case JobDone:
-		j := l.Plan.Steps[i].(Job)
-		return !j.Leaves || run.Live
+		return run.Live
 	case ObjectUp:
 		return run.Running
 	case NeedHeld:
@@ -70,14 +69,14 @@ func (r *red) claim(c Claim) (uint16, bool) {
 	return 0, false
 }
 
+// startStep issues step i's start; a restart when the step ran before.
 func (r *red) startStep(l *Lease, i int, rerun bool) {
 	step, err := expandStep(r.s, l, l.Plan.Steps[i])
 	if err != nil {
 		r.fail(l, i, Cause{"job", err.Error()}, nil)
 		return
 	}
-	prev := l.Runs[i]
-	_, notYet := prev.(NotYet)
+	_, notYet := l.Runs[i].(NotYet)
 	restart := !notYet
 	hook := false
 	switch st := step.(type) {
@@ -158,7 +157,15 @@ func (r *red) started(l *Lease, in Started) {
 	if in.Index < 0 || in.Index >= len(l.Runs) {
 		return
 	}
-	l.Runs[in.Index] = in.Run
+	run := in.Run
+	if done, ok := run.(JobDone); ok {
+		done.Live = true
+		if old, ok := l.Runs[in.Index].(JobDone); ok && old.InputsHash != done.InputsHash {
+			r.restartAfter(l, in.Index) // a rerun's new result: every later step restarts
+		}
+		run = done
+	}
+	l.Runs[in.Index] = run
 	r.touch(l)
 	switch st := l.State.(type) {
 	case Starting:
@@ -173,13 +180,31 @@ func (r *red) started(l *Lease, in Started) {
 	}
 }
 
+// restartAfter marks every step after j down, keeping what a restart needs:
+// handles to stop, a launcher's run for its hook or convergence.
+func (r *red) restartAfter(l *Lease, j int) {
+	for k := j + 1; k < len(l.Runs); k++ {
+		switch run := l.Runs[k].(type) {
+		case ProcUp:
+			l.Runs[k] = ProcDown{Last: run.H, SysV: run.SysV}
+		case JobDone:
+			run.Live = false
+			l.Runs[k] = run
+		case ObjectUp:
+			run.Running = false
+			l.Runs[k] = run
+		case NotYet, DirMade, PortClaimed, ProcDown, NeedHeld:
+		}
+	}
+}
+
 // afterInFlight: step Next's start or lowering returned while shedding.
 func (r *red) afterInFlight(l *Lease, st Shedding) {
 	if st.Resume {
 		r.next(l)
 		return
 	}
-	r.shedNext(l, st.Next)
+	r.shedNext(l)
 }
 
 func (r *red) startFailed(l *Lease, in StartFailed) {
@@ -196,7 +221,7 @@ func (r *red) startFailed(l *Lease, in StartFailed) {
 			r.fail(l, in.Index, in.Cause, in.Tail)
 			return
 		}
-		r.shedNext(l, in.Index-1)
+		r.shedNext(l)
 	default:
 	}
 }
@@ -220,26 +245,12 @@ func (r *red) cleanup(l *Lease) {
 	}
 }
 
-// highestUp is the highest step a failed start's cleanup still has to stop:
-// one that runs. Failed has no cursor, so a stopped step must not count.
+// highestUp is the highest step that may still run, len(Steps) standing for
+// the added procs, or -1: what a shed or a failed start's cleanup stops next.
 func highestUp(l *Lease) int {
-	for j := len(l.Runs) - 1; j >= 0; j-- {
-		switch run := l.Runs[j].(type) {
-		case ProcUp:
+	for j := len(l.Runs); j >= 0; j-- {
+		if needsStop(l, j) {
 			return j
-		case JobDone:
-			if run.Live {
-				return j
-			}
-		case ObjectUp:
-			if run.Running {
-				return j
-			}
-		case DirMade:
-			if d, ok := l.Plan.Steps[j].(Dir); ok && d.Class == Scratch {
-				return j
-			}
-		case NotYet, PortClaimed, ProcDown, NeedHeld:
 		}
 	}
 	return -1
@@ -363,6 +374,8 @@ func (r *red) served(l *Lease) {
 	exports, err := expandExports(r.s, l)
 	for _, w := range ws {
 		switch {
+		case w.Added != "":
+			r.s.Waits[l.ID] = append(r.s.Waits[l.ID], w) // a client's spawn or release answers on its own
 		case w.Call != "":
 			c := r.s.Calls[w.Call]
 			if c == nil {
@@ -382,6 +395,18 @@ func (r *red) served(l *Lease) {
 	}
 }
 
+// awaited: a starting lease waits on l as its need.
+func (r *red) awaited(l *Lease) bool {
+	for _, d := range sortedLeases(r.s) {
+		if st, ok := d.State.(Starting); ok && st.Next < len(d.Runs) {
+			if h, ok := d.Runs[st.Next].(NeedHeld); ok && h.ID == l.ID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r *red) readyDependents(l *Lease) {
 	for _, d := range sortedLeases(r.s) {
 		if st, ok := d.State.(Starting); ok && st.Next < len(d.Runs) {
@@ -394,8 +419,8 @@ func (r *red) readyDependents(l *Lease) {
 
 func (r *red) exited(l *Lease, in Exited) {
 	for i, st := range l.Plan.Steps {
-		if st.StepName() != in.Step {
-			continue
+		if !runsProcesses(st) || st.StepName() != in.Step {
+			continue // a dir or port may share a proc's name
 		}
 		switch run := l.Runs[i].(type) {
 		case ProcUp:
@@ -404,7 +429,7 @@ func (r *red) exited(l *Lease, in Exited) {
 			}
 			l.Runs[i] = ProcDown{Last: run.H, Exit: in.Exit, SysV: run.SysV}
 		case JobDone:
-			if _, isProc := st.(Proc); isProc || !run.Live {
+			if job, _ := st.(Job); !job.Leaves || !run.Live {
 				return
 			}
 			run.Live = false
@@ -421,6 +446,16 @@ func (r *red) exited(l *Lease, in Exited) {
 			r.degrade(l, in)
 		}
 	}
+}
+
+// runsProcesses: a proc or job step, the only ones a process is marked with.
+func runsProcesses(st Step) bool {
+	switch st.(type) {
+	case Proc, Job:
+		return true
+	case Dir, Port, Object, Need:
+	}
+	return false
 }
 
 func (r *red) degrade(l *Lease, in Exited) {

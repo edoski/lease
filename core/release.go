@@ -111,7 +111,15 @@ func (r *red) answers(in Answers) {
 	outside := s.askOutside
 	for o, a := range in.Got {
 		a.Batch = in.Batch
+		if h, ok := s.heard[o]; ok && in.Batch <= h && a.Phase == Ended {
+			a = Answer{Batch: in.Batch, Why: "read before the owner's own request"}
+		}
 		s.Answers[o] = a
+	}
+	for o, h := range s.heard {
+		if in.Batch > h {
+			delete(s.heard, o)
+		}
 	}
 	for _, l := range sortedLeases(s) {
 		r.answered(l.Owner, in)

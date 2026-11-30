@@ -17,7 +17,7 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 	s := NewState()
 	r := newRed(s)
 	for i := range calls {
-		c := calls[i].clone()
+		c := calls[i].Clone()
 		s.Calls[c.ID] = &c
 		for _, p := range c.Ports {
 			s.Ports[p] = Claim{Call: c.ID}
@@ -34,7 +34,7 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 		}
 	}
 	for i := range leases {
-		l := leases[i].clone()
+		l := leases[i].Clone()
 		s.Leases[l.ID] = &l
 		if sh, ok := l.State.(Shed); ok && sh.EndedSeen > s.Batch {
 			s.Batch = sh.EndedSeen
@@ -62,6 +62,7 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 		}
 	}
 	for _, l := range sortedLeases(s) {
+		lost(l)
 		r.reissue(l)
 	}
 	for _, id := range sortedCalls(s) {
@@ -71,6 +72,39 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 	}
 	r.settle()
 	return s, r.flush()
+}
+
+// lost: the start in flight when the daemon died may have left processes or
+// an object behind, so its step is recorded as one that ran.
+func lost(l *Lease) {
+	i := -1
+	switch st := l.State.(type) {
+	case Starting:
+		i = st.Next
+	case Shedding:
+		i = st.Next
+	case Ready, Degraded, Failed, Shed, Deleting:
+	}
+	if i < 0 || i >= len(l.Runs) {
+		return
+	}
+	if down, ok := l.Runs[i].(ProcDown); ok {
+		down.Exit.ByLease = false // stopped before, but started again since
+		l.Runs[i] = down
+		return
+	}
+	if _, notYet := l.Runs[i].(NotYet); !notYet {
+		return
+	}
+	switch l.Plan.Steps[i].(type) {
+	case Proc:
+		l.Runs[i] = ProcDown{}
+	case Job:
+		l.Runs[i] = JobDone{}
+	case Object:
+		l.Runs[i] = ObjectUp{Running: true}
+	case Dir, Port, Need:
+	}
 }
 
 // reissue emits the effect a lease's state implies was in flight.
@@ -105,7 +139,8 @@ func (r *red) reissue(l *Lease) {
 
 // ---------- copies for records ----------
 
-func (l *Lease) clone() Lease {
+// Clone is a deep copy of the lease's mutable parts, for its record.
+func (l *Lease) Clone() Lease {
 	c := *l
 	c.Holds = make(map[Holder]struct{}, len(l.Holds))
 	for h := range l.Holds {
@@ -123,15 +158,10 @@ func (l *Lease) clone() Lease {
 	return c
 }
 
-// Clone is a deep copy of the lease's mutable parts.
-func (l *Lease) Clone() Lease { return l.clone() }
-
-func (c *Call) clone() Call {
+// Clone is a deep copy of the call, for its record.
+func (c *Call) Clone() Call {
 	d := *c
 	d.Uses = slices.Clone(c.Uses)
 	d.Ports = slices.Clone(c.Ports)
 	return d
 }
-
-// Clone is a deep copy of the call.
-func (c *Call) Clone() Call { return c.clone() }

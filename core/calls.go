@@ -14,7 +14,7 @@ func (r *red) open(in Open) {
 			r.use(l, Wait{Call: c.ID}, nil, c.Owner, c.ID)
 			return
 		}
-		r.reply(Reply{Req: in.Req, Code: OK, Ports: c.Ports})
+		s.CallWaits[c.ID] = in.Req // admit answers, so quiet still holds
 		return
 	}
 	r.heard(in.Call.Owner)
@@ -38,12 +38,12 @@ func (r *red) open(in Open) {
 	s.Calls[c.ID] = &c
 	s.CallWaits[c.ID] = in.Req
 	if c.Exec == "" {
-		r.calls = append(r.calls, JournalCall{Call: c.clone()})
+		r.calls = append(r.calls, JournalCall{Call: c.Clone()})
 		return
 	}
 	l := s.Leases[c.Exec]
 	if l == nil || isDeleting(l) {
-		r.calls = append(r.calls, JournalCall{Call: c.clone()})
+		r.calls = append(r.calls, JournalCall{Call: c.Clone()})
 		r.end(c.ID)
 		r.refuse(in.Req, c.Exec, Refused, "gone: %s", c.Exec)
 		return
@@ -103,7 +103,7 @@ func (r *red) admit() {
 		head := s.Calls[s.QuietQ[0]]
 		if _, waiting := head.Quiet.(QuietWaiting); waiting && !r.outsideWork(head) {
 			head.Quiet = QuietHeld{Since: s.now}
-			r.calls = append(r.calls, JournalCall{Call: head.clone()})
+			r.calls = append(r.calls, JournalCall{Call: head.Clone()})
 		}
 	}
 	ids := make([]CallID, 0, len(s.CallWaits))

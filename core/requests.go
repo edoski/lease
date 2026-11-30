@@ -64,10 +64,16 @@ func (r *red) create(req ReqID, owner OwnerURI, name, ident string, plan FrozenP
 
 // heard: a request from an owner proves it active now, so an Ended read of
 // it is stale; it is unknown (Active) until the batch this request triggers.
+// Batches up to the one in flight were sent before it, so their Ended reads
+// of it are stale too.
 func (r *red) heard(o OwnerURI) {
+	if o.IsZero() {
+		return
+	}
 	if a, ok := r.s.Answers[o]; ok && a.Known && a.Phase == Ended {
 		delete(r.s.Answers, o)
 	}
+	r.s.heard[o] = r.s.Batch
 }
 
 func (r *red) get(in Get) {
@@ -139,7 +145,7 @@ func (r *red) holdByCall(l *Lease, c CallID) {
 	call := r.s.Calls[c]
 	if !slices.Contains(call.Uses, l.ID) {
 		call.Uses = append(call.Uses, l.ID)
-		r.calls = append(r.calls, JournalCall{Call: call.clone()})
+		r.calls = append(r.calls, JournalCall{Call: call.Clone()})
 	}
 }
 
@@ -216,17 +222,11 @@ func (r *red) othersUsing(l *Lease, caller OwnerURI, call CallID) bool {
 	return !caller.IsZero() && caller != l.Owner && phaseOf(r.s, l.Owner) == Active
 }
 
-// rerun restarts job j and every later step (§2.2).
+// rerun reruns job j, whose inputs changed, as a restart (a launcher's hook
+// or convergence included). When its result is new, started restarts every
+// later step (§2.2). Nothing is marked down here, so a rerun dropped as stale
+// leaves the lease as it was.
 func (r *red) rerun(l *Lease, j int) {
-	for k := j; k < len(l.Runs); k++ {
-		switch run := l.Runs[k].(type) {
-		case ProcUp:
-			l.Runs[k] = ProcDown{Last: run.H, SysV: run.SysV}
-		case JobDone:
-			l.Runs[k] = NotYet{}
-		default:
-		}
-	}
 	r.set(l, Starting{Next: j})
 	r.startStep(l, j, true)
 }
@@ -241,11 +241,9 @@ func (r *red) stop(in Stop) {
 		r.refuse(in.Req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
 		return
 	}
-	for h := range l.Holds {
-		if _, other := h.(HeldByOwner); other {
-			r.refuse(in.Req, l.ID, Refused, "refused: %s is held by another owner", l.ID)
-			return
-		}
+	if len(l.Holds) > 0 { // guard:I4
+		r.refuse(in.Req, l.ID, Refused, "refused: %s is held", l.ID)
+		return
 	}
 	r.shed(l)
 	r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Line: "shedding"})

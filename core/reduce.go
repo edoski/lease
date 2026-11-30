@@ -177,7 +177,7 @@ func (r *red) flush() []Effect {
 					sync = true
 				}
 			}
-			out = append(out, JournalLease{Lease: l.clone(), Sync: sync})
+			out = append(out, JournalLease{Lease: l.Clone(), Sync: sync})
 		}
 		out = append(out, effs...)
 	}
@@ -206,9 +206,10 @@ func destructive(e Effect) bool {
 	case StartStep:
 		_, obj := e.Step.(Object)
 		return e.Restart || e.Hook || e.Rerun || obj
-	default:
+	case JournalLease, JournalCall, Tombstone, AskOwners, Lower, CheckListeners, StartAdded, StartExec, StopCall, Reply:
 		return false
 	}
+	return false
 }
 
 func sortedLeases(s *State) []*Lease {

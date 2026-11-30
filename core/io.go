@@ -231,7 +231,6 @@ type JournalCall struct{ Call Call }
 type Tombstone struct {
 	Lease LeaseID
 	Call  CallID
-	Sync  bool
 }
 
 // AskOwners sends one owner batch. Outside: an outside event triggered it.
@@ -312,14 +311,18 @@ type StartAdded struct {
 	Env   []EnvVar
 	Epoch uint64
 }
+
+// StopAdded stops one added proc, hook first: at a shed (stale once the
+// epoch moves) or at a client's release (never stale).
 type StopAdded struct {
-	ID    LeaseID
-	Key   Key
-	Epoch uint64
-	Name  string
-	Run   StepRun
-	Mark  LeaseMark
-	Hook  bool
+	ID      LeaseID
+	Key     Key
+	Epoch   uint64
+	Name    string
+	Run     StepRun
+	Mark    LeaseMark
+	Hook    bool
+	Release bool
 }
 
 // StartExec runs an exec call's command as step "exec-<call>" of the lease;
@@ -379,32 +382,39 @@ func (StartExec) effect()      {}
 func (StopCall) effect()       {}
 func (Reply) effect()          {}
 
-// LeaseOf names the lease an effect runs on, for the executor's per-lease
-// queue; "" for effects outside any lease's queue.
-func LeaseOf(e Effect) LeaseID {
+// Queue is where the executor runs an effect, in order, one at a time: a
+// lease's step queue, or its client queue. A launcher's start waits on its own
+// spawn, and a stop hook may release, so a client's effects never queue behind
+// a step. The zero Queue runs at once.
+type Queue struct {
+	Lease  LeaseID
+	Client bool
+}
+
+func QueueOf(e Effect) Queue {
 	switch e := e.(type) {
 	case StartStep:
-		return e.ID
+		return Queue{Lease: e.ID}
 	case StopStep:
-		return e.ID
+		return Queue{Lease: e.ID}
 	case DeleteStep:
-		return e.ID
+		return Queue{Lease: e.ID}
 	case RemoveLease:
-		return e.ID
+		return Queue{Lease: e.ID}
 	case Lower:
-		return e.ID
+		return Queue{Lease: e.ID}
 	case CheckListeners:
-		return e.ID
-	case StartAdded:
-		return e.ID
-	case StopAdded:
-		return e.ID
+		return Queue{Lease: e.ID}
 	case StartExec:
-		return e.ID
+		return Queue{Lease: e.ID}
 	case StopCall:
-		return e.Exec
+		return Queue{Lease: e.Exec}
+	case StartAdded:
+		return Queue{Lease: e.ID, Client: true}
+	case StopAdded:
+		return Queue{Lease: e.ID, Client: e.Release} // a shed's stops come before its steps'
 	case JournalLease, JournalCall, Tombstone, AskOwners, Reply:
-		return ""
+		return Queue{}
 	}
-	return ""
+	return Queue{}
 }
