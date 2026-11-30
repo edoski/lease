@@ -622,6 +622,16 @@ func (o *oracle) quiescent() {
 		s.violate("L1", "daemon down at the end")
 		return
 	}
+	// A bounded start always leaves its bound's event pending, so a start
+	// still in flight once nothing is left to happen had no bound (I16).
+	for _, l := range sortedLeases(s.st) {
+		if it := s.flight[core.Queue{Lease: l.ID}]; it != nil {
+			if st, ok := it.e.(core.StartStep); ok {
+				s.violate("I16", "%s step %s was still starting when the run went quiet", l.ID, st.Step.StepName())
+				return
+			}
+		}
+	}
 	for _, l := range sortedLeases(s.st) {
 		s.violate("L1", "%s is %s after every owner ended (owner %s, want %d, holds %s, answers %v)", l.ID, kindOf(l.State), l.Owner, core.Want(s.st, l), o.holds(l), s.st.Answers[l.Owner])
 		return
