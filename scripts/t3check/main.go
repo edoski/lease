@@ -1,0 +1,451 @@
+// Command t3check runs unit L7's check against T3's real state database,
+// read-only (docs/design.md §14, docs/lease-t3.md):
+//
+//  1. Replay: every thread snapshot in T3's event log goes through lease-t3's
+//     classifier in order, beside the thread's lifecycle (created, settled,
+//     unsettled, deleted). An Ended answer while the lifecycle says open is a
+//     failure. Then every thread in the live projection is read through the
+//     real batch path and compared with the lifecycle the replay ended on.
+//
+//  2. Altered schema: the pinned tables, with real rows, are copied into a
+//     scratch database; each alteration must answer unknown for every owner.
+//
+//  3. Read time: owner batches of real owners, timed on the live database.
+//
+//     go run ./scripts/t3check [--db PATH] [--runs 300]
+//
+// It exits 1 if the replay finds an Ended answer for an open thread or an
+// altered schema answers anything but unknown.
+package main
+
+import (
+	"context"
+	"database/sql"
+	"flag"
+	"fmt"
+	"math/rand/v2"
+	"net/url"
+	"os"
+	osexec "os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/edoski/lease/t3"
+)
+
+func main() {
+	dbPath := flag.String("db", t3.DefaultDB(), "T3's state database")
+	runs := flag.Int("runs", 300, "timed batches per size")
+	flag.Parse()
+	ctx := context.Background()
+
+	raw, err := sql.Open("sqlite", "file:"+(&url.URL{Path: *dbPath}).EscapedPath()+"?mode=ro&_pragma=query_only(1)")
+	check(err)
+	raw.SetMaxOpenConns(1)
+	r, err := t3.Open(*dbPath)
+	check(err)
+
+	failed := false
+	fmt.Printf("# lease-t3 check on %s\n\n", *dbPath)
+	fmt.Printf("T3 database %s, WAL %s; %s/%s, %d cores; %s\n\n", size(*dbPath), size(*dbPath+"-wal"), runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), time.Now().UTC().Format(time.RFC3339))
+
+	rep := replay(ctx, raw)
+	failed = rep.print() || failed
+	failed = live(ctx, raw, r) || failed
+	failed = altered(ctx, *dbPath, raw) || failed
+	timing(ctx, raw, r, *runs)
+	if failed {
+		fmt.Println("\nFAILED")
+		os.Exit(1)
+	}
+	fmt.Println("\nPASSED")
+}
+
+// ---------- 1. replay ----------
+
+// The truth for each snapshot is T3's own settle and delete timestamps
+// (settledAt, deletedAt), fields the classifier does not read; the event log
+// alone cannot be the truth, since T3 prunes it (settles of November have no
+// thread.settled event left).
+type replayed struct {
+	events, snapshots, threads int
+	maxSeq                     int64
+	endedOpen                  []string // Ended for a snapshot whose timestamps say open
+	lifecycleWrong             []string // a settle, reopen or delete event whose own snapshot reads otherwise
+	activeClosed               int      // Active for a snapshot whose timestamps say closed: a lease kept, never lost
+	byType                     map[string]int
+	work                       map[string]int // work events in a thread while it read ended
+	workEx                     []string
+	helperEvents               int
+	helperResumed              []string
+}
+
+// lifecycleWant is the phase each lifecycle event's own snapshot must read.
+var lifecycleWant = map[string]t3.Phase{"thread.settled": t3.Ended, "thread.unsettled": t3.Active, "thread.deleted": t3.Ended}
+
+// work is an event of a thread doing something: a run, a turn, a message.
+var work = map[string]bool{"run.created": true, "run.updated": true, "run-attempt.created": true, "run-attempt.updated": true,
+	"message.updated": true, "turn-item.updated": true, "provider-turn.updated": true}
+
+func replay(ctx context.Context, db *sql.DB) *replayed {
+	rows, err := db.QueryContext(ctx, `SELECT sequence, stream_id, event_type,
+		CASE WHEN event_type LIKE 'thread.%' THEN json_extract(payload_json, '$.title') END,
+		CASE WHEN event_type LIKE 'thread.%' THEN json_extract(payload_json, '$.deletedAt') IS NOT NULL END,
+		CASE WHEN event_type LIKE 'thread.%' THEN json_type(payload_json, '$.settledOverride') END,
+		CASE WHEN event_type LIKE 'thread.%' THEN json_extract(payload_json, '$.settledOverride') END,
+		CASE WHEN event_type LIKE 'thread.%' THEN json_extract(payload_json, '$.settledAt') IS NULL AND json_extract(payload_json, '$.deletedAt') IS NULL END,
+		CASE WHEN event_type = 'subagent.updated' THEN json_extract(payload_json, '$.nativeTaskRef.nativeId') END,
+		CASE WHEN event_type = 'subagent.updated' THEN json_extract(payload_json, '$.status') END,
+		CASE WHEN event_type = 'turn-item.updated' THEN json_extract(payload_json, '$.id') LIKE 'migration:%' END
+		FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' ORDER BY sequence`)
+	check(err)
+	defer rows.Close()
+	rep := &replayed{byType: map[string]int{}, work: map[string]int{}}
+	answer := map[string]t3.Phase{}
+	helpers := map[[2]string]string{}
+	for rows.Next() {
+		var seq int64
+		var id, typ string
+		var title, kind, settled, agent, status sql.NullString
+		var deleted, open, migrated sql.NullBool
+		check(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &migrated))
+		rep.events++
+		rep.maxSeq = seq
+		if _, ok := answer[id]; !ok {
+			answer[id] = t3.Unknown
+			rep.threads++
+		}
+		if strings.HasPrefix(typ, "thread.") && kind.Valid {
+			rep.snapshots++
+			rep.byType[typ]++
+			p, why := t3.Classify(t3.Owner{Thread: id}, t3.ThreadRecord(title.String, deleted.Bool, kind, settled), t3.Helper{})
+			answer[id] = p
+			line := fmt.Sprintf("seq %d %s %s: %s", seq, typ, id, why)
+			switch {
+			case p == t3.Ended && open.Bool:
+				rep.endedOpen = append(rep.endedOpen, line)
+			case p == t3.Active && !open.Bool:
+				rep.activeClosed++
+			}
+			if want, ok := lifecycleWant[typ]; ok && p != want {
+				rep.lifecycleWrong = append(rep.lifecycleWrong, line)
+			}
+		}
+		if work[typ] && answer[id] == t3.Ended && !migrated.Bool {
+			rep.work[typ]++
+			if len(rep.workEx) < 5 {
+				rep.workEx = append(rep.workEx, fmt.Sprintf("seq %d %s %s", seq, typ, id))
+			}
+		}
+		if typ == "subagent.updated" && agent.Valid {
+			rep.helperEvents++
+			k := [2]string{id, agent.String}
+			if prev, ok := helpers[k]; ok && prev != "running" && status.String == "running" {
+				rep.helperResumed = append(rep.helperResumed, fmt.Sprintf("seq %d %s agent %s: %s, then running", seq, id, agent.String, prev))
+			}
+			helpers[k] = status.String
+		}
+	}
+	check(rows.Err())
+	return rep
+}
+
+func (rep *replayed) print() bool {
+	total := 0
+	for _, n := range rep.work {
+		total += n
+	}
+	fmt.Println("## 1. Replay of T3's event log")
+	fmt.Printf("- %d events over %d threads up to sequence %d; %d thread snapshots classified in order %v\n", rep.events, rep.threads, rep.maxSeq, rep.snapshots, rep.byType)
+	fmt.Printf("- **Ended answers for open threads (settledAt and deletedAt unset): %d**\n", len(rep.endedOpen))
+	list(rep.endedOpen)
+	fmt.Printf("- **Settle, reopen or delete events whose own snapshot reads otherwise: %d**\n", len(rep.lifecycleWrong))
+	list(rep.lifecycleWrong)
+	fmt.Printf("- **Work (runs, turns, messages; migrated history excluded) in a thread while it read ended: %d**\n", total)
+	list(rep.workEx)
+	fmt.Printf("- Active answers for closed snapshots: %d (a lease kept longer, never one lost)\n", rep.activeClosed)
+	fmt.Printf("- helpers: %d subagent updates; an ended helper running again (a resumed subagent; the core's reopen rule covers it): %d\n", rep.helperEvents, len(rep.helperResumed))
+	list(rep.helperResumed)
+	fmt.Println()
+	return len(rep.endedOpen)+len(rep.lifecycleWrong)+total > 0
+}
+
+func list(ss []string) {
+	for _, e := range first(ss, 10) {
+		fmt.Println("  - " + e)
+	}
+}
+
+// live reads every thread of the projection through the real batch path and
+// compares each answer with the row's own settle and delete timestamps.
+func live(ctx context.Context, raw *sql.DB, r *t3.Reader) bool {
+	rows, err := raw.QueryContext(ctx, `SELECT thread_id, json_extract(payload_json, '$.settledAt') IS NULL AND deleted_at IS NULL
+		FROM orchestration_v2_projection_threads`)
+	check(err)
+	var ids []string
+	open := map[string]bool{}
+	for rows.Next() {
+		var id string
+		var o bool
+		check(rows.Scan(&id, &o))
+		ids = append(ids, id)
+		open[id] = o
+	}
+	check(rows.Err())
+	rows.Close()
+	counts := map[t3.Phase]int{}
+	var endedOpen []string
+	activeClosed := 0
+	for chunk := range slices.Chunk(ids, 500) {
+		owners := make([]string, len(chunk))
+		for i, id := range chunk {
+			owners[i] = t3.ThreadOwner(id)
+		}
+		for i, res := range r.Phases(ctx, owners) {
+			counts[res.Phase]++
+			switch {
+			case res.Phase == t3.Ended && open[chunk[i]]:
+				endedOpen = append(endedOpen, chunk[i]+": "+res.Why)
+			case res.Phase == t3.Active && !open[chunk[i]]:
+				activeClosed++
+			}
+		}
+	}
+	fmt.Println("## 2. The live projection through the batch path")
+	fmt.Printf("- %d threads: %d active, %d ended, %d unknown\n", len(ids), counts[t3.Active], counts[t3.Ended], counts[t3.Unknown])
+	fmt.Printf("- **Ended answers for open threads: %d**; active answers for closed ones: %d\n", len(endedOpen), activeClosed)
+	list(endedOpen)
+	fmt.Println()
+	return len(endedOpen) > 0
+}
+
+// ---------- 2. altered schema ----------
+
+var alterations = []struct{ name, stmt string }{
+	{"deleted_at renamed", "ALTER TABLE orchestration_v2_projection_threads RENAME COLUMN deleted_at TO removed_at"},
+	{"payload_json renamed", "ALTER TABLE orchestration_v2_projection_threads RENAME COLUMN payload_json TO payload"},
+	{"subagent status dropped", "ALTER TABLE orchestration_v2_projection_subagents DROP COLUMN status"},
+	{"threads table renamed", "ALTER TABLE orchestration_v2_projection_threads RENAME TO orchestration_v3_projection_threads"},
+	{"projection version 3", "UPDATE orchestration_v2_projection_metadata SET schema_version = 3"},
+	{"projection version gone", "DELETE FROM orchestration_v2_projection_metadata"},
+}
+
+func altered(ctx context.Context, live string, raw *sql.DB) bool {
+	var owners []string
+	for _, q := range []string{
+		"SELECT thread_id FROM orchestration_v2_projection_threads WHERE json_extract(payload_json, '$.settledOverride') = 'settled' AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100",
+		"SELECT thread_id FROM orchestration_v2_projection_threads WHERE json_extract(payload_json, '$.settledOverride') IS NOT 'settled' AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100",
+		"SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NOT NULL",
+	} {
+		for _, id := range column(ctx, raw, q) {
+			owners = append(owners, t3.ThreadOwner(id))
+		}
+	}
+	for _, h := range column(ctx, raw, `SELECT thread_id || '/agent/' || json_extract(payload_json, '$.nativeTaskRef.nativeId') FROM orchestration_v2_projection_subagents
+		WHERE origin = 'provider_native' ORDER BY updated_at DESC LIMIT 100`) {
+		owners = append(owners, t3.ThreadOwner(h))
+	}
+	threads := map[string]bool{}
+	for _, o := range owners {
+		p, _ := t3.ParseOwner(o)
+		threads[p.Thread] = true
+	}
+
+	fmt.Println("## 3. Altered schema, on real rows")
+	baseline := answers(ctx, live, owners)
+	scratch := answersOnCopy(ctx, live, threads, "", owners)
+	same := slices.Equal(baseline, scratch)
+	ended := 0
+	for _, a := range baseline {
+		if a == t3.Ended {
+			ended++
+		}
+	}
+	fmt.Printf("- %d real owners (%d read ended) copied with their rows; the unaltered copy answers like the live database: %v\n", len(owners), ended, same)
+	failed := !same
+	for _, a := range alterations {
+		got := answersOnCopy(ctx, live, threads, a.stmt, owners)
+		bad := 0
+		for _, p := range got {
+			if p != t3.Unknown {
+				bad++
+			}
+		}
+		fmt.Printf("- %s: %d of %d unknown\n", a.name, len(got)-bad, len(got))
+		failed = failed || bad > 0
+	}
+	fmt.Println()
+	return failed
+}
+
+func answers(ctx context.Context, path string, owners []string) []t3.Phase {
+	r, err := t3.Open(path)
+	check(err)
+	defer r.Close()
+	var out []t3.Phase
+	for _, res := range r.Phases(ctx, owners) {
+		out = append(out, res.Phase)
+	}
+	return out
+}
+
+func answersOnCopy(ctx context.Context, live string, threads map[string]bool, stmt string, owners []string) []t3.Phase {
+	path := scratchCopy(ctx, live, threads, stmt)
+	defer os.RemoveAll(filepath.Dir(path))
+	return answers(ctx, path, owners)
+}
+
+// scratchCopy copies the pinned tables' schema and the given threads' rows
+// into a new database, then applies stmt. The live database is attached
+// read-only.
+func scratchCopy(ctx context.Context, live string, threads map[string]bool, stmt string) string {
+	dir, err := os.MkdirTemp("", "t3check-")
+	check(err)
+	path := filepath.Join(dir, "statev2.sqlite")
+	db, err := sql.Open("sqlite", path)
+	check(err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	check(err)
+	defer conn.Close()
+	exec := func(q string, args ...any) {
+		if _, err := conn.ExecContext(ctx, q, args...); err != nil {
+			fail("%s: %v", q, err)
+		}
+	}
+	exec("ATTACH DATABASE ? AS live", "file:"+(&url.URL{Path: live}).EscapedPath()+"?mode=ro")
+	tables := []string{"orchestration_v2_projection_threads", "orchestration_v2_projection_subagents", "orchestration_v2_projection_metadata"}
+	for _, tbl := range tables {
+		var ddl string
+		if err := conn.QueryRowContext(ctx, "SELECT sql FROM live.sqlite_master WHERE type = 'table' AND name = ?", tbl).Scan(&ddl); err != nil {
+			fail("%s: %v", tbl, err)
+		}
+		exec(ddl)
+	}
+	ids := make([]any, 0, len(threads))
+	for id := range threads {
+		ids = append(ids, id)
+	}
+	in := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	exec("INSERT INTO main.orchestration_v2_projection_threads SELECT * FROM live.orchestration_v2_projection_threads WHERE thread_id IN ("+in+")", ids...)
+	exec("INSERT INTO main.orchestration_v2_projection_subagents SELECT * FROM live.orchestration_v2_projection_subagents WHERE thread_id IN ("+in+")", ids...)
+	exec("INSERT INTO main.orchestration_v2_projection_metadata SELECT * FROM live.orchestration_v2_projection_metadata")
+	exec("DETACH DATABASE live")
+	if stmt != "" {
+		exec(stmt)
+	}
+	return path
+}
+
+// ---------- 3. read time ----------
+
+func timing(ctx context.Context, raw *sql.DB, r *t3.Reader, runs int) {
+	threads := column(ctx, raw, "SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY updated_at DESC LIMIT 2000")
+	helpers := column(ctx, raw, `SELECT thread_id || '/agent/' || json_extract(payload_json, '$.nativeTaskRef.nativeId') FROM orchestration_v2_projection_subagents
+		WHERE origin = 'provider_native' ORDER BY updated_at DESC LIMIT 500`)
+	rng := rand.New(rand.NewPCG(1, 2))
+	pick := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			if i%4 == 3 {
+				out[i] = t3.ThreadOwner(helpers[rng.IntN(len(helpers))])
+			} else {
+				out[i] = t3.ThreadOwner(threads[rng.IntN(len(threads))])
+			}
+		}
+		return out
+	}
+	fmt.Println("## 4. Owner batch read time on the live database")
+	fmt.Println("One batch: the pin check and the reads, in one read transaction, through the open reader (lease-t3 serve keeps it open). A quarter of each batch are helpers.")
+	fmt.Println()
+	fmt.Println("| owners | p50 | p99 | max |")
+	fmt.Println("|---|---|---|---|")
+	for _, n := range []int{1, 10, 50, 200} {
+		for range 20 {
+			r.Phases(ctx, pick(n))
+		}
+		ds := make([]time.Duration, runs)
+		for i := range ds {
+			owners := pick(n)
+			t0 := time.Now()
+			r.Phases(ctx, owners)
+			ds[i] = time.Since(t0)
+		}
+		slices.Sort(ds)
+		fmt.Printf("| %d | %s | %s | %s |\n", n, ms(ds[len(ds)/2]), ms(ds[len(ds)*99/100]), ms(ds[len(ds)-1]))
+	}
+	t0 := time.Now()
+	r2, err := t3.Open(r.Path)
+	check(err)
+	r2.Phases(ctx, pick(10))
+	r2.Close()
+	fmt.Printf("\nA first batch of 10 on a freshly opened reader: %s. Load %s.\n", ms(time.Since(t0)), loadavg())
+}
+
+// ---------- helpers ----------
+
+func column(ctx context.Context, db *sql.DB, q string) []string {
+	rows, err := db.QueryContext(ctx, q)
+	check(err)
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s sql.NullString
+		check(rows.Scan(&s))
+		if s.Valid {
+			out = append(out, s.String)
+		}
+	}
+	check(rows.Err())
+	return out
+}
+
+func ms(d time.Duration) string { return fmt.Sprintf("%.2f ms", float64(d.Microseconds())/1000) }
+
+func size(p string) string {
+	fi, err := os.Stat(p)
+	if err != nil {
+		return "absent"
+	}
+	return fmt.Sprintf("%.1f GB", float64(fi.Size())/1e9)
+}
+
+func loadavg() string {
+	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
+		return strings.Join(strings.Fields(string(b))[:3], " ")
+	}
+	out, err := execOut("sysctl", "-n", "vm.loadavg")
+	if err != nil {
+		return "unread"
+	}
+	return strings.Trim(strings.TrimSpace(out), "{} ")
+}
+
+func execOut(name string, args ...string) (string, error) {
+	b, err := osexec.Command(name, args...).Output()
+	return string(b), err
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func first(ss []string, n int) []string { return ss[:min(n, len(ss))] }
+
+func check(err error) {
+	if err != nil {
+		fail("%v", err)
+	}
+}
+
+func fail(f string, a ...any) {
+	fmt.Fprintf(os.Stderr, "t3check: "+f+"\n", a...)
+	os.Exit(2)
+}
