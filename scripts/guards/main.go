@@ -3,15 +3,17 @@
 //
 // A guard is an `if` line in core/ tagged `// guard:I<n>`. Removing it makes
 // its condition false, so the branch it guards never runs. Each removal is
-// built in a scratch copy of the module and run through the teardown and
-// misread schedules and the seeded runs, stopping at the first violation.
+// built in a scratch copy of the module and run through the seeded runs,
+// stopping at the first violation. It counts as caught only when that
+// violation is of the guard's own invariant; a panic, a timeout or another
+// invariant's violation is reported and counts against it.
 //
 //	go run ./scripts/guards            # every guard
 //	go run ./scripts/guards -only I5   # one invariant's guards
 //	DST_SEEDS=5000 go run ./scripts/guards
 //
-// It exits 1 if any invariant has no guard or any guard's removal goes
-// unnoticed.
+// It exits 1 if any invariant has no guard or any guard's removal is not
+// caught by its own invariant.
 package main
 
 import (
@@ -36,9 +38,8 @@ type site struct {
 }
 
 var (
-	tagRe   = regexp.MustCompile(`^(\s*)if (.*) \{ // guard:(I\d+)\s*$`)
-	failRe  = regexp.MustCompile(`seed (\d+) t=\S+ (\S+): (.*)`)
-	stageRe = regexp.MustCompile(`(get at stage \d+ \([^)]*\)|window \d+ms): (.*)`)
+	tagRe  = regexp.MustCompile(`^(\s*)if (.*) \{ // guard:(I\d+)\s*$`)
+	failRe = regexp.MustCompile(`seed (\d+) t=\S+ (\S+): (.*)`)
 )
 
 func main() {
@@ -74,19 +75,19 @@ func main() {
 		if *only != "" && s.inv != *only {
 			continue
 		}
-		res, ok := remove(root, s, seeds)
+		res, inv := remove(root, s, seeds)
 		mark := "caught"
-		if !ok {
+		if inv != s.inv {
 			mark = "NOT CAUGHT"
 			uncaught++
 		}
 		fmt.Printf("%-4s %-22s %-10s %s\n     %s\n", s.inv, fmt.Sprintf("%s:%d", s.file, s.line), mark, strings.TrimSpace(s.text), res)
 	}
 	if missing || uncaught > 0 {
-		fmt.Printf("\n%d guard removals went unnoticed\n", uncaught)
+		fmt.Printf("\n%d guard removals not caught by their own invariant\n", uncaught)
 		os.Exit(1)
 	}
-	fmt.Printf("\nevery guard's removal fails a seed (%d guards, I1 to I16)\n", len(sites))
+	fmt.Printf("\nevery guard's removal fails a seed on its own invariant (%d guards, I1 to I16)\n", len(sites))
 }
 
 func findSites(root string) ([]site, error) {
@@ -124,8 +125,8 @@ func findSites(root string) ([]site, error) {
 }
 
 // remove builds the module with one guard's condition made false and runs
-// the simulation; ok is true when a seed or schedule fails.
-func remove(root string, s site, seeds string) (string, bool) {
+// the seeded runs; inv is the invariant of the first violation, "" if none.
+func remove(root string, s site, seeds string) (res, inv string) {
 	tmp, err := os.MkdirTemp("", "lease-guard-")
 	check(err)
 	defer os.RemoveAll(tmp)
@@ -139,26 +140,22 @@ func remove(root string, s site, seeds string) (string, bool) {
 	lines[s.line-1] = neutralise(lines[s.line-1])
 	check(os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644))
 
-	cmd := exec.Command("go", "test", "./dst/", "-count=1", "-timeout", "20m",
-		"-run", "TestGetAtEveryTeardownStage|TestEndedMisreadCorrectsItself|TestSeeds")
+	cmd := exec.Command("go", "test", "./dst/", "-count=1", "-failfast", "-timeout", "20m", "-run", "TestSeeds")
 	cmd.Dir = tmp
 	cmd.Env = append(os.Environ(), "DST_SEEDS="+seeds)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
-		return "every schedule and " + seeds + " seeds stayed green", false
+		return seeds + " seeds stayed green", ""
 	}
 	text := string(out)
-	if m := failRe.FindStringSubmatch(text); m != nil {
-		return fmt.Sprintf("seed %s fails %s: %s", m[1], m[2], m[3]), true
-	}
-	if m := stageRe.FindStringSubmatch(text); m != nil {
-		return fmt.Sprintf("schedule %s fails: %s", m[1], m[2]), true
-	}
 	if strings.Contains(text, "[build failed]") || strings.Contains(text, "setup failed") {
 		fail("%s:%d: the removal does not build:\n%s", s.file, s.line, text)
 	}
+	if m := failRe.FindStringSubmatch(text); m != nil {
+		return fmt.Sprintf("seed %s fails %s: %s", m[1], m[2], m[3]), m[2]
+	}
 	first := strings.SplitN(strings.TrimSpace(text), "\n", 3)
-	return "fails: " + strings.Join(first, " | "), true
+	return "no violation, but: " + strings.Join(first, " | "), ""
 }
 
 // neutralise turns `if <init>; <cond> {` into `if <init>; false && (<cond>) {`,
