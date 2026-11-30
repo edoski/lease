@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -57,19 +58,29 @@ func (m *manager) startScope(name, slice string, pid int) error {
 		{"CollectMode", dbus.MakeVariant("inactive-or-failed")},
 		{"Delegate", dbus.MakeVariant(true)}, // AttachProcessesToUnit needs it
 	}
-	var job dbus.ObjectPath
-	err := m.obj.Call("org.freedesktop.systemd1.Manager.StartTransientUnit", 0, name, "fail", props, []auxUnit{}).Store(&job)
-	if err == nil {
-		return nil
+	// A scope whose processes just died stays loaded until systemd sees it
+	// empty and collects it; a restart of the step lands in that window.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var job dbus.ObjectPath
+		err := m.obj.Call("org.freedesktop.systemd1.Manager.StartTransientUnit", 0, name, "fail", props, []auxUnit{}).Store(&job)
+		if err == nil {
+			return nil
+		}
+		var de dbus.Error
+		if !errors.As(err, &de) || de.Name != "org.freedesktop.systemd1.UnitExists" {
+			return fmt.Errorf("start %s: %w", name, err)
+		}
+		aerr := m.obj.Call("org.freedesktop.systemd1.Manager.AttachProcessesToUnit", 0, name, "/", []uint32{uint32(pid)}).Err
+		if aerr == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("attach to %s: %w", name, aerr)
+		}
+		m.obj.Call("org.freedesktop.systemd1.Manager.ResetFailedUnit", 0, name)
+		time.Sleep(2 * time.Millisecond)
 	}
-	var de dbus.Error
-	if !errors.As(err, &de) || de.Name != "org.freedesktop.systemd1.UnitExists" {
-		return fmt.Errorf("start %s: %w", name, err)
-	}
-	if err := m.obj.Call("org.freedesktop.systemd1.Manager.AttachProcessesToUnit", 0, name, "/", []uint32{uint32(pid)}).Err; err != nil {
-		return fmt.Errorf("attach to %s: %w", name, err)
-	}
-	return nil
 }
 
 // stop stops a unit; one that is not loaded is already stopped.

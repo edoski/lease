@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/platform"
@@ -26,9 +27,10 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// testPrefix keeps every unit this test makes apart from lease's own:
-// leasetest.slice, leasetest-<key>.slice, leasetest-<key>-<step>.scope.
-const testPrefix = "leasetest"
+// testPrefix keeps every unit this run makes apart from lease's own and
+// from other runs on the box: leasetest<n>.slice, leasetest<n>-<key>.slice,
+// leasetest<n>-<key>-<step>.scope.
+var testPrefix = fmt.Sprintf("leasetest%d", os.Getpid())
 
 func newPlatform(t *testing.T, root core.AbsPath, skip []core.AbsPath) *Linux {
 	p, err := New(Config{
@@ -81,7 +83,7 @@ func ssListeners(port uint16) ([]int, error) {
 func TestScopeAndSliceStop(t *testing.T) {
 	root := core.AbsPath(t.TempDir())
 	p := newPlatform(t, root, nil)
-	k := core.Key("t2abc")
+	k := core.Key("t2" + strconv.Itoa(100+os.Getpid()%900))
 	self, _ := os.Executable()
 	h, err := p.Spawn(k, "exec-123@456", platform.SpawnSpec{
 		Exe: core.AbsPath(self), Argv: []string{"x", "conformance-helper", "sleep"}, Dir: "/",
@@ -89,22 +91,23 @@ func TestScopeAndSliceStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := `leasetest-t2abc-exec\x2d123\x40456.scope`; h.Unit != want {
+	if want := testPrefix + "-" + string(k) + `-exec\x2d123\x40456.scope`; h.Unit != want {
 		t.Errorf("unit %q, want %q", h.Unit, want)
 	}
-	if cg := readCgroup(h.Pid); !strings.HasSuffix(cg, "/leasetest.slice/leasetest-t2abc.slice/"+h.Unit) {
+	if cg := readCgroup(h.Pid); !strings.HasSuffix(cg, "/"+testPrefix+".slice/"+testPrefix+"-"+string(k)+".slice/"+h.Unit) {
 		t.Errorf("cgroup %s", cg)
 	}
 	if m, _, ok := p.MemberOf(h.Pid); !ok || m.(core.LeaseMark).Step != "exec-123@456" {
 		t.Errorf("MemberOf = %v %v", m, ok)
 	}
-	if active := unitActive(t, "leasetest-t2abc.slice"); active != "active" {
+	slice := testPrefix + "-" + string(k) + ".slice"
+	if active := unitActive(t, slice); active != "active" {
 		t.Errorf("slice %s before delete", active)
 	}
 	if err := p.Kill(k, "", "TERM", 0); err != nil {
 		t.Fatal(err)
 	}
-	if active := unitActive(t, "leasetest-t2abc.slice"); active == "active" {
+	if active := unitActive(t, slice); active == "active" {
 		t.Errorf("slice still active after the lease's kill")
 	}
 }
@@ -115,9 +118,9 @@ func unitActive(t *testing.T, unit string) string {
 }
 
 func TestEscape(t *testing.T) {
-	for _, s := range []string{"web", "exec-1@2", "a.b", ".x", "ünï"} {
-		if got := unescape(escape(s)); got != s {
-			t.Errorf("unescape(escape(%q)) = %q", s, got)
+	for s, want := range map[string]string{"web": "web", "exec-1@2": `exec\x2d1\x402`, "a.b": "a.b", ".x": `\x2ex`, "a/b": `a\x2fb`} {
+		if got := escape(s); got != want || unescape(got) != s {
+			t.Errorf("escape(%q) = %q, want %q; unescape gives %q", s, got, want, unescape(got))
 		}
 	}
 }
@@ -145,8 +148,32 @@ func BenchmarkMembers(b *testing.B) {
 		b.Skip(err)
 	}
 	defer p.Close()
-	b.ReportMetric(float64(len(allPids())), "procs")
+	pids, _ := allPids()
+	b.ReportMetric(float64(len(pids)), "procs")
 	for b.Loop() {
 		p.Members("bench")
+	}
+}
+
+// A restart is a step's kill then its spawn: the new process starts while
+// systemd may still hold the emptied scope (design §6, "Restarting step S
+// stops S's members first").
+func TestRestartAfterKill(t *testing.T) {
+	p := newPlatform(t, core.AbsPath(t.TempDir()), nil)
+	k := core.Key("t3" + strconv.Itoa(100+os.Getpid()%900))
+	t.Cleanup(func() { p.Kill(k, "", "KILL", 0) })
+	self, _ := os.Executable()
+	spec := platform.SpawnSpec{Exe: core.AbsPath(self), Argv: []string{"x", "conformance-helper", "sleep"}, Dir: "/"}
+	for i := range 20 {
+		h, err := p.Spawn(k, "web", spec)
+		if err != nil {
+			t.Fatalf("restart %d: %v", i, err)
+		}
+		if err := p.Kill(k, "web", "TERM", time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if p.Same(h) {
+			t.Fatalf("restart %d: the old process lives", i)
+		}
 	}
 }

@@ -25,7 +25,12 @@ func AcceptNow(ln *net.UnixListener) (net.Conn, error) {
 			aerr = err
 			return
 		}
+		syscall.ForkLock.RLock() // no spawn may inherit the client before close-on-exec is set
+		defer syscall.ForkLock.RUnlock()
 		nfd, _, aerr = syscall.Accept(int(fd))
+		if aerr == nil {
+			syscall.CloseOnExec(nfd)
+		}
 	}); err != nil {
 		return nil, err
 	}
@@ -35,7 +40,6 @@ func AcceptNow(ln *net.UnixListener) (net.Conn, error) {
 	if aerr != nil {
 		return nil, aerr
 	}
-	syscall.CloseOnExec(nfd)
 	f := os.NewFile(uintptr(nfd), "accepted")
 	defer f.Close()
 	return net.FileConn(f)

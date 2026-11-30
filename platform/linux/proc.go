@@ -70,20 +70,42 @@ func readCgroup(pid int) string {
 	return ""
 }
 
+// readExe is pid's executable; one replaced since it started still names
+// its path.
 func readExe(pid int) string {
 	p, _ := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
-	return p
+	return strings.TrimSuffix(p, " (deleted)")
 }
 
-func allPids() []int {
-	ents, _ := os.ReadDir("/proc")
+// killable: pid's real or saved uid is this process's, so a signal from
+// lease reaches it.
+func killable(pid int) bool {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	if err != nil {
+		return false
+	}
+	me := strconv.Itoa(os.Getuid())
+	for line := range strings.SplitSeq(string(b), "\n") {
+		if ids, ok := strings.CutPrefix(line, "Uid:"); ok {
+			f := strings.Fields(ids)
+			return len(f) >= 3 && (f[0] == me || f[2] == me)
+		}
+	}
+	return false
+}
+
+func allPids() ([]int, error) {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
 	out := make([]int, 0, len(ents))
 	for _, e := range ents {
 		if pid, err := strconv.Atoi(e.Name()); err == nil {
 			out = append(out, pid)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // cgroupProcs lists the pids of dir and every cgroup below it.

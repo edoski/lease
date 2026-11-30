@@ -5,6 +5,7 @@ package platform
 
 import (
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -46,7 +47,7 @@ type Platform interface {
 type SpawnSpec struct {
 	Exe   core.AbsPath // the program, resolved at get
 	Argv  []string     // argv, argv[0] as the recipe wrote it
-	Env   []string     // KEY=VALUE; StepEnv sets TMPDIR and drops the drop list
+	Env   []string     // KEY=VALUE; StepEnv sets TMPDIR and removes the drop list
 	Dir   core.AbsPath // working directory
 	Stdio [3]*os.File  // stdin, stdout, stderr; nil is /dev/null
 }
@@ -57,20 +58,15 @@ const (
 	CloneCopy core.CloneMode = "copy"
 )
 
-// AlwaysDrop is removed from every spawned environment whatever machine
-// config says. T3's port discovery files a listener whose environment
-// carries T3CODE_THREAD_ID under that thread and offers a person a Stop that
-// would degrade the lease behind lease's back (P5).
-var AlwaysDrop = []string{"T3CODE_THREAD_ID"}
-
 // StepEnv is the environment a step's process starts with: env without the
-// drop list, AlwaysDrop and any TMPDIR, then TMPDIR set to the step's mark,
+// drop list (machine config's [spawn] drop_env, where lease-t3's installer
+// puts T3CODE_THREAD_ID) and any TMPDIR, then TMPDIR set to the step's mark,
 // last (I2).
 func StepEnv(env []string, root core.AbsPath, k core.Key, step string, drop []string) []string {
 	out := make([]string, 0, len(env)+1)
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
-		if name == "TMPDIR" || slices.Contains(drop, name) || slices.Contains(AlwaysDrop, name) {
+		if name == "TMPDIR" || slices.Contains(drop, name) {
 			continue
 		}
 		out = append(out, kv)
@@ -82,18 +78,31 @@ func StepEnv(env []string, root core.AbsPath, k core.Key, step string, drop []st
 // step; elsewhere in a lease's folder it names the lease alone (step "");
 // a call's folder names the call. Anything else names nothing.
 func MarkOfTmp(root core.AbsPath, tmp string) (k core.Key, step string, call core.CallID, ok bool) {
-	rest, under := strings.CutPrefix(tmp, string(root)+"/")
+	rest, under := strings.CutPrefix(filepath.Clean(tmp)+"/", string(root)+"/")
 	if !under {
 		return "", "", "", false
 	}
 	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
 	switch {
-	case parts[0] == "c" && len(parts) >= 2 && parts[1] != "":
+	case parts[0] == "c" && len(parts) >= 2:
 		return "", "", core.CallID(parts[1]), true
-	case len(parts[0]) == 5 && len(parts) >= 3 && parts[1] == "tmp" && parts[2] != "":
+	case !isKey(parts[0]):
+		return "", "", "", false
+	case len(parts) >= 3 && parts[1] == "tmp":
 		return core.Key(parts[0]), parts[2], "", true
-	case len(parts[0]) == 5:
-		return core.Key(parts[0]), "", "", true
 	}
-	return "", "", "", false
+	return core.Key(parts[0]), "", "", true
+}
+
+// isKey: 5 base32 characters, the shape of a lease key.
+func isKey(s string) bool {
+	if len(s) != 5 {
+		return false
+	}
+	for _, c := range s {
+		if (c < 'a' || c > 'z') && (c < '2' || c > '7') {
+			return false
+		}
+	}
+	return true
 }

@@ -18,12 +18,20 @@ import (
 // Clone copies the tree at src to dst, which must not exist, never following
 // a link. Each file is reflinked where the filesystem can (FICLONE: btrfs,
 // xfs) and copied otherwise (ext4, as on OVH); it reports cow only when
-// every file was reflinked.
+// every file was reflinked. A failed clone removes what it wrote.
 func (p *Linux) Clone(src, dst core.AbsPath) (core.CloneMode, error) {
+	if st, err := os.Lstat(string(src)); err != nil || !st.IsDir() {
+		return "", &fs.PathError{Op: "clone", Path: string(src), Err: fs.ErrInvalid}
+	}
 	if _, err := os.Lstat(string(dst)); !errors.Is(err, fs.ErrNotExist) {
 		return "", &fs.PathError{Op: "clone", Path: string(dst), Err: fs.ErrExist}
 	}
 	mode := platform.CloneCow
+	type dirMode struct {
+		path string
+		perm fs.FileMode
+	}
+	var dirs []dirMode // folders get their modes last, so a read-only one still fills
 	err := filepath.WalkDir(string(src), func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -36,10 +44,8 @@ func (p *Linux) Clone(src, dst core.AbsPath) (core.CloneMode, error) {
 		}
 		switch {
 		case d.IsDir():
-			if err := os.Mkdir(to, 0o700); err != nil {
-				return err
-			}
-			return os.Chmod(to, info.Mode().Perm())
+			dirs = append(dirs, dirMode{to, info.Mode().Perm()})
+			return os.Mkdir(to, 0o700)
 		case d.Type()&fs.ModeSymlink != 0:
 			l, err := os.Readlink(path)
 			if err != nil {
@@ -55,7 +61,18 @@ func (p *Linux) Clone(src, dst core.AbsPath) (core.CloneMode, error) {
 		}
 		return nil // sockets, fifos and devices are not data
 	})
+	for i := len(dirs) - 1; i >= 0 && err == nil; i-- {
+		err = os.Chmod(dirs[i].path, dirs[i].perm)
+	}
 	if err != nil {
+		os.Chmod(string(dst), 0o700)
+		filepath.WalkDir(string(dst), func(path string, d fs.DirEntry, _ error) error {
+			if d != nil && d.IsDir() {
+				os.Chmod(path, 0o700)
+			}
+			return nil
+		})
+		os.RemoveAll(string(dst))
 		return "", err
 	}
 	return mode, nil
