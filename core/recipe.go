@@ -1,0 +1,681 @@
+package core
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+)
+
+// Contract is the one lease.toml major this core reads (§5.2).
+const Contract = 1
+
+const (
+	DefaultReadyWithin Seconds = 600
+	MaxReadyWithin     Seconds = 3600
+	MaxStopWithin      Seconds = 60
+)
+
+// RecipeFile is a parsed lease.toml.
+type RecipeFile struct {
+	Recipes map[string]Recipe
+}
+
+type Recipe struct {
+	Name       string
+	Summary    string
+	Args       bool              // args = "pass"
+	Params     map[string]string // default, or "required"
+	Dirs       []string
+	Ports      []Port
+	SocketTail int
+	Needs      []NeedDecl
+	Env        []EnvVar
+	Export     []Export
+	Steps      []StepDecl
+}
+
+// NeedDecl is one `needs` entry: a recipe of this file, or a kind's table.
+type NeedDecl struct {
+	Alias  string
+	Recipe string
+	Kind   string
+	Params map[string]any
+}
+
+type StepDecl struct {
+	Proc        bool
+	Name        string
+	Run         []string
+	Cwd         string
+	Env         []EnvVar
+	Ready       string
+	ReadyWithin int
+	Stop        []string
+	StopWithin  int
+	Inputs      []string
+	Leaves      bool
+	Converges   bool
+	Output      OutputSpec
+	StopSignal  string
+}
+
+type tomlFile struct {
+	Lease  *int                  `toml:"lease"`
+	Recipe map[string]tomlRecipe `toml:"recipe"`
+}
+
+type tomlRecipe struct {
+	Summary    string                    `toml:"summary"`
+	Args       string                    `toml:"args"`
+	Params     map[string]string         `toml:"params"`
+	Dirs       []string                  `toml:"dirs"`
+	Ports      any                       `toml:"ports"`
+	SocketTail int                       `toml:"socket_tail"`
+	Needs      map[string]map[string]any `toml:"needs"`
+	Env        map[string]string         `toml:"env"`
+	Export     map[string]string         `toml:"export"`
+	Step       []tomlStep                `toml:"step"`
+}
+
+type tomlStep struct {
+	Proc        string            `toml:"proc"`
+	Job         string            `toml:"job"`
+	Run         []string          `toml:"run"`
+	Cwd         string            `toml:"cwd"`
+	Env         map[string]string `toml:"env"`
+	Ready       string            `toml:"ready"`
+	ReadyWithin int               `toml:"ready_within"`
+	Stop        []string          `toml:"stop"`
+	StopWithin  int               `toml:"stop_within"`
+	Inputs      []string          `toml:"inputs"`
+	Leaves      *bool             `toml:"leaves"`
+	Converges   *bool             `toml:"converges"`
+	Output      any               `toml:"output"`
+	StopSignal  string            `toml:"stop_signal"`
+}
+
+// ErrContract is a lease.toml this core cannot read: another major, or a key
+// it does not know.
+var ErrContract = errors.New("contract")
+
+// ParseRecipes parses a lease.toml's bytes. Unknown keys and any major but
+// Contract are refused.
+func ParseRecipes(b []byte) (*RecipeFile, error) {
+	var f tomlFile
+	md, err := toml.Decode(string(b), &f)
+	if err != nil {
+		return nil, fmt.Errorf("lease.toml: %w", err)
+	}
+	if f.Lease == nil {
+		return nil, fmt.Errorf("%w: lease.toml has no `lease = %d`", ErrContract, Contract)
+	}
+	if *f.Lease != Contract {
+		return nil, fmt.Errorf("%w: lease.toml says lease = %d, this lease reads %d", ErrContract, *f.Lease, Contract)
+	}
+	for _, k := range md.Undecoded() {
+		// ports, needs and output are free-form tables, checked below
+		free := len(k) > 3 && k[0] == "recipe" && (k[2] == "ports" || k[2] == "needs" || k[2] == "step" && k[3] == "output")
+		if !free {
+			return nil, fmt.Errorf("%w: lease.toml key %s is unknown", ErrContract, k)
+		}
+	}
+	out := &RecipeFile{Recipes: map[string]Recipe{}}
+	for name, tr := range f.Recipe {
+		r, err := parseRecipe(name, tr)
+		if err != nil {
+			return nil, fmt.Errorf("recipe %s: %w", name, err)
+		}
+		out.Recipes[name] = r
+	}
+	return out, nil
+}
+
+func parseRecipe(name string, tr tomlRecipe) (Recipe, error) {
+	if !validName(name) {
+		return Recipe{}, fmt.Errorf("bad recipe name %q", name)
+	}
+	r := Recipe{Name: name, Summary: tr.Summary, Params: tr.Params, Dirs: tr.Dirs, SocketTail: tr.SocketTail}
+	switch tr.Args {
+	case "":
+	case "pass":
+		r.Args = true
+	default:
+		return r, fmt.Errorf("args = %q; only \"pass\"", tr.Args)
+	}
+	ports, err := parsePorts(tr.Ports)
+	if err != nil {
+		return r, err
+	}
+	r.Ports = ports
+	for _, alias := range sortedKeys(tr.Needs) {
+		t := tr.Needs[alias]
+		d := NeedDecl{Alias: alias, Params: map[string]any{}}
+		for k, v := range t {
+			switch k {
+			case "recipe":
+				d.Recipe, _ = v.(string)
+			case "use":
+				d.Kind, _ = v.(string)
+			default:
+				d.Params[k] = v
+			}
+		}
+		if (d.Recipe == "") == (d.Kind == "") {
+			return r, fmt.Errorf("need %s: exactly one of recipe or use", alias)
+		}
+		r.Needs = append(r.Needs, d)
+	}
+	r.Env = envOf(tr.Env)
+	for _, k := range sortedKeys(tr.Export) {
+		r.Export = append(r.Export, Export{Key: k, Value: Word(tr.Export[k])})
+	}
+	for _, ts := range tr.Step {
+		d, err := parseStep(ts)
+		if err != nil {
+			return r, err
+		}
+		r.Steps = append(r.Steps, d)
+	}
+	return r, nil
+}
+
+func parsePorts(v any) ([]Port, error) {
+	var ports []Port
+	switch v := v.(type) {
+	case nil:
+	case []any:
+		for _, x := range v {
+			n, ok := x.(string)
+			if !ok {
+				return nil, fmt.Errorf("ports: %v is not a name", x)
+			}
+			ports = append(ports, Port{Name: n})
+		}
+	case map[string]any:
+		for _, n := range sortedKeys(v) {
+			p := Port{Name: n}
+			if t, ok := v[n].(map[string]any); ok {
+				if f, ok := t["fixed"].(int64); ok {
+					if f < 1 || f > 65535 {
+						return nil, fmt.Errorf("port %s: fixed %d", n, f)
+					}
+					p.Fixed = uint16(f)
+				}
+			}
+			ports = append(ports, p)
+		}
+	default:
+		return nil, fmt.Errorf("ports: a list of names or a table")
+	}
+	for _, p := range ports {
+		if !validName(p.Name) {
+			return nil, fmt.Errorf("bad port name %q", p.Name)
+		}
+	}
+	return ports, nil
+}
+
+func parseStep(ts tomlStep) (StepDecl, error) {
+	d := StepDecl{
+		Run: ts.Run, Cwd: ts.Cwd, Env: envOf(ts.Env), Ready: ts.Ready, ReadyWithin: ts.ReadyWithin,
+		Stop: ts.Stop, StopWithin: ts.StopWithin, Inputs: ts.Inputs, StopSignal: ts.StopSignal, Converges: true,
+	}
+	switch {
+	case ts.Proc != "" && ts.Job == "":
+		d.Proc, d.Name = true, ts.Proc
+	case ts.Job != "" && ts.Proc == "":
+		d.Name = ts.Job
+	default:
+		return d, fmt.Errorf("a step is exactly one of proc or job")
+	}
+	if !validName(d.Name) {
+		return d, fmt.Errorf("bad step name %q", d.Name)
+	}
+	if len(d.Run) == 0 {
+		return d, fmt.Errorf("step %s has no run", d.Name)
+	}
+	if ts.Leaves != nil {
+		if d.Proc {
+			return d, fmt.Errorf("step %s: leaves is for jobs", d.Name)
+		}
+		d.Leaves = *ts.Leaves
+	}
+	if ts.Converges != nil {
+		if !d.Leaves {
+			return d, fmt.Errorf("step %s: converges is for launchers", d.Name)
+		}
+		d.Converges = *ts.Converges
+	}
+	if d.Proc && (len(d.Inputs) > 0 || ts.Output != nil) {
+		return d, fmt.Errorf("step %s: inputs and output are for jobs", d.Name)
+	}
+	if !d.Proc && d.StopSignal != "" {
+		return d, fmt.Errorf("step %s: stop_signal is for procs", d.Name)
+	}
+	switch o := ts.Output.(type) {
+	case nil:
+	case string:
+		if o != "json" {
+			return d, fmt.Errorf("step %s: output = %q", d.Name, o)
+		}
+		d.Output = OutputSpec{Kind: OutputJSON}
+	case map[string]any:
+		f, ok := o["file"].(string)
+		if !ok || len(o) != 1 {
+			return d, fmt.Errorf("step %s: output = { file = … }", d.Name)
+		}
+		d.Output = OutputSpec{Kind: OutputFile, File: Word(f)}
+	default:
+		return d, fmt.Errorf("step %s: output is \"json\" or { file }", d.Name)
+	}
+	return d, nil
+}
+
+func envOf(m map[string]string) []EnvVar {
+	var out []EnvVar
+	for _, k := range sortedKeys(m) {
+		out = append(out, EnvVar{Key: k, Value: Word(m[k])})
+	}
+	return out
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+// validName: a folder, port or step name that cannot leave the lease folder (I14).
+func validName(n string) bool {
+	if n == "" || n == "." || n == ".." || len(n) > 64 {
+		return false
+	}
+	for _, c := range n {
+		ok := c == '-' || c == '_' || c == '.' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// ---------- freezing ----------
+
+// FreezeInput is what the CLI read at get: the request, its PATH and the
+// absolute path of every program, resolved on that PATH.
+type FreezeInput struct {
+	Name     string
+	Params   map[string]string
+	Args     []string
+	PATH     string
+	Resolve  map[string]AbsPath // argv[0] word → absolute path
+	Checkout AbsPath
+	Home     AbsPath
+	Layout   Layout
+	Source   PlanSource
+}
+
+// Programs lists every argv[0] a recipe runs, for the CLI to resolve.
+func (f *RecipeFile) Programs(name string) []string {
+	r := f.Recipes[name]
+	var out []string
+	add := func(argv []string) {
+		if len(argv) > 0 && !slices.Contains(out, argv[0]) {
+			out = append(out, argv[0])
+		}
+	}
+	for _, s := range r.Steps {
+		add(s.Run)
+		add(s.Stop)
+	}
+	return out
+}
+
+// Freeze turns a recipe and a request into the lease's immutable plan, and
+// the lease's identity. Every bound, name and template is checked here.
+func (f *RecipeFile) Freeze(in FreezeInput) (FrozenPlan, string, error) {
+	r, ok := f.Recipes[in.Name]
+	if !ok {
+		return FrozenPlan{}, "", fmt.Errorf("no-recipe: %s", in.Name)
+	}
+	fz := freezer{r: r, in: in, params: map[string]string{}}
+	return fz.freeze()
+}
+
+type freezer struct {
+	r      Recipe
+	in     FreezeInput
+	params map[string]string
+	ports  []string
+	dirs   []string
+	needs  []string
+}
+
+func (fz *freezer) freeze() (FrozenPlan, string, error) {
+	r, in := fz.r, fz.in
+	for k := range in.Params {
+		if _, ok := r.Params[k]; !ok {
+			return FrozenPlan{}, "", fmt.Errorf("bad params: %s takes no %s", r.Name, k)
+		}
+	}
+	for _, k := range sortedKeys(r.Params) {
+		v, given := in.Params[k]
+		if !given {
+			if r.Params[k] == "required" {
+				return FrozenPlan{}, "", fmt.Errorf("bad params: %s needs %s=", r.Name, k)
+			}
+			v = r.Params[k]
+		}
+		fz.params[k] = v
+	}
+	if len(in.Args) > 0 && !r.Args {
+		return FrozenPlan{}, "", fmt.Errorf("bad params: %s passes no flags", r.Name)
+	}
+	ident := r.Name
+	for _, k := range sortedKeys(fz.params) {
+		ident += " " + k + "=" + fz.params[k]
+	}
+	for _, a := range in.Args {
+		ident += " " + a
+	}
+
+	plan := FrozenPlan{
+		Source: in.Source, Root: in.Layout.Root, PATH: in.PATH, SocketMax: r.SocketTail,
+		Resolved: map[string]string{},
+	}
+	dirs := append([]Dir{{Name: "scratch", Class: Scratch}}, nil...)
+	for _, d := range r.Dirs {
+		if !validName(d) { // guard:I14
+			return FrozenPlan{}, "", fmt.Errorf("bad dir %q: a name inside the lease folder", d)
+		}
+		dirs = append(dirs, Dir{Name: d, Class: Data})
+	}
+	for _, d := range dirs {
+		// <root>/<key>/<dir>/ plus the longest socket name a runtime makes there
+		n := len(in.Layout.Root) + 1 + 5 + 1 + len(d.Name) + 1 + r.SocketTail
+		if n > in.Layout.SocketLimit { // guard:I11
+			return FrozenPlan{}, "", fmt.Errorf("socket path: %s/<key>/%s plus %d bytes is %d, over %d", in.Layout.Root, d.Name, r.SocketTail, n, in.Layout.SocketLimit)
+		}
+		fz.dirs = append(fz.dirs, d.Name)
+		plan.Steps = append(plan.Steps, d)
+	}
+	for _, p := range r.Ports {
+		fz.ports = append(fz.ports, p.Name)
+		plan.Steps = append(plan.Steps, p)
+	}
+	for _, n := range r.Needs {
+		fz.needs = append(fz.needs, n.Alias)
+		step, err := fz.need(n)
+		if err != nil {
+			return FrozenPlan{}, "", err
+		}
+		plan.Steps = append(plan.Steps, step)
+	}
+	names := map[string]bool{}
+	for _, d := range r.Steps {
+		if names[d.Name] {
+			return FrozenPlan{}, "", fmt.Errorf("step %s twice", d.Name)
+		}
+		names[d.Name] = true
+		step, err := fz.step(d, plan.Resolved)
+		if err != nil {
+			return FrozenPlan{}, "", fmt.Errorf("step %s: %w", d.Name, err)
+		}
+		plan.Steps = append(plan.Steps, step)
+	}
+	for _, e := range r.Export {
+		v, err := fz.word(e.Value)
+		if err != nil {
+			return FrozenPlan{}, "", fmt.Errorf("export %s: %w", e.Key, err)
+		}
+		plan.Exports = append(plan.Exports, Export{Key: e.Key, Value: v})
+	}
+	return plan, ident, nil
+}
+
+func (fz *freezer) need(n NeedDecl) (Need, error) {
+	if n.Recipe != "" {
+		ps := map[string]string{}
+		for k, v := range n.Params {
+			s, ok := v.(string)
+			if !ok {
+				return Need{}, fmt.Errorf("need %s: param %s is not a string", n.Alias, k)
+			}
+			w, err := fz.word(Word(s))
+			if err != nil {
+				return Need{}, err
+			}
+			ps[k] = string(w)
+		}
+		return Need{Name: n.Alias, Of: NeedRecipe{Recipe: n.Recipe, Params: ps}}, nil
+	}
+	b, err := json.Marshal(n.Params)
+	if err != nil {
+		return Need{}, fmt.Errorf("need %s: %w", n.Alias, err)
+	}
+	return Need{Name: n.Alias, Of: NeedKind{Kind: n.Kind, Params: b}}, nil
+}
+
+func (fz *freezer) step(d StepDecl, resolved map[string]string) (Step, error) {
+	argv, err := fz.argv(d.Run)
+	if err != nil {
+		return nil, err
+	}
+	exe, err := fz.exe(string(argv[0]), resolved)
+	if err != nil {
+		return nil, err
+	}
+	env := []EnvVar{}
+	for _, v := range append(slices.Clone(fz.r.Env), d.Env...) {
+		w, err := fz.word(v.Value)
+		if err != nil {
+			return nil, fmt.Errorf("env %s: %w", v.Key, err)
+		}
+		if i := slices.IndexFunc(env, func(e EnvVar) bool { return e.Key == v.Key }); i >= 0 {
+			env[i].Value = w
+			continue
+		}
+		env = append(env, EnvVar{Key: v.Key, Value: w})
+	}
+	within := Seconds(max(d.ReadyWithin, 0))
+	if within == 0 { // guard:I16
+		within = DefaultReadyWithin
+	}
+	if within > MaxReadyWithin { // guard:I16
+		return nil, fmt.Errorf("ready_within %d is over %d", within, MaxReadyWithin)
+	}
+	probe, err := fz.probe(d.Ready)
+	if err != nil {
+		return nil, err
+	}
+	hook, err := fz.hook(d, resolved)
+	if err != nil {
+		return nil, err
+	}
+	if d.Proc {
+		sig := Signal(d.StopSignal)
+		switch sig {
+		case "":
+			sig = "TERM"
+		case "TERM", "INT", "QUIT", "HUP":
+		default:
+			return nil, fmt.Errorf("stop_signal %q", d.StopSignal)
+		}
+		return Proc{Name: d.Name, Exe: exe, Argv: argv, Cwd: RelPath(d.Cwd), Env: env, Ready: probe, ReadyWithin: within, Stop: hook, StopSignal: sig}, nil
+	}
+	out := d.Output
+	if out.Kind == OutputFile {
+		if out.File, err = fz.word(out.File); err != nil {
+			return nil, err
+		}
+	}
+	var inputs []Glob
+	for _, g := range d.Inputs {
+		inputs = append(inputs, Glob(g))
+	}
+	return Job{Name: d.Name, Exe: exe, Argv: argv, Cwd: RelPath(d.Cwd), Env: env, Inputs: inputs, Leaves: d.Leaves,
+		Converges: d.Converges, Output: out, Ready: probe, ReadyWithin: within, Stop: hook}, nil
+}
+
+// exe is argv[0]'s absolute path, resolved by the CLI at get (I10).
+func (fz *freezer) exe(argv0 string, resolved map[string]string) (AbsPath, error) {
+	p, ok := fz.in.Resolve[argv0]
+	if !ok || !strings.HasPrefix(string(p), "/") { // guard:I10
+		return "", fmt.Errorf("toolchain: %s is not on the caller's PATH", argv0)
+	}
+	resolved["tool."+argv0] = string(p)
+	return p, nil
+}
+
+func (fz *freezer) hook(d StepDecl, resolved map[string]string) (Hook, error) {
+	if len(d.Stop) == 0 {
+		return Hook{}, nil
+	}
+	argv, err := fz.argv(d.Stop)
+	if err != nil {
+		return Hook{}, err
+	}
+	exe, err := fz.exe(string(argv[0]), resolved)
+	if err != nil {
+		return Hook{}, err
+	}
+	argv[0] = Word(exe)
+	within := Seconds(max(d.StopWithin, 0))
+	if within == 0 {
+		within = MaxStopWithin
+	}
+	if within > MaxStopWithin {
+		return Hook{}, fmt.Errorf("stop_within %d is over %d", within, MaxStopWithin)
+	}
+	return Hook{Argv: argv, Within: within}, nil
+}
+
+func (fz *freezer) probe(s string) (Probe, error) {
+	if s == "" {
+		return ProbeNone{}, nil
+	}
+	kind, rest, _ := strings.Cut(s, ":")
+	switch kind {
+	case "tcp":
+		if !slices.Contains(fz.ports, rest) {
+			return nil, fmt.Errorf("ready %q names no port", s)
+		}
+		return ProbeTCP{Port: rest}, nil
+	case "http":
+		port, path, _ := strings.Cut(rest, "/")
+		if !slices.Contains(fz.ports, port) {
+			return nil, fmt.Errorf("ready %q names no port", s)
+		}
+		return ProbeHTTP{Port: port, Path: "/" + path}, nil
+	case "cmd":
+		var argv []Word
+		for _, w := range strings.Fields(rest) {
+			argv = append(argv, Word(w))
+		}
+		if len(argv) == 0 {
+			return nil, fmt.Errorf("ready %q has no command", s)
+		}
+		return ProbeCmd{Argv: argv}, nil
+	}
+	return nil, fmt.Errorf("ready %q: tcp:, http: or cmd:", s)
+}
+
+// argv expands get-time templates; a word that is exactly ${args} becomes
+// the passed flags, zero or more words.
+func (fz *freezer) argv(run []string) ([]Word, error) {
+	var out []Word
+	for _, w := range run {
+		if w == "${args}" {
+			for _, a := range fz.in.Args {
+				out = append(out, Word(a))
+			}
+			continue
+		}
+		x, err := fz.word(Word(w))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("run expands to nothing")
+	}
+	return out, nil
+}
+
+// word expands get-time templates and checks that every runtime one names
+// something this recipe declares.
+func (fz *freezer) word(w Word) (Word, error) {
+	s := string(w)
+	var b strings.Builder
+	for {
+		i := strings.Index(s, "${")
+		if i < 0 {
+			b.WriteString(s)
+			return Word(b.String()), nil
+		}
+		j := strings.IndexByte(s[i:], '}')
+		if j < 0 {
+			return "", fmt.Errorf("unclosed template in %q", w)
+		}
+		b.WriteString(s[:i])
+		ref := s[i+2 : i+j]
+		head, rest, _ := strings.Cut(ref, ".")
+		switch {
+		case ref == "checkout":
+			b.WriteString(string(fz.in.Checkout))
+		case ref == "home":
+			b.WriteString(string(fz.in.Home))
+		case ref == "args":
+			b.WriteString(strings.Join(fz.in.Args, " "))
+		case head == "param":
+			v, ok := fz.params[rest]
+			if !ok {
+				return "", fmt.Errorf("${%s} names no param", ref)
+			}
+			b.WriteString(v)
+		case ref == "lease.id",
+			head == "port" && slices.Contains(fz.ports, rest),
+			head == "dir" && slices.Contains(fz.dirs, rest),
+			head == "out" && rest != "",
+			head == "need" && slices.Contains(fz.needs, strings.SplitN(rest, ".", 2)[0]):
+			b.WriteString("${" + ref + "}")
+		default:
+			return "", fmt.Errorf("${%s} names nothing this recipe declares", ref)
+		}
+		s = s[i+j+1:]
+	}
+}
+
+// AskedOf is the exact fields of a kind's params, for I9.
+func AskedOf(params map[string]any) map[string]string {
+	asked := map[string]string{}
+	for _, f := range exact {
+		switch v := params[f].(type) {
+		case nil:
+		case string:
+			asked[f] = v
+		case int64:
+			asked[f] = strconv.FormatInt(v, 10)
+		case []any:
+			var parts []string
+			for _, x := range v {
+				parts = append(parts, fmt.Sprint(x))
+			}
+			sort.Strings(parts)
+			asked[f] = strings.Join(parts, ",")
+		default:
+			asked[f] = fmt.Sprint(v)
+		}
+	}
+	return asked
+}

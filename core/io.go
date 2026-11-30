@@ -1,0 +1,403 @@
+package core
+
+// ---------- inputs ----------
+
+// Input is everything the reducer reacts to: requests from CLIs and clients,
+// owner answers, and the completions of effects it asked for.
+//
+// go-sumtype:decl Input
+type Input interface{ input() }
+
+// Get makes or resumes Owner's lease Name and waits until it is ready.
+// Caller differs from Owner under --for, and then holds the lease. Call is set
+// when a `lease run` makes or uses the lease, which the call then holds.
+type Get struct {
+	Req    ReqID
+	Now    Instant
+	Owner  OwnerURI
+	Caller OwnerURI
+	Call   CallID
+	Name   string
+	Ident  string
+	Plan   FrozenPlan
+	Asked  map[string]string // the exact fields asked for (I9)
+	Key    Key               // a fresh key, used only if a lease is made
+	Inputs map[string]Hash   // each job's inputs hash now, from the CLI's stat cache
+}
+
+// Use holds another owner's lease by id (`lease get <id>`, `lease run <id>`).
+type Use struct {
+	Req    ReqID
+	Now    Instant
+	Caller OwnerURI
+	Call   CallID
+	ID     LeaseID
+	Inputs map[string]Hash
+}
+
+// Stop sheds a lease now; Rm deletes it now. Owner only, and only while no
+// other owner, lease or call holds it.
+type Stop struct {
+	Req    ReqID
+	Caller OwnerURI
+	ID     LeaseID
+}
+type Rm struct {
+	Req    ReqID
+	Caller OwnerURI
+	ID     LeaseID
+}
+
+// Open starts a call: the CLI of `lease run` or `lease exec`. Quiet asks for
+// the exclusive grant. Exec names the lease whose unit runs the command.
+type Open struct {
+	Req   ReqID
+	Now   Instant
+	Call  Call
+	Ports []string // --ports NAME,…
+	Quiet bool
+}
+
+// End: the call's CLI exited, however it died.
+type End struct{ Call CallID }
+
+// Hint is an owner source's `changed`; any CLI connection triggers the same.
+type Hint struct{}
+
+// Expired: the request's --max passed.
+type Expired struct{ Req ReqID }
+
+// Client is one lease-client/1 call. Peer is what MemberOf resolved from the
+// socket's peer credentials.
+type Client struct {
+	Req    ReqID
+	Now    Instant
+	Peer   Mark
+	PeerOK bool
+	Method ClientMethod
+}
+
+// go-sumtype:decl ClientMethod
+type ClientMethod interface{ clientMethod() }
+
+type ClientPort struct{ Name string }
+type ClientSpawn struct{ Proc Proc }
+type ClientRelease struct{ Name string }
+
+func (ClientPort) clientMethod()    {}
+func (ClientSpawn) clientMethod()   {}
+func (ClientRelease) clientMethod() {}
+
+// Answers completes AskOwners.
+type Answers struct {
+	Batch uint64
+	Got   map[OwnerURI]Answer
+}
+
+// Started completes StartStep: step Index is up.
+type Started struct {
+	ID    LeaseID
+	Index int
+	Run   StepRun
+}
+
+// StartFailed completes StartStep: the step failed, or was not ready within
+// its bound; the executor has stopped what that one step left.
+type StartFailed struct {
+	ID    LeaseID
+	Index int
+	Cause Cause
+	Tail  []string
+}
+
+// Stopped completes StopStep: step Index is down.
+type Stopped struct {
+	ID    LeaseID
+	Index int
+}
+
+// Deleted completes DeleteStep; Index -1 completes RemoveLease.
+type Deleted struct {
+	ID    LeaseID
+	Index int
+}
+
+// Dropped: the executor dropped a stale effect before starting it.
+type Dropped struct{ Effect Effect }
+
+// Lowered completes Lower: the plan of the lease a need step names.
+type Lowered struct {
+	ID    LeaseID // the needing lease
+	Index int
+	Ident string
+	Plan  FrozenPlan
+	Asked map[string]string
+	Key   Key
+	Err   *Cause // unsatisfiable, mismatch or no recipe
+}
+
+// Exited: a proc of a lease died. Step is a plan step's or an added proc's
+// name; H is the handle the platform watched.
+type Exited struct {
+	ID   LeaseID
+	Step string
+	H    ProcHandle
+	Exit ExitInfo
+}
+
+// Checked completes CheckListeners: who serves each port.
+type Checked struct {
+	ID        LeaseID
+	Now       Instant
+	Load      LoadStamp
+	Listeners []Listener
+}
+
+// Listener: Found false means nothing listens. Owner is the listener's mark,
+// from MemberOf for a process or Driver.Owner for an object.
+type Listener struct {
+	Port  uint16
+	Found bool
+	Owner Mark
+}
+
+// AddedUp and AddedFailed complete StartAdded.
+type AddedUp struct {
+	ID   LeaseID
+	Name string
+	Run  StepRun
+}
+type AddedFailed struct {
+	ID    LeaseID
+	Name  string
+	Cause Cause
+}
+
+// AddedStopped completes StopAdded.
+type AddedStopped struct {
+	ID   LeaseID
+	Name string
+}
+
+// ExecStarted completes StartExec.
+type ExecStarted struct{ Call CallID }
+
+func (Get) input()          {}
+func (Use) input()          {}
+func (Stop) input()         {}
+func (Rm) input()           {}
+func (Open) input()         {}
+func (End) input()          {}
+func (Hint) input()         {}
+func (Expired) input()      {}
+func (Client) input()       {}
+func (Answers) input()      {}
+func (Started) input()      {}
+func (StartFailed) input()  {}
+func (Stopped) input()      {}
+func (Deleted) input()      {}
+func (Dropped) input()      {}
+func (Lowered) input()      {}
+func (Exited) input()       {}
+func (Checked) input()      {}
+func (AddedUp) input()      {}
+func (AddedFailed) input()  {}
+func (AddedStopped) input() {}
+func (ExecStarted) input()  {}
+
+// ---------- effects ----------
+
+// Effect is what the executor does. Effects on one lease run in order, one at
+// a time; each lease effect is answered by exactly one completion input.
+//
+// go-sumtype:decl Effect
+type Effect interface{ effect() }
+
+// JournalLease appends the lease's whole resulting state. Sync: fsync before
+// anything after it runs (I1).
+type JournalLease struct {
+	Lease Lease
+	Sync  bool
+}
+
+// JournalCall appends a call's record; calls never sync.
+type JournalCall struct{ Call Call }
+
+// Tombstone ends a lease's or a call's records.
+type Tombstone struct {
+	Lease LeaseID
+	Call  CallID
+	Sync  bool
+}
+
+// AskOwners sends one owner batch. Outside: an outside event triggered it.
+type AskOwners struct {
+	Batch   uint64
+	Owners  []OwnerURI
+	Fresh   bool
+	Outside bool
+}
+
+// StartStep brings step Index up in the lease's unit. Restart: the step has
+// leftovers; stop them first (hook first), except a converging launcher,
+// which reruns over them. Hook: run the step's stop hook before the rerun.
+type StartStep struct {
+	ID      LeaseID
+	Key     Key
+	Epoch   uint64
+	Index   int
+	Step    Step // templates expanded
+	Mark    LeaseMark
+	Env     []EnvVar
+	Within  Seconds
+	Restart bool
+	Hook    bool
+	Rerun   bool // an input rerun of a job that was up
+}
+
+// StopStep stops step Index for a shed or a failed start: its stop hook, then
+// its processes and objects; scratch is removed.
+type StopStep struct {
+	ID    LeaseID
+	Key   Key
+	Epoch uint64
+	Index int
+	Step  Step
+	Run   StepRun
+	Mark  LeaseMark
+}
+
+// DeleteStep destroys step Index by its stop signal and grace, then KILL; no
+// hooks. Data folders, objects and recorded SysV ids go.
+type DeleteStep struct {
+	ID    LeaseID
+	Key   Key
+	Index int
+	Step  Step
+	Run   StepRun
+	Mark  LeaseMark
+}
+
+// RemoveLease removes the lease's folder and unit; its last effect.
+type RemoveLease struct {
+	ID  LeaseID
+	Key Key
+}
+
+// Lower resolves a need step's target into a plan.
+type Lower struct {
+	ID    LeaseID
+	Index int
+	Need  Need
+	Owner OwnerURI
+	Name  string
+}
+
+// CheckListeners asks who serves each port (I8).
+type CheckListeners struct {
+	ID    LeaseID
+	Ports []uint16
+}
+
+type StartAdded struct {
+	ID    LeaseID
+	Key   Key
+	Name  string
+	Proc  Proc
+	Mark  LeaseMark
+	Env   []EnvVar
+	Epoch uint64
+}
+type StopAdded struct {
+	ID    LeaseID
+	Key   Key
+	Epoch uint64
+	Name  string
+	Run   StepRun
+	Mark  LeaseMark
+	Hook  bool
+}
+
+// StartExec runs an exec call's command as step "exec-<call>" of the lease.
+type StartExec struct {
+	Call CallID
+	ID   LeaseID
+	Key  Key
+	Mark LeaseMark
+	Env  []EnvVar
+}
+
+// StopCall stops everything carrying the call's mark, and its exec step.
+type StopCall struct {
+	Call CallID
+	Exec LeaseID
+	Key  Key
+}
+
+// Code is a reply's outcome; the CLI maps it to an exit code (§4.1).
+type Code uint8
+
+const (
+	OK          Code = iota
+	Refused          // 2
+	StillWait        // 3
+	StartFail        // 4
+	ForeignCode      // 5
+	Mismatch         // 6
+)
+
+type Reply struct {
+	Req     ReqID
+	Lease   LeaseID
+	Code    Code
+	Line    string
+	Exports []EnvVar
+	Ports   []uint16 // an open's requested ports
+	Warn    []string
+}
+
+func (JournalLease) effect()   {}
+func (JournalCall) effect()    {}
+func (Tombstone) effect()      {}
+func (AskOwners) effect()      {}
+func (StartStep) effect()      {}
+func (StopStep) effect()       {}
+func (DeleteStep) effect()     {}
+func (RemoveLease) effect()    {}
+func (Lower) effect()          {}
+func (CheckListeners) effect() {}
+func (StartAdded) effect()     {}
+func (StopAdded) effect()      {}
+func (StartExec) effect()      {}
+func (StopCall) effect()       {}
+func (Reply) effect()          {}
+
+// LeaseOf names the lease an effect runs on, for the executor's per-lease
+// queue; "" for effects outside any lease's queue.
+func LeaseOf(e Effect) LeaseID {
+	switch e := e.(type) {
+	case StartStep:
+		return e.ID
+	case StopStep:
+		return e.ID
+	case DeleteStep:
+		return e.ID
+	case RemoveLease:
+		return e.ID
+	case Lower:
+		return e.ID
+	case CheckListeners:
+		return e.ID
+	case StartAdded:
+		return e.ID
+	case StopAdded:
+		return e.ID
+	case StartExec:
+		return e.ID
+	case StopCall:
+		return e.Exec
+	case JournalLease, JournalCall, Tombstone, AskOwners, Reply:
+		return ""
+	}
+	return ""
+}
