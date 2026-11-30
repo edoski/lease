@@ -1,0 +1,55 @@
+# The Linux platform (unit L4)
+
+`platform` holds §6's interface of ten operations, `StepEnv` (TMPDIR set to the mark, and machine config's `[spawn] drop_env` removed; `lease-t3`'s installer puts `T3CODE_THREAD_ID` there), `Leftovers` and the idle check at activation (`AcceptNow`), shared by both backends. `platform/conformance` is the suite both backends pass. `platform/linux` is the backend for a systemd user manager: each step runs in `<prefix>-<key>-<step>.scope` inside `<prefix>-<key>.slice`, which is a child of `<prefix>.slice` because of the dash in its name. The prefix is `lease`, and tests use `leasetest` and `leasel4`. This note lists what the daemon (L8) and the kinds (L5, L6) must hold to. `docs/design.md` §6 remains the source for every rule.
+
+## Checks
+
+| Check | Command |
+|---|---|
+| Conformance: marks, membership (closure, carriers, calls, skip), verified kill, exit watch, pid reuse, `ListenerOf` against `ss` with 0 mismatches, `Clone`; scope and slice naming; slice stop at delete | `go test ./platform/...` (skipped without a user manager; `LEASE_REQUIRE_SYSTEMD=1` fails instead). CI runs it as a user service under lingering |
+| The OVH check: `ListenerOf` p50 ≤ 2 ms; 100 rapid and 300 burst activations through units from `linux.Units`; T3's kills emulated 3/3; no slice left after a delete | `go run ./scripts/l4check` (test unit names only, removes everything it made) |
+| One membership scan of the machine | `go test ./platform/linux/ -run X -bench Members` |
+
+## Measured on OVH (30 Nov 2026, two full runs, load 0.9–1.9 of 24, 19–25 GB free)
+
+| What | Result |
+|---|---|
+| `ListenerOf`, 31 eve-shaped members (10 listeners × 7 sockets, 21 sleepers), 131 machine TCP rows, 3 × 1,000 calls | p50 0.359–0.380 ms, p99 0.64–0.71 ms, max 0.89 ms, 0 wrong answers in 6,000 |
+| 100 back-to-back calls, each a fresh activation (100 daemons) | 0 failed, p50 8.6–8.9 ms, max 17.2–23.6 ms, socket active |
+| 300 calls in 15 bursts of 20, fired at the idle exit (17 activations) | 0 failed, p50 8.5–21.7 ms, max 32.2–35.6 ms, socket active |
+| T3's kills (the agent's scope stopped, the agents slice stopped, a `KillMode=mixed` service restarted), 3 rounds | step and daemon alive 3/3; the next `get` reused the step in 0.12–0.16 ms; after a daemon `SIGKILL` the service read `failed`, the step lived, and the next call reactivated in 17.7–25.2 ms and adopted it; `rm` left no step, no `leasel4-<key>.slice` and no daemon, 3/3 |
+| `Members`, one scan of all 409 processes | 6.2 ms |
+| Conformance suite | green in an agent scope (15/15 before review, 3/3 after) and as a user service |
+
+The ListenerOf p50 is half of P1's 0.74–0.81 ms because the check stops at the first member that holds the port, where P1's tool read every member.
+
+## For the daemon (L8)
+
+- `linux.New(Config)` needs the daemon to run under the user manager (`lease.service`). It reads the manager's cgroup from its own, and it talks to the manager over `$XDG_RUNTIME_DIR/systemd/private`, as `systemctl --user` does. `IDOf` maps a key to its lease id. Fill it from the state, then from `plan.json`, so that `MemberOf` and `Leftovers` see a lease whose records are lost. A key with neither is a stray, and nothing touches it.
+- The lease binary must dispatch `lease shim` to `linux.Shim()` before anything else (`Config.Shim` defaults to `os.Executable()`).
+- `linux.Listener()` takes the activation socket. Call `platform.AcceptNow` once at activation, and exit if nothing is pending and nothing is supervised.
+- `linux.Units{Name, Socket, Exec}` writes `lease.socket` with `TriggerLimitIntervalSec=0` and `lease.service` with `StartLimitIntervalSec=0`. `lease.slice`'s `CPUWeight` (`[linux] slice_weight`) is not written yet.
+- The reconcile scan's platform part is `platform.Leftovers(p, dirs.Folders())`.
+- `Kill(key, "", …)` stops the lease's slice, so only the delete may call it. A shed kills step by step and leaves the empty slice active, which costs nothing. The parent `lease.slice` stays active for good.
+- `Watch` reports the real exit code of a process this daemon spawned, even when the Watch comes after the exit. A process adopted after a restart reports code -1, because only a parent can read an exit status. OOM is read from the scope's `memory.events` (`oom_kill`, which counts machine-wide OOM kills too).
+
+## For the kinds (L5, L6)
+
+- `Clone` reflinks each file where the filesystem can (`FICLONE`) and copies it otherwise. On OVH's ext4 it reports `copy`. It refuses an existing destination and a source that is itself a link, never follows a link, sets folder modes last (so read-only folders clone), and removes a half-made clone.
+- A Postgres step is one `Spawn`. Its `INT` stop is `Kill(key, step, "INT", grace)`, which then runs `cgroup.kill` on the scope.
+
+## Beyond the design's text
+
+- **Scopes are `Delegate=yes`.** systemd refuses `AttachProcessesToUnit` on a scope that is not delegated, and a second process in a running step needs that call: a launcher rerun over its leftovers, or an `exec` beside it. With delegation, a spawn into an existing scope attaches instead of failing on `UnitExists`.
+- **Step names are escaped in unit names**, as `systemd-escape` does: every byte outside `[A-Za-z0-9:_.]` becomes `\xNN`. So `exec-123@456` is `lease-<key>-exec\x2d123\x40456.scope`. Without the escape, `@` would read as a template and `-` as nesting.
+- **Start times count since boot** (`/proc/<pid>/stat` field 22, at 10 ms resolution). `btime` moves with clock adjustments, which would break `Same` across daemon restarts.
+- **`cgroup.kill` runs only when every process in the cgroup is a member.** A `[members] skip` daemon that a member started in its scope is killed by verified `SIGKILL` per member instead, never by the cgroup. A delete leaves the slice running while such a daemon still lives in it.
+- **One classifier applies the four rules** for `Members`, `Kill` and `MemberOf`, reading each process once per scan. Only closure (rule 4) results are remembered until the process exits. A TMPDIR or a scope is read again each time, so a process that execs with another TMPDIR moves with it.
+- **The closure skips other users' processes** (real and saved uid both foreign, such as a `sudo` child). lease could not signal them, and counting them would make every delete fail.
+- **A restart that lands while systemd still holds the emptied scope** retries `StartTransientUnit` for up to 5 s. 40 back-to-back kill-and-spawn restarts on OVH never hit that window, so the retry is a guard, not a measured fix.
+- **A just-forked process carries its parent's environment until it execs**, so `MemberOf` can call it no member for that instant. A rule-1 stamp or the scope covers anything lease spawns, so this affects only TMPDIR carriers started from outside.
+
+## Not built here
+
+The D-Bus connection is not redialled after the user manager re-executes (a systemd upgrade), and its calls carry no timeout: L8 should restart the daemon's platform on `dbus.ErrClosed`. 
+`lease.slice`'s `CPUWeight`, and its `memory.current` and `memory.events` in `lease ls --all` (L8). The genuine T3 restart on OVH (L9). `sock_diag` has not been measured at thousands of rows on OVH (P1's VM: flat up to 12,389).
