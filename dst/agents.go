@@ -85,15 +85,23 @@ type req struct {
 	onReply func(core.Reply)
 	retry   func()
 	kind    string
+	cli     *wproc // the CLI process waiting, if not the agent's own
 }
 
 // request sends one CLI request, waits for its reply up to max, and retries
 // once the daemon is back if it crashed meanwhile.
 func (s *Sim) request(kind string, max core.Instant, build func(core.ReqID) core.Input, onReply func(core.Reply)) {
+	s.requestFrom(nil, kind, max, build, onReply)
+}
+
+func (s *Sim) requestFrom(cliProc *wproc, kind string, max core.Instant, build func(core.ReqID) core.Input, onReply func(core.Reply)) {
+	if cliProc != nil && !cliProc.alive {
+		return // a dead CLI sends nothing
+	}
 	s.nextReq++
 	id := s.nextReq
-	r := &req{id: id, onReply: onReply, kind: kind}
-	r.retry = func() { s.request(kind, max, build, onReply) }
+	r := &req{id: id, onReply: onReply, kind: kind, cli: cliProc}
+	r.retry = func() { s.requestFrom(cliProc, kind, max, build, onReply) }
 	s.reqs[id] = r
 	if s.st == nil {
 		return
@@ -103,8 +111,8 @@ func (s *Sim) request(kind string, max core.Instant, build func(core.ReqID) core
 		return
 	}
 	s.at(max, false, func() {
-		if _, pending := s.reqs[id]; !pending || s.st == nil {
-			return
+		if r, pending := s.reqs[id]; !pending || s.st == nil || r.cli != nil && !r.cli.alive {
+			return // answered, retried, or nobody waits any more
 		}
 		s.deliver(core.Expired{Req: id})
 		if _, pending := s.reqs[id]; pending {
@@ -121,7 +129,7 @@ func (s *Sim) replied(rep core.Reply) {
 	delete(s.reqs, rep.Req)
 	s.o.reply(rep, r)
 	if r.onReply != nil {
-		r.onReply(rep)
+		s.at(0, false, func() { r.onReply(rep) })
 	}
 }
 
@@ -212,7 +220,8 @@ func (s *Sim) genRecipes() string {
 		within := 0
 		switch {
 		case s.cfg.Faults && s.rng.IntN(15) == 0:
-			web, within = "hang-web", []int{0, 30, 5000}[s.rng.IntN(3)]
+			within = []int{0, 30, 5000}[s.rng.IntN(3)]
+			web = fmt.Sprintf("hang%d", within)
 		case s.rng.IntN(3) == 0:
 			within = 30
 		}
@@ -239,24 +248,18 @@ func quoteAll(ss []string) string {
 	return strings.Join(q, ", ")
 }
 
-// declaredWithin is the bound the recipe declares for a step, by name (I16).
-func declaredWithin(step string, src string) core.Seconds {
-	if strings.HasPrefix(step, "hang") {
-		for _, w := range []string{"5000", "30"} {
-			if strings.Contains(src, "proc = \""+step+"\"") && strings.Contains(src, "ready_within = "+w) {
-				return min(core.Seconds(atoi(w)), core.MaxReadyWithin)
-			}
-		}
+// declaredWithin is the bound a recipe declares for a step (I16): a
+// generated hang<N> step declares ready_within N, 0 meaning the default.
+func declaredWithin(step string) core.Seconds {
+	n, ok := strings.CutPrefix(step, "hang")
+	if !ok || n == "0" {
+		return core.DefaultReadyWithin
 	}
-	return core.DefaultReadyWithin
-}
-
-func atoi(s string) int {
-	n := 0
-	for _, c := range s {
-		n = n*10 + int(c-'0')
+	w := 0
+	for _, c := range n {
+		w = w*10 + int(c-'0')
 	}
-	return n
+	return min(core.Seconds(w), core.MaxReadyWithin)
 }
 
 // ---------- agents ----------
@@ -297,6 +300,13 @@ func (s *Sim) inputs() map[string]core.Hash {
 	return map[string]core.Hash{"migrate": core.Hash(fmt.Sprint(s.w.inputs["migrate"])), "bad-migrate": core.Hash(fmt.Sprint(s.w.inputs["bad-migrate"]))}
 }
 
+func (s *Sim) cliOf(call core.CallID) *wproc {
+	if c := s.calls[call]; c != nil {
+		return c.proc
+	}
+	return nil
+}
+
 // get is `lease get <recipe>` by an owner, or inside a call.
 func (s *Sim) get(owner, caller core.OwnerURI, call core.CallID, name string, then func(core.Reply)) {
 	var args []string
@@ -312,14 +322,14 @@ func (s *Sim) get(owner, caller core.OwnerURI, call core.CallID, name string, th
 	}
 	key := s.key()
 	inputs := s.inputs()
-	s.request("get", 100*sec, func(id core.ReqID) core.Input {
+	s.requestFrom(s.cliOf(call), "get", 100*sec, func(id core.ReqID) core.Input {
 		return core.Get{Req: id, Now: s.now, Owner: owner, Caller: caller, Call: call, Name: name, Ident: ident, Plan: plan, Asked: map[string]string{}, Key: key, Inputs: inputs}
 	}, then)
 }
 
 func (s *Sim) use(id core.LeaseID, caller core.OwnerURI, call core.CallID, then func(core.Reply)) {
 	inputs := s.inputs()
-	s.request("use", 100*sec, func(rid core.ReqID) core.Input {
+	s.requestFrom(s.cliOf(call), "use", 100*sec, func(rid core.ReqID) core.Input {
 		return core.Use{Req: rid, Now: s.now, Caller: caller, Call: call, ID: id, Inputs: inputs}
 	}, then)
 }
@@ -348,7 +358,7 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 	if c.quiet {
 		maxWait = 3600 * sec
 	}
-	s.request("open", maxWait, func(id core.ReqID) core.Input {
+	s.requestFrom(p, "open", maxWait, func(id core.ReqID) core.Input {
 		return core.Open{Req: id, Now: s.now, Call: call, Quiet: c.quiet, Ports: []string{"E2E"}}
 	}, func(rep core.Reply) {
 		if rep.Code != core.OK || !p.alive {
@@ -386,7 +396,7 @@ func (s *Sim) exec1(owner core.OwnerURI, id core.LeaseID) {
 	p.call = c.id
 	s.calls[c.id] = c
 	call := core.Call{ID: c.id, CLI: s.w.handle(p), Owner: owner, Exec: id}
-	s.request("exec", 100*sec, func(rid core.ReqID) core.Input {
+	s.requestFrom(p, "exec", 100*sec, func(rid core.ReqID) core.Input {
 		return core.Open{Req: rid, Now: s.now, Call: call}
 	}, func(rep core.Reply) {
 		if rep.Code != core.OK {

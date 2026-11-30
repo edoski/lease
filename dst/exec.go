@@ -95,7 +95,7 @@ func (s *Sim) exec(it item) {
 	case core.StartExec:
 		s.o.checkSpawn("", "/usr/bin/exec", e.Mark, e.Key, e.Env)
 		s.at(s.dur(1, 10), true, func() {
-			if c := s.calls[e.Call]; c != nil && c.proc.alive {
+			if c := s.calls[e.Call]; c != nil && c.proc.alive && len(s.w.members(e.ID, e.Mark.Step)) == 0 {
 				c.cmd = s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: e.Mark.Step})
 			}
 			s.finish(e.ID, core.ExecStarted{Call: e.Call})
@@ -115,8 +115,10 @@ func (s *Sim) exec(it item) {
 			}
 			s.w.kill(ps, "call")
 			if e.Exec != "" {
-				s.finish(e.Exec, nil)
+				s.finish(e.Exec, core.CallStopped{Call: e.Call})
+				return
 			}
+			s.deliver(core.CallStopped{Call: e.Call})
 		})
 	case core.JournalLease, core.JournalCall, core.Tombstone, core.AskOwners, core.Reply:
 	}
@@ -267,6 +269,10 @@ func (s *Sim) startStep(e core.StartStep) {
 // watchExit is Platform.Watch: a lease process that dies is reported, unless
 // the daemon is down, in which case the restart observes it.
 func (s *Sim) watchExit(p *wproc) {
+	if c := s.calls[p.call]; c != nil && c.proc == p {
+		s.at(s.dur(0, 3), true, func() { s.deliver(core.End{Call: c.id}) })
+		return
+	}
 	if s.st == nil || p.foreign || p.lease == "" {
 		return
 	}

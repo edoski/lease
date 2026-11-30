@@ -87,6 +87,8 @@ type Sim struct {
 	src    string // the run's lease.toml
 	events int
 
+	inReduce bool
+
 	owners  map[core.OwnerURI]*owner
 	reqs    map[core.ReqID]*req
 	nextReq core.ReqID
@@ -184,10 +186,29 @@ func (s *Sim) deliver(in core.Input) {
 	if s.st == nil || s.err != nil {
 		return
 	}
+	if s.inReduce {
+		panic("dst: an input delivered inside another input's step")
+	}
+	s.inReduce = true
+	defer func() { s.inReduce = false }()
 	before := s.o.snapshot()
 	effs := core.Reduce(s.st, in)
 	s.logf("in %T %s", in, brief(in))
+	if s.cfg.Trace {
+		for _, l := range sortedLeases(s.st) {
+			if before.kinds[l.ID] != kindOf(l.State) {
+				s.logf("   %s %s -> %s holds=%d want=%d", l.ID, before.kinds[l.ID], kindOf(l.State), len(l.Holds), core.Want(s.st, l))
+			}
+		}
+	}
+	s.o.noteUses(in, effs) // before the effects are queued with the count
 	s.run(effs, in)
+	if o, ok := in.(core.Open); ok {
+		// the daemon watches the call's CLI; a watch on a dead process fires at once
+		if c := s.calls[o.Call.ID]; c != nil && !c.proc.alive {
+			s.at(0, true, func() { s.deliver(core.End{Call: c.id}) })
+		}
+	}
 	s.o.afterReduce(in, effs, before)
 	if s.onReduce != nil && s.err == nil {
 		s.onReduce(in)
@@ -290,6 +311,7 @@ func (s *Sim) crash() {
 	s.st = nil
 	s.gen++
 	s.queues = map[core.LeaseID]*queue{}
+	s.o.flights = map[core.LeaseID]flight{}
 	s.at(s.dur(5, 200), false, s.restart)
 }
 
@@ -390,6 +412,9 @@ func kindOf(st core.LeaseState) string {
 	case core.Failed:
 		return "failed"
 	case core.Shedding:
+		if st.Resume {
+			return fmt.Sprintf("shedding%d-resume", st.Next)
+		}
 		return fmt.Sprintf("shedding%d", st.Next)
 	case core.Shed:
 		return "shed"
@@ -410,7 +435,26 @@ func brief(in core.Input) string {
 	case core.Deleted:
 		return fmt.Sprintf("%s #%d", in.ID, in.Index)
 	case core.Answers:
-		return fmt.Sprintf("batch %d", in.Batch)
+		var parts []string
+		for u, a := range in.Got {
+			parts = append(parts, fmt.Sprintf("%s=%v/%v/%v", u, a.Phase, a.Known, a.Fresh))
+		}
+		slices.Sort(parts)
+		return fmt.Sprintf("batch %d %v", in.Batch, parts)
+	case core.Use:
+		return fmt.Sprintf("%s by %s call %s req=%d", in.ID, in.Caller, in.Call, in.Req)
+	case core.Open:
+		return fmt.Sprintf("call %s exec %s quiet %v req=%d", in.Call.ID, in.Call.Exec, in.Quiet, in.Req)
+	case core.End:
+		return string(in.Call)
+	case core.Exited:
+		return fmt.Sprintf("%s %s", in.ID, in.Step)
+	case core.StartFailed:
+		return fmt.Sprintf("%s #%d %v", in.ID, in.Index, in.Cause)
+	case core.Dropped:
+		return fmt.Sprintf("%T %s", in.Effect, core.LeaseOf(in.Effect))
+	case core.Expired:
+		return fmt.Sprintf("req=%d", in.Req)
 	default:
 		return ""
 	}

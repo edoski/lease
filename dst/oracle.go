@@ -19,18 +19,26 @@ type oracle struct {
 	batches  map[uint64]core.AskOwners
 	truth    map[uint64]map[core.OwnerURI]bool
 	flights  map[core.LeaseID]flight
+	rerunBy  map[core.LeaseID]requester
+}
+
+type requester struct {
+	caller core.OwnerURI
+	call   core.CallID
 }
 
 type flight struct {
-	at    core.Instant
-	bound core.Instant
-	step  string
+	at     core.Instant
+	issued core.Instant
+	bound  core.Instant
+	step   string
 }
 
 func newOracle(s *Sim) *oracle {
 	return &oracle{
 		s: s, deleting: map[core.LeaseID]bool{}, stopped: map[core.LeaseID]bool{}, uses: map[core.LeaseID]int{},
 		batches: map[uint64]core.AskOwners{}, truth: map[uint64]map[core.OwnerURI]bool{}, flights: map[core.LeaseID]flight{},
+		rerunBy: map[core.LeaseID]requester{},
 	}
 }
 
@@ -59,24 +67,11 @@ func live(kind string) bool {
 // wantOf is the release rule, written again: unknown is Active.
 func (o *oracle) wantOf(l *core.Lease) core.Grade {
 	st := o.s.st
-	ph := func(u core.OwnerURI) core.Grade {
-		if u.Scheme() == "call" {
-			if st.Calls[core.CallID(strings.TrimPrefix(u.String(), "call:"))] != nil {
-				return core.GradeRun
-			}
-			return core.GradeDelete
-		}
-		a, ok := st.Answers[u]
-		if !ok || !a.Known || a.Phase == core.Active {
-			return core.GradeRun
-		}
-		return core.GradeDelete
-	}
-	g := ph(l.Owner)
+	g := o.wantOfOwner(l.Owner)
 	for h := range l.Holds {
 		switch h := h.(type) {
 		case core.HeldByOwner:
-			g = max(g, ph(h.URI))
+			g = max(g, o.wantOfOwner(h.URI))
 		case core.HeldByCall:
 			if st.Calls[h.ID] != nil {
 				g = max(g, core.GradeRun)
@@ -96,11 +91,41 @@ func (o *oracle) wantOf(l *core.Lease) core.Grade {
 	return g
 }
 
+func (o *oracle) wantOfOwner(u core.OwnerURI) core.Grade {
+	st := o.s.st
+	if u.Scheme() == "call" {
+		if st.Calls[core.CallID(strings.TrimPrefix(u.String(), "call:"))] != nil {
+			return core.GradeRun
+		}
+		return core.GradeDelete
+	}
+	a, ok := st.Answers[u]
+	if !ok || !a.Known || a.Phase == core.Active {
+		return core.GradeRun
+	}
+	return core.GradeDelete
+}
+
 // afterReduce checks what one input changed.
 func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 	s := o.s
 	st := s.st
-	o.noteUses(in)
+	for _, e := range effs {
+		if ss, ok := e.(core.StartStep); ok && ss.Rerun {
+			switch in := in.(type) {
+			case core.Get:
+				o.rerunBy[ss.ID] = requester{in.Caller, in.Call}
+			case core.Use:
+				o.rerunBy[ss.ID] = requester{in.Caller, in.Call}
+			default:
+				o.rerunBy[ss.ID] = requester{}
+			}
+			// I4: an input rerun is decided only when nobody else uses the lease
+			if l := st.Leases[ss.ID]; l != nil && o.othersLive(l) {
+				s.violate("I4", "%s decided to rerun %s under another user (asked by %v; holds %s)", l.ID, ss.Step.StepName(), o.rerunBy[l.ID], o.holds(l))
+			}
+		}
+	}
 	for _, l := range sortedLeases(st) {
 		prev, existed := before.kinds[l.ID]
 		now := kindOf(l.State)
@@ -117,8 +142,9 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 			o.stopped[l.ID] = true
 		}
 		// I4: a shed starts only when nothing wants the lease, or by `lease stop`
-		if live(prev) && (strings.HasPrefix(now, "shedding") || now == "shed") && !o.stopped[l.ID] && o.wantOf(l) == core.GradeRun {
-			s.violate("I4", "%s shed (%s→%s) while wanted", l.ID, prev, now)
+		shedding := strings.HasPrefix(now, "shedding") && !strings.HasSuffix(now, "-resume") || now == "shed"
+		if live(prev) && shedding && !o.stopped[l.ID] && o.wantOf(l) == core.GradeRun {
+			s.violate("I4", "%s shed (%s→%s) while wanted: core want %d, owner %s %v, holds %s", l.ID, prev, now, core.Want(st, l), l.Owner, st.Answers[l.Owner], o.holds(l))
 		}
 		if strings.HasPrefix(now, "deleting") && !strings.HasPrefix(prev, "deleting") && existed {
 			o.committed(l, in, prev, before)
@@ -137,8 +163,27 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 }
 
 // noteUses counts every use of a lease, for I4's epoch rule.
-func (o *oracle) noteUses(in core.Input) {
+func (o *oracle) noteUses(in core.Input, effs []core.Effect) {
 	st := o.s.st
+	for _, e := range effs {
+		if rep, ok := e.(core.Reply); ok && (rep.Code == core.Refused || rep.Code == core.Mismatch) {
+			switch in := in.(type) {
+			case core.Get:
+				if rep.Req == in.Req {
+					return
+				}
+			case core.Use:
+				if rep.Req == in.Req {
+					return
+				}
+			case core.Open:
+				if rep.Req == in.Req {
+					return
+				}
+			default:
+			}
+		}
+	}
 	switch in := in.(type) {
 	case core.Get:
 		for _, l := range sortedLeases(st) {
@@ -330,12 +375,12 @@ func (o *oracle) begin(it item) {
 		}
 	case core.StartStep:
 		if e.Rerun {
-			if o.othersLive(l) || o.uses[id] > o.usesAt(it) {
-				s.violate("I4", "%s reran %s under another user", id, e.Step.StepName())
+			if o.uses[id] > o.usesAt(it) {
+				s.violate("I4", "%s reran %s under another user (asked by %v; uses %d→%d; owner %s; holds %s)", id, e.Step.StepName(), o.rerunBy[id], it.uses, o.uses[id], l.Owner, o.holds(l))
 			}
 		}
-		bound := core.Instant(declaredWithin(e.Step.StepName(), o.s.src))*sec + 61*sec + 2*sec
-		o.flights[id] = flight{at: s.now, bound: bound, step: e.Step.StepName()}
+		bound := core.Instant(declaredWithin(e.Step.StepName()))*sec + 61*sec + 2*sec
+		o.flights[id] = flight{at: s.now, issued: it.issuedAt, bound: bound, step: e.Step.StepName()}
 	default:
 	}
 }
@@ -343,20 +388,31 @@ func (o *oracle) begin(it item) {
 // usesAt is the use count when it was issued.
 func (o *oracle) usesAt(it item) int { return it.uses }
 
+// othersLive: a live call or holder other than the one whose use asked for
+// the rerun uses l.
 func (o *oracle) othersLive(l *core.Lease) bool {
-	n := 0
+	by := o.rerunBy[l.ID]
 	for h := range l.Holds {
 		switch h := h.(type) {
 		case core.HeldByCall:
-			if o.s.st.Calls[h.ID] != nil {
-				n++
+			if h.ID != by.call && o.s.st.Calls[h.ID] != nil {
+				return true
 			}
 		case core.HeldByOwner:
-			n++
+			if h.URI != by.caller && o.wantOfOwner(h.URI) == core.GradeRun {
+				return true
+			}
 		case core.HeldByLease:
+			if d := o.s.st.Leases[h.ID]; d != nil {
+				switch d.State.(type) {
+				case core.Shed, core.Deleting:
+				default:
+					return true
+				}
+			}
 		}
 	}
-	return n > 0
+	return !by.caller.IsZero() && by.caller != l.Owner && o.wantOfOwner(l.Owner) == core.GradeRun
 }
 
 func destructiveEffect(e core.Effect) bool {
@@ -496,7 +552,7 @@ func (o *oracle) always() {
 			delete(o.flights, id)
 			continue
 		}
-		if _, starting := q.flight.e.(core.StartStep); !starting {
+		if _, starting := q.flight.e.(core.StartStep); !starting || !q.begun || q.flight.issuedAt != f.issued {
 			delete(o.flights, id)
 			continue
 		}
@@ -514,7 +570,7 @@ func (o *oracle) quiescent() {
 		return
 	}
 	for _, l := range sortedLeases(s.st) {
-		s.violate("L1", "%s is %s after every owner ended", l.ID, kindOf(l.State))
+		s.violate("L1", "%s is %s after every owner ended (owner %s, want %d, holds %s, answers %v)", l.ID, kindOf(l.State), l.Owner, core.Want(s.st, l), o.holds(l), s.st.Answers[l.Owner])
 		return
 	}
 	if len(s.st.Calls) > 0 || len(s.st.Ports) > 0 {
@@ -538,4 +594,24 @@ func (o *oracle) quiescent() {
 			return
 		}
 	}
+}
+
+func (o *oracle) holds(l *core.Lease) string {
+	var hs []string
+	for h := range l.Holds {
+		desc := fmt.Sprintf("%T%v", h, h)
+		switch h := h.(type) {
+		case core.HeldByOwner:
+			desc += fmt.Sprintf("=%v", o.s.st.Answers[h.URI])
+		case core.HeldByLease:
+			if d := o.s.st.Leases[h.ID]; d != nil {
+				desc += "=" + kindOf(d.State)
+			}
+		case core.HeldByCall:
+			desc += fmt.Sprintf("=%v", o.s.st.Calls[h.ID] != nil)
+		}
+		hs = append(hs, desc)
+	}
+	slices.Sort(hs)
+	return strings.Join(hs, ", ")
 }
