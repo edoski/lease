@@ -71,11 +71,13 @@ type Sim struct {
 	w    *World
 	disk *disk
 
-	meta    map[uint64]item      // queued effects, by the executor's sequence number
-	flight  map[core.Queue]*item // the effect each queue runs
-	before  snap                 // the state before the next reduction
-	crashes int                  // crashes at the executor's crash points
-	Stats   Stats
+	meta     map[uint64]item             // queued effects, by the executor's sequence number
+	lastSeq  map[core.Queue]uint64       // the last effect each queue started, for its order
+	replayed map[core.LeaseID]core.Lease // what the journal held at the last start
+	flight   map[core.Queue]*item        // the effect each queue runs
+	before   snap                        // the state before the next reduction
+	crashes  int                         // crashes at the executor's crash points
+	Stats    Stats
 
 	o      *oracle
 	cfg    Config
@@ -285,7 +287,11 @@ func (s *Sim) boot() {
 		s.disk.durable = len(s.disk.data)
 	}
 	s.x = world.New(journal.NewLog(s.disk, int64(len(s.disk.data))), s.w, s, s)
-	s.meta, s.flight = map[uint64]item{}, map[core.Queue]*item{}
+	s.meta, s.flight, s.lastSeq = map[uint64]item{}, map[core.Queue]*item{}, map[core.Queue]uint64{}
+	s.replayed = map[core.LeaseID]core.Lease{}
+	for _, l := range leases {
+		s.replayed[l.ID] = l.Clone()
+	}
 	x := s.x
 	s.daemon(func() error { return x.Recover(leases, calls, s.w) })
 }
@@ -315,6 +321,18 @@ func (s *Sim) Run(j world.Job, done func(core.Input)) {
 		s.at(s.dur(1, 5), true, func() { s.exec(it) })
 		return
 	}
+	// the executor's queue discipline: one effect at a time, in issue order,
+	// none decided at an epoch that has moved
+	if s.flight[q] != nil {
+		s.violate("queue", "%T started on %v while %T runs", j.Effect, q, s.flight[q].e)
+	}
+	if j.Seq <= s.lastSeq[q] {
+		s.violate("queue", "%T started on %v out of issue order", j.Effect, q)
+	}
+	if core.Stale(s.st, j.Effect) {
+		s.violate("I4", "%T started on %v after its epoch moved", j.Effect, q)
+	}
+	s.lastSeq[q] = j.Seq
 	s.flight[q] = &it
 	s.o.begin(it)
 	s.exec(it)
@@ -372,12 +390,29 @@ func (s *Sim) Recovered(r world.Recovery, effs []core.Effect) {
 		s.violate("L2", "leftovers with no record and no plan.json: %v", r.Strays)
 	}
 	for id := range s.o.deleting {
-		if l := s.st.Leases[id]; l != nil && !strings.HasPrefix(kindOf(l.State), "deleting") {
-			delete(s.o.deleting, id) // its commit never reached the disk, nor did anything after it
+		l := s.st.Leases[id]
+		if l == nil || strings.HasPrefix(kindOf(l.State), "deleting") {
+			continue
 		}
+		if rec, ok := s.replayed[id]; ok && strings.HasPrefix(kindOf(rec.State), "deleting") {
+			s.violate("I6", "%s was journaled deleting, and the restart made it %s", id, kindOf(l.State))
+		}
+		delete(s.o.deleting, id) // its commit never reached the disk, nor did anything after it
 	}
-	s.o.restarted(r.Leases, r.Observed, effs)
+	replayed := make([]core.Lease, 0, len(s.replayed))
+	for _, id := range sortedKeys(replayedIDs(s.replayed)) {
+		replayed = append(replayed, s.replayed[core.LeaseID(id)])
+	}
+	s.o.restarted(replayed, r.Observed, effs)
 	s.before = s.o.snapshot()
+}
+
+func replayedIDs(m map[core.LeaseID]core.Lease) map[string]bool {
+	o := map[string]bool{}
+	for id := range m {
+		o[string(id)] = true
+	}
+	return o
 }
 
 func (s *Sim) dur(lo, hi int) core.Instant {

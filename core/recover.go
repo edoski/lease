@@ -94,8 +94,10 @@ func lost(l *Lease) {
 		return
 	}
 	if done, ok := l.Runs[i].(JobDone); ok {
-		done.Live = false // an input rerun was in flight: its result is not current, and it may still run
-		l.Runs[i] = done
+		if j, plain := l.Plan.Steps[i].(Job); plain && !j.Leaves {
+			done.Live = false // an input rerun was in flight: its result is not current, and it may still run
+			l.Runs[i] = done
+		}
 		return
 	}
 	if _, notYet := l.Runs[i].(NotYet); !notYet {

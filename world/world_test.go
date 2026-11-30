@@ -154,6 +154,33 @@ func TestReconcileDropsDanglingClaims(t *testing.T) {
 	}
 }
 
+// A recorded lease takes in what the scan saw: an added proc whose start was
+// lost but which runs is stopped at the next shed, and an object a power loss
+// stopped is started again at the next use. An unscanned lease is left as is.
+func TestReconcileAdoptsMarksOfRecordedLeases(t *testing.T) {
+	l := made("abcde")
+	l.State = core.Ready{}
+	l.Plan.Steps = append(l.Plan.Steps, core.Object{Name: "ctr", Driver: "fake"})
+	l.Runs = append(l.Runs, core.ObjectUp{H: core.DriverHandle{Driver: "fake", Ref: "c1"}, Running: true})
+	l.Added["svc"] = core.Added{Step: core.Proc{Name: "svc", Exe: "/usr/bin/svc"}, Run: core.NotYet{}}
+	sc := scan{left: world.Leftovers{Leases: map[core.Key][]string{"abcde": {"svc"}}}}
+	r, err := world.Reconcile([]core.Lease{l}, nil, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := r.Leases[0]
+	if !reflect.DeepEqual(got.Added["svc"].Run, core.StepRun(core.ProcDown{})) || got.Runs[5].(core.ObjectUp).Running {
+		t.Fatalf("added svc %#v, object %#v", got.Added["svc"].Run, got.Runs[5])
+	}
+	if l.Added["svc"].Run != (core.StepRun(core.NotYet{})) {
+		t.Fatal("reconcile changed the journal's own record")
+	}
+	r, _ = world.Reconcile([]core.Lease{l}, nil, scan{left: world.Leftovers{Leases: map[core.Key][]string{}}})
+	if !r.Leases[0].Runs[5].(core.ObjectUp).Running {
+		t.Fatal("an unscanned lease's object was marked stopped")
+	}
+}
+
 type mem struct {
 	recs  [][]core.Effect
 	syncs []bool
@@ -191,10 +218,17 @@ type machine struct {
 	log     *mem
 	replies []core.Reply
 	ran     []string
+	order   []string // write-order breaches
 }
 
 func (m *machine) Run(j world.Job, done func(core.Input)) {
 	m.ran = append(m.ran, reflect.TypeOf(j.Effect).Name())
+	// every effect follows a written record; a stop follows an fsynced one
+	if n := len(m.log.recs); n == 0 || len(m.log.recs[n-1]) == 0 {
+		m.order = append(m.order, m.ran[len(m.ran)-1]+" before any record")
+	} else if _, stop := j.Effect.(core.StopStep); stop && !m.log.syncs[n-1] {
+		m.order = append(m.order, "StopStep before its record's fsync")
+	}
 	switch e := j.Effect.(type) {
 	case core.StartStep:
 		var run core.StepRun
@@ -252,6 +286,9 @@ func TestExecutorWritesPlansAtCreateAndShed(t *testing.T) {
 	}
 	if !slices.Contains(log.syncs[before:], true) || !x.Idle("app-abcde") {
 		t.Fatalf("the shed's fsyncs %v, idle %v", log.syncs[before:], x.Idle("app-abcde"))
+	}
+	if len(m.order) > 0 || !slices.Contains(m.ran, "StopStep") {
+		t.Fatalf("write order: %v (ran %v)", m.order, m.ran)
 	}
 }
 

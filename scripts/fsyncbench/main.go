@@ -24,17 +24,18 @@ import (
 )
 
 func main() {
-	dir := flag.String("dir", "", "a folder on the disk to measure (made and removed)")
+	dir := flag.String("dir", "", "a folder on the disk to measure; the bench works in a new folder inside it")
 	n := flag.Int("n", 1000, "appends per mode per run")
 	runs := flag.Int("runs", 3, "runs, alternating the two modes")
 	flag.Parse()
 	if *dir == "" {
 		fail("-dir is required")
 	}
-	check(os.MkdirAll(*dir, 0o700))
-	defer os.RemoveAll(*dir)
+	work, err := os.MkdirTemp(*dir, "lease-fsyncbench-")
+	check(err)
+	defer os.RemoveAll(work)
 	l := eveLease()
-	path := filepath.Join(*dir, "journal")
+	path := filepath.Join(work, "journal")
 	fmt.Printf("%s/%s, record %d bytes, %d appends per mode per run\n", runtime.GOOS, runtime.GOARCH, len(journal.EncodeLease(&l)), *n)
 	for r := 1; r <= *runs; r++ {
 		for _, sync := range []bool{false, true} {

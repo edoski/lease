@@ -136,7 +136,9 @@ func (x *Executor) drain() {
 		p := x.inbox[0]
 		x.inbox = x.inbox[1:]
 		if p.free != nil {
-			x.queues[*p.free].run = false
+			if qu := x.queues[*p.free]; qu != nil {
+				qu.run = false
+			}
 		}
 		effs := core.Reduce(x.st, p.in)
 		if x.obs != nil {
@@ -231,6 +233,12 @@ func (x *Executor) plan(e core.Effect) error {
 	case core.Tombstone:
 		if e.Lease != "" {
 			delete(x.shed, e.Lease)
+			for _, client := range []bool{false, true} {
+				q := core.Queue{Lease: e.Lease, Client: client}
+				if qu := x.queues[q]; qu != nil && !qu.run && len(qu.jobs) == 0 {
+					delete(x.queues, q)
+				}
+			}
 		}
 	default:
 	}

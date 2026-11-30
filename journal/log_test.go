@@ -2,9 +2,16 @@ package journal_test
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -93,6 +100,48 @@ func fullCall(k int) core.Call {
 	fill(reflect.ValueOf(&c).Elem(), k)
 	c.ID = core.CallID(strconv.Itoa(100+k) + "@1")
 	return c
+}
+
+// The variants above are every variant the core declares: a sealed
+// interface's marker method names each one. A variant added to the core and
+// missing here fails, so the round trip below covers its decoder too.
+func TestVariantsListEveryCoreVariant(t *testing.T) {
+	markers := map[string]reflect.Type{
+		"holder": reflect.TypeFor[core.Holder](), "leaseState": reflect.TypeFor[core.LeaseState](),
+		"step": reflect.TypeFor[core.Step](), "probe": reflect.TypeFor[core.Probe](),
+		"needTarget": reflect.TypeFor[core.NeedTarget](), "stepRun": reflect.TypeFor[core.StepRun](),
+		"quietState": reflect.TypeFor[core.QuietState](),
+	}
+	pkgs, err := parser.ParseDir(token.NewFileSet(), "../core", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	declared := map[reflect.Type][]string{}
+	for _, f := range pkgs["core"].Files {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Recv == nil || fn.Type.Params.NumFields() > 0 {
+				continue
+			}
+			if iface, ok := markers[fn.Name.Name]; ok {
+				declared[iface] = append(declared[iface], fn.Recv.List[0].Type.(*ast.Ident).Name)
+			}
+		}
+	}
+	for iface, names := range declared {
+		var listed []string
+		for _, v := range variants[iface] {
+			listed = append(listed, reflect.TypeOf(v).Name())
+		}
+		slices.Sort(names)
+		slices.Sort(listed)
+		if !slices.Equal(names, listed) {
+			t.Errorf("%s: the core declares %v, the round trip covers %v", iface, names, listed)
+		}
+	}
+	if len(declared) != len(markers) {
+		t.Errorf("found %d sealed interfaces' variants, want %d", len(declared), len(markers))
+	}
 }
 
 type buf struct{ bytes.Buffer }
@@ -251,6 +300,19 @@ func TestCorruptRecordStopsReplay(t *testing.T) {
 	if _, _, _, err := journal.Replay([]byte("not a journal at all")); err == nil {
 		t.Fatal("a file that is no journal replayed")
 	}
+	// A whole, checksummed record that does not decode was written by
+	// another format, not cut by a crash: replay refuses rather than drop it
+	// and everything after it.
+	for _, payload := range []string{`{"l":{"State":{"t":"hibernating"}}}`, `{}`, `not json`} {
+		data := bytes.Clone(h.data[:h.bounds[0]])
+		data = binary.LittleEndian.AppendUint32(data, uint32(len(payload)))
+		data = binary.LittleEndian.AppendUint32(data, crc32.Checksum([]byte(payload), crc32.MakeTable(crc32.Castagnoli)))
+		data = append(data, payload...)
+		data = append(data, h.data[h.bounds[0]:]...)
+		if _, _, _, err := journal.Replay(data); !errors.Is(err, journal.ErrFormat) {
+			t.Fatalf("an undecodable record %q replayed: %v", payload, err)
+		}
+	}
 }
 
 // Open truncates a torn tail, appends after the last valid record, and a
@@ -266,8 +328,8 @@ func TestOpenTruncatesAndCompacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(leases) != 1 || len(calls) != 1 || log.Size() != int64(h.bounds[len(h.bounds)-2]) {
-		t.Fatalf("open kept %d leases, %d calls, %d bytes", len(leases), len(calls), log.Size())
+	if len(leases) != 1 || len(calls) != 1 || log.Size() != int64(h.bounds[len(h.bounds)-2]) || log.Dropped() != int64(len(torn)-h.bounds[len(h.bounds)-2]) {
+		t.Fatalf("open kept %d leases, %d calls, %d bytes, dropped %d", len(leases), len(calls), log.Size(), log.Dropped())
 	}
 	last := fullLease(4)
 	if err := log.Append([]core.Effect{core.JournalLease{Lease: last}}, true); err != nil {

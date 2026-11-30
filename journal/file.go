@@ -25,6 +25,7 @@ func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%s: %w", path, err)
 	}
+	cut := len(data) - valid
 	if valid > compactAt {
 		if live := Compact(leases, calls); len(live)*4 < valid {
 			if err := replace(path, live); err != nil {
@@ -45,7 +46,9 @@ func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 		f.Close()
 		return nil, nil, nil, err
 	}
-	return NewLog(f, int64(valid)), leases, calls, nil
+	log := NewLog(f, int64(valid))
+	log.dropped = int64(cut)
+	return log, leases, calls, nil
 }
 
 // replace writes data beside path, fsyncs it, renames it over path and

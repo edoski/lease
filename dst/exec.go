@@ -77,8 +77,15 @@ func (s *Sim) exec(it item) {
 		})
 	case core.StartAdded:
 		s.o.checkSpawn("I10", e.Proc.Exe, e.Mark, e.Key, e.Env)
+		// idempotent by mark: what a start lost in a crash left goes first; the
+		// proc runs before its answer, so a crash can fall between the two
+		s.w.kill(s.w.members(e.ID, e.Name), "restart")
+		p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: e.Name})
 		s.at(s.dur(1, 30), true, func() {
-			p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: e.Name})
+			if !p.alive {
+				it.done(core.AddedFailed{ID: e.ID, Name: e.Name, Cause: core.Cause{Kind: "exit", Line: "exited before ready"}})
+				return
+			}
 			it.done(core.AddedUp{ID: e.ID, Name: e.Name, Run: core.ProcUp{H: s.w.handle(p), Since: s.now}})
 		})
 	case core.StopAdded:

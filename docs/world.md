@@ -16,14 +16,14 @@
 
 - One file, `<root>/journal`: the header `lease-journal/1`, then frames of `length u32 | CRC-32C u32 | JSON record`. A record is a lease's or call's whole state after a transition, or a tombstone. Every sealed interface is a union tagged by variant; `OwnerURI` travels as its string.
 - One reduction is one `write`, then at most one fsync, before anything it returned runs. So a crash mid-write loses only records whose effects never started.
-- `journal.Open` replays, truncates a torn tail, and compacts at start once the log passes 1 MiB and four times its live records (write, fsync, rename, fsync the folder).
+- `journal.Open` replays, truncates a tail cut short or failing its checksum (`Log.Dropped` says how many bytes, for the daemon's log), and compacts at start once the log passes 1 MiB and four times its live records (write, fsync, rename, fsync the folder). A whole, checksummed record that does not decode is `ErrFormat`, like a foreign header: a newer release wrote it, so the daemon refuses to start rather than drop it and everything after it.
 - `<root>/<key>/plan.json` is the lease's record at create and at each shed, written by rename, without fsync. The executor writes it after the record and before any effect of the lease, so anything a lease marks has a plan.
 - A ready `get` pays zero fsyncs; `os.File.Sync` is `fsync(2)` on Linux and `F_FULLFSYNC` on darwin.
 
 ## The executor (for L8)
 
 - `world.New(log, plans, machine, observer)`, then `Recover(leases, calls, scan)` with what `journal.Open` returned, then `Deliver(input)` for every request, answer, exit and expiry. It is single-threaded: the daemon calls it from one goroutine, and each `done` callback must run there too (post it back to the loop).
-- `Machine.Run(job, done)` gets every effect that is not a record, a reply or an owner batch, and answers it with exactly one completion. The executor asks `core.Stale` before starting a queued effect and reduces `Dropped` itself. A second answer stops the executor.
+- `Machine.Run(job, done)` gets every effect that is not a record, a reply or an owner batch, and answers it with exactly one completion. The executor asks `core.Stale` before starting a queued effect and reduces `Dropped` itself. A second answer stops the executor. `StartAdded`, like `StartStep`, stops what already carries its mark before it spawns: a client retrying a spawn after a crash must not get a second copy.
 - An error from `Deliver` or `Recover` means a record did not reach the file: exit, and let the next start replay.
 - `Idle(lease)` says nothing of the lease is queued or running, for the idle exit. `Observer` sees each reduction, each queued job and the recovery, for logs and `lease why`.
 
@@ -35,7 +35,7 @@
 - `Leftovers()`: every lease key that a folder, a live marked process or a running labelled object names, with the steps whose mark a live process or running object carries; and every call id that a live process's mark names. `world.Dirs.Folders()` gives the folders; the platform adds members by `TMPDIR` mark, the drivers their `List`.
 - `ReadPlan(key)`: `world.Dirs.ReadPlan`.
 
-What it does: a live lease's or call's marked things are adopted by `core.Recover` through the observed handles. A call with no record but a carried mark is rebuilt from its id (`<pid>@<startUs>`), so its leftovers stop once its CLI is gone. A lease with no record is rebuilt from `plan.json` as shed: its running steps are stopped first, hooks first, and it is deleted only after the two-step rule reads its owner Ended. It drops holds and needs naming nothing, and a port another record claims. A key with neither record nor plan is a stray: reported in `Recovery.Strays` for `lease doctor`, never touched.
+What it does: a live lease's or call's marked things are adopted by `core.Recover` through the observed handles. A recorded lease also takes in what the scan saw: an added proc whose start was lost in a crash but which runs becomes one the next shed stops, and an object recorded running that no longer runs (a power loss) is started again at the next use. So `Leftovers` must list every running labelled object, or the next use restarts the ones it left out. A call with no record but a carried mark is rebuilt from its id (`<pid>@<startUs>`), so its leftovers stop once its CLI is gone. A lease with no record is rebuilt from `plan.json` as shed: its running steps are stopped first, hooks first, and it is deleted only after the two-step rule reads its owner Ended. It drops holds and needs naming nothing, and a port another record claims. A key with neither record nor plan is a stray: reported in `Recovery.Strays` for `lease doctor`, never touched.
 
 ## Measured
 

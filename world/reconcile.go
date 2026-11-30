@@ -49,7 +49,14 @@ func Reconcile(leases []core.Lease, calls []core.Call, scan Scan) (Recovery, err
 	if err != nil {
 		return Recovery{}, err
 	}
-	r := Recovery{Leases: slices.Clone(leases), Calls: slices.Clone(calls)}
+	r := Recovery{Calls: slices.Clone(calls)}
+	for i := range leases {
+		l := leases[i].Clone()
+		if live, scanned := left.Leases[l.Key]; scanned {
+			adopt(&l, live)
+		}
+		r.Leases = append(r.Leases, l)
+	}
 	keys := map[core.Key]bool{}
 	ids := map[core.LeaseID]bool{}
 	ports := map[uint16]bool{}
@@ -78,7 +85,7 @@ func Reconcile(leases []core.Lease, calls []core.Call, scan Scan) (Recovery, err
 			continue
 		}
 		if h, ok := callHandle(id); ok {
-			r.Calls = append(r.Calls, core.Call{ID: id, CLI: h})
+			r.Calls = append(r.Calls, core.Call{ID: id, CLI: h, Quiet: core.NoQuiet{}})
 			r.Marked = append(r.Marked, id)
 			cids[id] = true
 		}
@@ -186,6 +193,25 @@ func rebuild(l *core.Lease, live []string, ports map[uint16]bool) {
 		return
 	}
 	l.State = core.Shedding{Next: running}
+}
+
+// adopt folds what the scan saw into a recorded lease: an added proc whose
+// start was lost in a crash but which runs is one the shed must stop, and an
+// object the machine stopped (a power loss) is no longer running, so a
+// resume starts it again.
+func adopt(l *core.Lease, live []string) {
+	for name, a := range l.Added {
+		if _, notYet := a.Run.(core.NotYet); notYet && slices.Contains(live, name) {
+			a.Run = core.ProcDown{}
+			l.Added[name] = a
+		}
+	}
+	for i, st := range l.Plan.Steps {
+		if o, ok := l.Runs[i].(core.ObjectUp); ok && o.Running && !slices.Contains(live, st.StepName()) {
+			o.Running = false
+			l.Runs[i] = o
+		}
+	}
 }
 
 // dropDangling removes holds and needs on leases and calls that no record

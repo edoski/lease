@@ -45,23 +45,26 @@ func TestEndedMisreadCorrectsItself(t *testing.T) {
 	}
 }
 
-// Fsyncs counted per verb over the real executor: a ready get pays none.
+// Fsyncs counted per verb over the real executor: a plain get, exec and run
+// pay none, a new driver object one, and each destructive reduction one.
+// docs/world.md publishes this table; a change to it changes the doc.
 func TestFsyncsPerVerb(t *testing.T) {
 	counts, err := FsyncsPerVerb(1)
 	if err != nil {
 		t.Fatal(err)
 	}
+	want := map[string]int{
+		"get, new lease": 0, "get, ready": 0, "get <id> by another owner, ready": 0,
+		"exec, whole call": 0, "run <id>, whole call": 0, "get, new lease with a container": 1,
+		"stop (shed)": 4, "get, resume from shed": 2, "rm": 7, "owner settles: shed, then delete on the confirm": 6,
+	}
 	for _, c := range counts {
 		t.Logf("%-48s %d fsyncs (reply code %d)", c.Verb, c.Fsyncs, c.Reply)
-		switch c.Verb {
-		case "get, ready", "get <id> by another owner, ready":
-			if c.Fsyncs != 0 || c.Reply != core.OK {
-				t.Errorf("%s: %d fsyncs, reply %d; want 0 and OK", c.Verb, c.Fsyncs, c.Reply)
-			}
-		case "get, new lease with a container", "stop (shed)", "rm", "owner settles: shed, then delete on the confirm":
-			if c.Fsyncs == 0 {
-				t.Errorf("%s destroyed or made an object with no fsync", c.Verb)
-			}
+		if c.Fsyncs != want[c.Verb] || c.Reply != core.OK && c.Reply != 255 {
+			t.Errorf("%s: %d fsyncs, reply %d; want %d and OK", c.Verb, c.Fsyncs, c.Reply, want[c.Verb])
 		}
+	}
+	if len(counts) != len(want) {
+		t.Errorf("%d verbs counted, want %d", len(counts), len(want))
 	}
 }
