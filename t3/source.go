@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 
@@ -111,6 +112,9 @@ func (s *Source) recheck() []string {
 	return moved
 }
 
+// settle is how long a write gets to become visible before the recheck.
+const settle = 50 * time.Millisecond
+
 // Watch sends `changed` through conn whenever a write to T3's database moves
 // an answer, until ctx ends. Writes that land while a recheck runs fold into
 // one more. Without a watchable folder it returns at once: hints are only
@@ -128,6 +132,9 @@ func (s *Source) Watch(ctx context.Context, conn *owner.Conn) error {
 	kick := make(chan struct{}, 1)
 	go func() {
 		for range kick {
+			// The WAL write comes before SQLite publishes the commit in the
+			// memory-mapped -shm, which raises no event: let it land first.
+			time.Sleep(settle)
 			if moved := s.recheck(); len(moved) > 0 {
 				conn.Changed(moved)
 			}
