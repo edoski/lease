@@ -33,7 +33,7 @@ func (s *Sim) exec(it item) {
 			default:
 				s.w.kill(s.w.members(e.ID, e.Mark.Step), "stop")
 			}
-			s.finish(core.QueueOf(e), core.Stopped{ID: e.ID, Index: e.Index})
+			it.done(core.Stopped{ID: e.ID, Index: e.Index})
 		})
 	case core.DeleteStep:
 		s.o.onDisk(it, "a delete")
@@ -50,7 +50,7 @@ func (s *Sim) exec(it item) {
 			default:
 				s.w.kill(s.w.members(e.ID, e.Mark.Step), "delete")
 			}
-			s.finish(core.QueueOf(e), core.Deleted{ID: e.ID, Index: e.Index})
+			it.done(core.Deleted{ID: e.ID, Index: e.Index})
 		})
 	case core.RemoveLease:
 		s.o.onDisk(it, "the lease folder's removal")
@@ -63,23 +63,30 @@ func (s *Sim) exec(it item) {
 				}
 			}
 			s.w.sweep(e.Key)
-			s.finish(core.QueueOf(e), core.Deleted{ID: e.ID, Index: -1})
+			it.done(core.Deleted{ID: e.ID, Index: -1})
 		})
 	case core.Lower:
-		s.at(s.dur(1, 5), true, func() { s.finish(core.QueueOf(e), s.lower(e)) })
+		s.at(s.dur(1, 5), true, func() { it.done(s.lower(e)) })
 	case core.CheckListeners:
 		s.at(s.dur(0, 2), true, func() {
 			var ls []core.Listener
 			for _, p := range e.Ports {
 				ls = append(ls, s.w.listenerOf(p))
 			}
-			s.finish(core.QueueOf(e), core.Checked{ID: e.ID, Now: s.now, Listeners: ls, Load: core.LoadStamp{Load1Milli: 2000, Cores: 12}})
+			it.done(core.Checked{ID: e.ID, Now: s.now, Listeners: ls, Load: core.LoadStamp{Load1Milli: 2000, Cores: 12}})
 		})
 	case core.StartAdded:
 		s.o.checkSpawn("I10", e.Proc.Exe, e.Mark, e.Key, e.Env)
+		// idempotent by mark: what a start lost in a crash left goes first; the
+		// proc runs before its answer, so a crash can fall between the two
+		s.w.kill(s.w.members(e.ID, e.Name), "restart")
+		p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: e.Name})
 		s.at(s.dur(1, 30), true, func() {
-			p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: e.Name})
-			s.finish(core.QueueOf(e), core.AddedUp{ID: e.ID, Name: e.Name, Run: core.ProcUp{H: s.w.handle(p), Since: s.now}})
+			if !p.alive {
+				it.done(core.AddedFailed{ID: e.ID, Name: e.Name, Cause: core.Cause{Kind: "exit", Line: "exited before ready"}})
+				return
+			}
+			it.done(core.AddedUp{ID: e.ID, Name: e.Name, Run: core.ProcUp{H: s.w.handle(p), Since: s.now}})
 		})
 	case core.StopAdded:
 		s.o.onDisk(it, "an added proc's stop")
@@ -93,7 +100,7 @@ func (s *Sim) exec(it item) {
 				}
 				s.w.kill(ps, "stop")
 			}
-			s.finish(core.QueueOf(e), core.AddedStopped{ID: e.ID, Name: e.Name})
+			it.done(core.AddedStopped{ID: e.ID, Name: e.Name})
 		})
 	case core.StartExec:
 		s.o.checkSpawn("", "/usr/bin/exec", e.Mark, e.Key, e.Env)
@@ -101,7 +108,7 @@ func (s *Sim) exec(it item) {
 			if c := s.calls[e.Call]; c != nil && c.proc.alive && len(s.w.members(e.ID, e.Mark.Step)) == 0 {
 				c.cmd = s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: e.Mark.Step})
 			}
-			s.finish(core.QueueOf(e), core.ExecStarted{Call: e.Call})
+			it.done(core.ExecStarted{Call: e.Call})
 		})
 	case core.StopCall:
 		s.at(s.dur(0, 5), true, func() {
@@ -117,11 +124,7 @@ func (s *Sim) exec(it item) {
 				}
 			}
 			s.w.kill(ps, "call")
-			if e.Exec != "" {
-				s.finish(core.QueueOf(e), core.CallStopped{Call: e.Call})
-				return
-			}
-			s.deliver(core.CallStopped{Call: e.Call})
+			it.done(core.CallStopped{Call: e.Call})
 		})
 	case core.JournalLease, core.JournalCall, core.Tombstone, core.AskOwners, core.Reply:
 	}
@@ -184,7 +187,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			return
 		}
 		*token = true
-		s.finish(core.QueueOf(e), in)
+		it.done(in)
 	}
 	if e.Within > 0 {
 		s.at(core.Instant(e.Within)*sec+60*sec, true, func() {

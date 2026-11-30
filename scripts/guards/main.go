@@ -130,7 +130,7 @@ func remove(root string, s site, seeds string) (res, inv string) {
 	tmp, err := os.MkdirTemp("", "lease-guard-")
 	check(err)
 	defer os.RemoveAll(tmp)
-	for _, p := range []string{"go.mod", "go.sum", "core", "dst"} {
+	for _, p := range []string{"go.mod", "go.sum", "core", "journal", "world", "dst"} {
 		check(copyTree(filepath.Join(root, p), filepath.Join(tmp, p)))
 	}
 	path := filepath.Join(tmp, s.file)

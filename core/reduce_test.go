@@ -77,3 +77,52 @@ ready = "tcp:redis"
 		t.Fatalf("after its proc died the lease is %#v, want degraded", l.State)
 	}
 }
+
+// A daemon that dies while a shed waits on a job's input rerun leaves that
+// rerun running; the restart must stop it before the shed goes on (found by
+// the simulation over the real executor, seed 6176).
+func TestRestartStopsAnInFlightRerunBeforeTheShed(t *testing.T) {
+	f, err := ParseRecipes([]byte(`lease = 1
+[recipe.db]
+[[recipe.db.step]]
+job = "migrate"
+run = ["migrate"]
+inputs = ["db/**"]
+[[recipe.db.step]]
+proc = "server"
+run = ["server"]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, ident, err := f.Freeze(freezeInput("db", f))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, _ := ParseOwner("t3:thread/x")
+	l := Lease{
+		ID: "db-k2345", Name: "db", Owner: owner, Ident: ident, Key: "k2345", Plan: plan,
+		Holds: map[Holder]struct{}{}, Added: map[string]Added{}, Runs: make([]StepRun, len(plan.Steps)),
+	}
+	migrate := -1
+	for i, st := range plan.Steps {
+		switch st := st.(type) {
+		case Dir:
+			l.Runs[i] = DirMade{Path: AbsPath("/l/" + st.Name)}
+		case Job:
+			l.Runs[i], migrate = JobDone{InputsHash: "old", Live: true}, i
+		case Proc:
+			l.Runs[i] = ProcUp{H: ProcHandle{Pid: 7, StartUs: 1}}
+		default:
+			l.Runs[i] = NotYet{}
+		}
+	}
+	l.State = Shedding{Next: migrate} // entered from Starting{migrate}: the rerun's start was in flight
+	_, effs := Recover([]Lease{l}, nil, Observed{Alive: map[ProcHandle]bool{{Pid: 7, StartUs: 1}: true}})
+	for _, e := range effs {
+		if stop, ok := e.(StopStep); ok && stop.Index == migrate {
+			return
+		}
+	}
+	t.Fatalf("the restart sheds past the rerun of migrate, which may still run: %#v", effs)
+}

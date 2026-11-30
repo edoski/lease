@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/journal"
+	"github.com/edoski/lease/world"
 )
 
 const (
@@ -45,51 +47,44 @@ func (q *events) Pop() any {
 	return e
 }
 
-// item is one queued effect of a lease, with what the oracle needs about it.
+// item is one effect the executor handed on, with what the oracle needs
+// about it.
 type item struct {
 	e        core.Effect
-	uses     int    // the lease's use count when it was issued (I4)
-	durable  int    // the journal length that must be on disk before it runs (I1)
-	issuedIn string // the lease's state kind when it was issued
-	issuedAt core.Instant
-}
-
-type queue struct {
-	items  []item
-	flight *item
-	begun  bool
-}
-
-type rec struct {
-	lease *core.Lease
-	call  *core.Call
-	tomb  core.LeaseID
-	ctomb core.CallID
+	uses     int          // the lease's use count when it was issued (I4)
+	durable  int          // the journal length that must be on disk before it runs (I1)
+	issuedIn string       // the lease's state kind when it was issued
+	issuedAt core.Instant // when it was issued
+	done     func(core.Input)
 }
 
 // Sim is one seeded run.
 type Sim struct {
-	Seed   uint64
-	rng    *rand.Rand
-	now    core.Instant
-	seq    uint64
-	q      events
-	gen    uint64
-	st     *core.State // nil while the daemon is down
-	w      *World
-	queues map[core.Queue]*queue
+	Seed uint64
+	rng  *rand.Rand
+	now  core.Instant
+	seq  uint64
+	q    events
+	gen  uint64
+	x    *world.Executor // the real executor; nil while the daemon is down
+	st   *core.State     // its state; nil while the daemon is down
+	w    *World
+	disk *disk
 
-	journal []rec
-	durable int
+	meta     map[uint64]item             // queued effects, by the executor's sequence number
+	lastSeq  map[core.Queue]uint64       // the last effect each queue started, for its order
+	replayed map[core.LeaseID]core.Lease // what the journal held at the last start
+	flight   map[core.Queue]*item        // the effect each queue runs
+	before   snap                        // the state before the next reduction
+	crashes  int                         // crashes at the executor's crash points
+	Stats    Stats
 
 	o      *oracle
 	cfg    Config
 	src    string // the run's lease.toml
 	events int
 
-	inReduce      bool
 	launcherWaits map[core.LeaseID]core.Instant // a launcher's start waiting on its own spawn
-	lastRec       map[core.LeaseID]int          // the journal index of each lease's last record
 
 	owners  map[core.OwnerURI]*owner
 	reqs    map[core.ReqID]*req
@@ -105,6 +100,27 @@ type Sim struct {
 	onReduce     func(in core.Input) // scripted schedules watch here
 }
 
+// Stats counts the faults a run exercised.
+type Stats struct {
+	Crashes        int // daemon crashes, at crash points and between events
+	CrashPoints    int // of them, inside the executor: mid-write, before an fsync, before an effect
+	MachineCrashes int // power losses: unsynced bytes lost, every process dead
+	TornBytes      int // bytes replay dropped as a record cut short
+	Rebuilt        int // leases rebuilt from plan.json
+	CallsFromMarks int // calls rebuilt from a mark with no record
+	Fsyncs         int
+}
+
+func (a *Stats) Add(b Stats) {
+	a.Crashes += b.Crashes
+	a.CrashPoints += b.CrashPoints
+	a.MachineCrashes += b.MachineCrashes
+	a.TornBytes += b.TornBytes
+	a.Rebuilt += b.Rebuilt
+	a.CallsFromMarks += b.CallsFromMarks
+	a.Fsyncs += b.Fsyncs
+}
+
 // Config shapes one run.
 type Config struct {
 	Actions int  // agent and fault actions before the quiet phase
@@ -116,15 +132,15 @@ type Config struct {
 func New(seed uint64, cfg Config) *Sim {
 	s := &Sim{
 		Seed: seed, rng: rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)), cfg: cfg,
-		queues: map[core.Queue]*queue{}, owners: map[core.OwnerURI]*owner{},
-		reqs: map[core.ReqID]*req{}, calls: map[core.CallID]*cli{},
+		owners: map[core.OwnerURI]*owner{},
+		reqs:   map[core.ReqID]*req{}, calls: map[core.CallID]*cli{},
 	}
 	s.w = newWorld(s)
+	s.disk = &disk{s: s}
 	s.launcherWaits = map[core.LeaseID]core.Instant{}
-	s.lastRec = map[core.LeaseID]int{}
 	s.o = newOracle(s)
-	s.st = core.NewState()
 	s.gen = 1
+	s.boot()
 	return s
 }
 
@@ -184,161 +200,269 @@ func (s *Sim) leaseByKey(k core.Key) (core.LeaseID, bool) {
 
 // ---------- the daemon ----------
 
-// deliver runs one input through the reducer and executes what it returns.
+// crashed is the panic a crash point raises: the daemon dies there.
+type crashed struct{}
+
+// maxCrashPoints bounds the crashes taken at crash points in one run, so
+// the run still goes quiet.
+const maxCrashPoints = 6
+
+// crashPoint: the daemon may die here, between two effects of the executor.
+func (s *Sim) crashPoint() bool {
+	if !s.cfg.Crashes || s.crashes >= maxCrashPoints || s.rng.IntN(400) != 0 {
+		return false
+	}
+	s.crashes++
+	s.Stats.CrashPoints++
+	return true
+}
+
+// daemon runs one entry into the executor. A crash point inside it unwinds
+// the executor, as the daemon's death would; an executor error is a bug.
+func (s *Sim) daemon(fn func() error) {
+	x := s.x
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(crashed); !ok {
+				panic(r)
+			}
+			s.crash()
+		}
+	}()
+	if err := fn(); err != nil && s.x == x {
+		s.violate("executor", "%v", err)
+	}
+}
+
+// deliver hands one input to the executor.
 func (s *Sim) deliver(in core.Input) {
-	if s.st == nil || s.err != nil {
+	if s.x == nil || s.err != nil {
 		return
 	}
-	if s.inReduce {
-		panic("dst: an input delivered inside another input's step")
+	s.daemon(func() error { return s.x.Deliver(in) })
+}
+
+// disk is the journal's file: what was written lives in the page cache and
+// survives a daemon crash; only what was synced survives the machine's.
+type disk struct {
+	s       *Sim
+	data    []byte
+	durable int
+	syncs   int
+}
+
+func (d *disk) Write(p []byte) (int, error) {
+	if d.s.crashPoint() {
+		n := d.s.rng.IntN(len(p)) // the daemon dies mid-write: a torn record
+		d.data = append(d.data, p[:n]...)
+		panic(crashed{})
 	}
-	s.inReduce = true
-	defer func() { s.inReduce = false }()
-	before := s.o.snapshot()
-	effs := core.Reduce(s.st, in)
+	d.data = append(d.data, p...)
+	return len(p), nil
+}
+
+func (d *disk) Sync() error {
+	if d.s.crashPoint() {
+		panic(crashed{})
+	}
+	d.durable = len(d.data)
+	d.syncs++
+	d.s.Stats.Fsyncs++
+	return nil
+}
+
+// boot starts the daemon: the journal replayed as journal.Open does, the
+// executor made, the state rebuilt by its reconcile pass.
+func (s *Sim) boot() {
+	leases, calls, valid, err := journal.Replay(s.disk.data)
+	if err != nil {
+		s.violate("journal", "%v", err)
+		return
+	}
+	s.Stats.TornBytes += len(s.disk.data) - valid
+	s.disk.data = s.disk.data[:valid]
+	s.disk.durable = min(s.disk.durable, valid)
+	if valid > 0 && s.cfg.Crashes && s.rng.IntN(4) == 0 { // compacted at start, synced
+		s.disk.data = journal.Compact(leases, calls)
+		s.disk.durable = len(s.disk.data)
+	}
+	s.x = world.New(journal.NewLog(s.disk, int64(len(s.disk.data))), s.w, s, s)
+	s.meta, s.flight, s.lastSeq = map[uint64]item{}, map[core.Queue]*item{}, map[core.Queue]uint64{}
+	s.replayed = map[core.LeaseID]core.Lease{}
+	for _, l := range leases {
+		s.replayed[l.ID] = l.Clone()
+	}
+	x := s.x
+	s.daemon(func() error { return x.Recover(leases, calls, s.w) })
+}
+
+// Run is the machine: one effect against the fake world.
+func (s *Sim) Run(j world.Job, done func(core.Input)) {
+	if s.crashPoint() {
+		panic(crashed{})
+	}
+	q := core.QueueOf(j.Effect)
+	it, queued := s.meta[j.Seq]
+	delete(s.meta, j.Seq)
+	if !queued {
+		it = item{e: j.Effect}
+	}
+	x := s.x
+	it.done = func(in core.Input) {
+		if s.x != x {
+			return
+		}
+		if queued {
+			delete(s.flight, q)
+		}
+		s.daemon(func() error { done(in); return x.Err() })
+	}
+	if !queued {
+		s.at(s.dur(1, 5), true, func() { s.exec(it) })
+		return
+	}
+	// the executor's queue discipline: one effect at a time, in issue order,
+	// none decided at an epoch that has moved
+	if s.flight[q] != nil {
+		s.violate("queue", "%T started on %v while %T runs", j.Effect, q, s.flight[q].e)
+	}
+	if j.Seq <= s.lastSeq[q] {
+		s.violate("queue", "%T started on %v out of issue order", j.Effect, q)
+	}
+	if core.Stale(s.st, j.Effect) {
+		s.violate("I4", "%T started on %v after its epoch moved", j.Effect, q)
+	}
+	s.lastSeq[q] = j.Seq
+	s.flight[q] = &it
+	s.o.begin(it)
+	s.exec(it)
+}
+
+func (s *Sim) Reply(rep core.Reply) { s.replied(rep) }
+
+func (s *Sim) Ask(a core.AskOwners) { s.ask(a) }
+
+// Reduced, Executed, Queued and Recovered are the executor's observer.
+
+func (s *Sim) Reduced(in core.Input, effs []core.Effect) {
 	s.logf("in %T %s", in, brief(in))
 	if s.cfg.Trace {
 		for _, l := range sortedLeases(s.st) {
-			if before.kinds[l.ID] != kindOf(l.State) {
-				s.logf("   %s %s -> %s holds=%d want=%d", l.ID, before.kinds[l.ID], kindOf(l.State), len(l.Holds), core.Want(s.st, l))
+			if s.before.kinds[l.ID] != kindOf(l.State) {
+				s.logf("   %s %s -> %s holds=%d want=%d", l.ID, s.before.kinds[l.ID], kindOf(l.State), len(l.Holds), core.Want(s.st, l))
 			}
 		}
 	}
+	// The reducer's decision is checked here, before its records and
+	// effects, so a crash between them does not skip the check.
 	s.o.noteUses(in, effs) // before the effects are queued with the count
-	s.run(effs, in)
+	s.o.afterReduce(in, effs, s.before)
+	s.before = s.o.snapshot()
+}
+
+func (s *Sim) Executed(in core.Input, effs []core.Effect) {
 	if o, ok := in.(core.Open); ok {
 		// the daemon watches the call's CLI; a watch on a dead process fires at once
 		if c := s.calls[o.Call.ID]; c != nil && !c.proc.alive {
 			s.at(0, true, func() { s.deliver(core.End{Call: c.id}) })
 		}
 	}
-	s.o.afterReduce(in, effs, before)
 	if s.onReduce != nil && s.err == nil {
 		s.onReduce(in)
 	}
 }
 
-func (s *Sim) run(effs []core.Effect, in core.Input) {
-	last := map[core.LeaseID]int{}
-	for _, e := range effs {
-		switch e := e.(type) {
-		case core.JournalLease:
-			l := e.Lease
-			s.journal = append(s.journal, rec{lease: &l})
-			last[l.ID] = len(s.journal)
-			s.lastRec[l.ID] = len(s.journal)
-			if e.Sync {
-				s.durable = len(s.journal)
-			}
-		case core.JournalCall:
-			c := e.Call
-			s.journal = append(s.journal, rec{call: &c})
-		case core.Tombstone:
-			s.journal = append(s.journal, rec{tomb: e.Lease, ctomb: e.Call})
-		case core.Reply:
-			s.replied(e)
-		case core.AskOwners:
-			s.ask(e)
-		default:
-			qk := core.QueueOf(e)
-			if qk == (core.Queue{}) {
-				s.at(s.dur(1, 5), true, func() { s.exec(item{e: e}) })
-				continue
-			}
-			id := qk.Lease
-			kind := ""
-			if l := s.st.Leases[id]; l != nil {
-				kind = kindOf(l.State)
-			}
-			q := s.queues[qk]
-			if q == nil {
-				q = &queue{}
-				s.queues[qk] = q
-			}
-			it := item{e: e, durable: last[id], issuedIn: kind, issuedAt: s.now, uses: s.o.uses[id]}
-			q.items = append(q.items, it)
-			s.pump(qk)
-		}
+func (s *Sim) Queued(j world.Job) {
+	id := core.QueueOf(j.Effect).Lease
+	kind := ""
+	if l := s.st.Leases[id]; l != nil {
+		kind = kindOf(l.State)
 	}
+	s.meta[j.Seq] = item{e: j.Effect, durable: len(s.disk.data), issuedIn: kind, issuedAt: s.now, uses: s.o.uses[id]}
+}
+
+func (s *Sim) Recovered(r world.Recovery, effs []core.Effect) {
+	s.st = s.x.State()
+	s.logf("restart: %d leases (%d rebuilt from plan.json), %d calls", len(r.Leases), len(r.Rebuilt), len(r.Calls))
+	s.Stats.Rebuilt += len(r.Rebuilt)
+	s.Stats.CallsFromMarks += len(r.Marked)
+	if len(r.Strays) > 0 {
+		s.violate("L2", "leftovers with no record and no plan.json: %v", r.Strays)
+	}
+	for id := range s.o.deleting {
+		l := s.st.Leases[id]
+		if l == nil || strings.HasPrefix(kindOf(l.State), "deleting") {
+			continue
+		}
+		if rec, ok := s.replayed[id]; ok && strings.HasPrefix(kindOf(rec.State), "deleting") {
+			s.violate("I6", "%s was journaled deleting, and the restart made it %s", id, kindOf(l.State))
+		}
+		delete(s.o.deleting, id) // its commit never reached the disk, nor did anything after it
+	}
+	replayed := make([]core.Lease, 0, len(s.replayed))
+	for _, id := range sortedKeys(replayedIDs(s.replayed)) {
+		replayed = append(replayed, s.replayed[core.LeaseID(id)])
+	}
+	s.o.restarted(replayed, r.Observed, effs)
+	s.before = s.o.snapshot()
+}
+
+func replayedIDs(m map[core.LeaseID]core.Lease) map[string]bool {
+	o := map[string]bool{}
+	for id := range m {
+		o[string(id)] = true
+	}
+	return o
 }
 
 func (s *Sim) dur(lo, hi int) core.Instant {
 	return core.Instant(lo+s.rng.IntN(hi-lo+1)) * ms
 }
 
-// pump starts the head of a queue once nothing of it is in flight.
-func (s *Sim) pump(id core.Queue) {
-	q := s.queues[id]
-	if q == nil || q.flight != nil || len(q.items) == 0 {
-		return
-	}
-	it := q.items[0]
-	q.items = q.items[1:]
-	q.flight, q.begun = &it, false
-	s.at(s.dur(0, 3), true, func() { s.begin(id, it) })
-}
-
-func (s *Sim) begin(id core.Queue, it item) {
-	if core.Stale(s.st, it.e) {
-		s.logf("drop %T", it.e)
-		s.finish(id, core.Dropped{Effect: it.e})
-		return
-	}
-	if q := s.queues[id]; q != nil {
-		q.begun = true
-	}
-	s.o.begin(it)
-	s.exec(it)
-}
-
-// finish completes the in-flight effect of a queue and starts the next.
-func (s *Sim) finish(id core.Queue, in core.Input) {
-	if q := s.queues[id]; q != nil {
-		q.flight = nil
-	}
-	s.deliver(in)
-	s.pump(id)
-}
-
 // crash kills the daemon between two effects: in-flight effects are lost,
 // the journal survives in the page cache, the world runs on.
 func (s *Sim) crash() {
-	if s.st == nil {
+	if s.x == nil {
 		return
 	}
 	s.logf("crash")
-	s.st = nil
+	s.Stats.Crashes++
+	s.x, s.st = nil, nil
 	s.gen++
-	s.queues = map[core.Queue]*queue{}
+	s.meta, s.flight = map[uint64]item{}, map[core.Queue]*item{}
 	s.launcherWaits = map[core.LeaseID]core.Instant{}
 	s.o.flights = map[core.LeaseID]flight{}
 	s.at(s.dur(5, 200), false, s.restart)
 }
 
+// crashMachine is a power loss: the daemon dies, the disk keeps what was
+// synced and some of what was not, and every process dies. Folders, their
+// plan.json and stopped objects survive.
+func (s *Sim) crashMachine() {
+	if s.x == nil {
+		return
+	}
+	s.crash()
+	s.logf("machine crash")
+	s.Stats.MachineCrashes++
+	d := s.disk
+	d.data = d.data[:d.durable+s.rng.IntN(len(d.data)-d.durable+1)]
+	for _, pid := range sortedPids(s.w.procs) {
+		s.w.exit(s.w.procs[pid])
+	}
+	for _, ref := range sortedKeys(s.w.objects) {
+		s.w.objects[ref].running = false
+	}
+}
+
 func (s *Sim) restart() {
-	leases, calls := s.replay()
-	obs := core.Observed{Alive: map[core.ProcHandle]bool{}, CLIs: map[core.CallID]bool{}}
-	for _, l := range leases {
-		for _, run := range l.Runs {
-			if up, ok := run.(core.ProcUp); ok {
-				obs.Alive[up.H] = s.w.same(up.H)
-			}
-		}
-		for _, a := range l.Added {
-			if up, ok := a.Run.(core.ProcUp); ok {
-				obs.Alive[up.H] = s.w.same(up.H)
-			}
-		}
+	if s.x != nil {
+		return
 	}
-	for _, c := range calls {
-		cl := s.calls[c.ID]
-		obs.CLIs[c.ID] = cl != nil && cl.proc.alive
+	s.boot()
+	if s.x == nil || s.err != nil {
+		return // it died again during its reconcile; another restart follows
 	}
-	st, effs := core.Recover(leases, calls, obs)
-	s.st = st
-	s.logf("restart: %d leases, %d calls", len(leases), len(calls))
-	s.o.restarted(leases, obs, effs)
-	s.run(effs, nil)
 	s.o.afterRecover()
 	// CLIs that were waiting retry; calls re-attach.
 	for _, id := range sortedReqs(s.reqs) {
@@ -348,49 +472,6 @@ func (s *Sim) restart() {
 			r.retry()
 		}
 	}
-}
-
-// replay is the redo log: the last record per id, tombstones remove.
-func (s *Sim) replay() ([]core.Lease, []core.Call) {
-	ls := map[core.LeaseID]core.Lease{}
-	cs := map[core.CallID]core.Call{}
-	for _, r := range s.journal {
-		switch {
-		case r.lease != nil:
-			ls[r.lease.ID] = r.lease.Clone()
-		case r.call != nil:
-			cs[r.call.ID] = r.call.Clone()
-		case r.tomb != "":
-			delete(ls, r.tomb)
-		case r.ctomb != "":
-			delete(cs, r.ctomb)
-		}
-	}
-	var leases []core.Lease
-	for _, id := range sortedKeys(toStr(ls)) {
-		leases = append(leases, ls[core.LeaseID(id)])
-	}
-	var calls []core.Call
-	for _, id := range sortedKeys(toStrC(cs)) {
-		calls = append(calls, cs[core.CallID(id)])
-	}
-	return leases, calls
-}
-
-func toStr(m map[core.LeaseID]core.Lease) map[string]bool {
-	o := map[string]bool{}
-	for k := range m {
-		o[string(k)] = true
-	}
-	return o
-}
-
-func toStrC(m map[core.CallID]core.Call) map[string]bool {
-	o := map[string]bool{}
-	for k := range m {
-		o[string(k)] = true
-	}
-	return o
 }
 
 func sortedReqs(m map[core.ReqID]*req) []core.ReqID {

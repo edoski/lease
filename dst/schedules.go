@@ -112,9 +112,9 @@ func (r *RaceSim) stage() Stage {
 	if sh, ok := l.State.(core.Shed); ok && sh.EndedSeen != 0 {
 		st.Kind = "shed-ended-seen"
 	}
-	if q := r.queues[core.Queue{Lease: r.ID}]; q != nil && q.flight != nil {
-		st.Effect = strings.TrimPrefix(fmt.Sprintf("%T", q.flight.e), "core.")
-		st.Begun = q.begun
+	if it := r.flight[core.Queue{Lease: r.ID}]; it != nil {
+		st.Effect = strings.TrimPrefix(fmt.Sprintf("%T", it.e), "core.")
+		st.Begun = true
 	}
 	return st
 }
