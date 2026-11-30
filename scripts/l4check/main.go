@@ -99,7 +99,8 @@ func daemon(home string) {
 	}
 	s.p, err = linux.New(linux.Config{
 		Root: core.AbsPath(filepath.Join(home, "root")), Prefix: prefix,
-		IDOf: func(k core.Key) (core.LeaseID, bool) { return core.LeaseID("l-" + string(k)), true },
+		DropEnv: []string{"T3CODE_THREAD_ID"}, // what lease-t3's installer writes to [spawn] drop_env
+		IDOf:    func(k core.Key) (core.LeaseID, bool) { return core.LeaseID("l-" + string(k)), true },
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

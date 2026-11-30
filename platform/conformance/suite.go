@@ -140,17 +140,16 @@ func pids(hs []core.ProcHandle) []int {
 
 func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
 
-// marks: TMPDIR is the step's mark, the drop list and T3CODE_THREAD_ID are
-// gone, the rest passes; MemberOf names the lease and step.
+// marks: TMPDIR is the step's mark, the drop list is gone, the rest passes; MemberOf names the lease and step.
 func (s *suite) marks(t *testing.T) {
 	p, root, k := s.setup(t)
 	out := filepath.Join(t.TempDir(), "env")
-	h := s.spawn(t, p, k, "web", []string{"KEEP=1", "TMPDIR=/tmp/wrong", "T3CODE_THREAD_ID=abc", "LEASE_TEST_DROP=x"}, "env", out)
+	h := s.spawn(t, p, k, "web", []string{"KEEP=1", "TMPDIR=/tmp/wrong", "LEASE_TEST_DROP=x"}, "env", out)
 	env := strings.Split(waitFile(t, out), "\x00")
 	if want := "TMPDIR=" + string(core.TmpDir(root, k, "web")); !slices.Contains(env, want) {
 		t.Errorf("env %q lacks %s", env, want)
 	}
-	for _, bad := range []string{"TMPDIR=/tmp/wrong", "T3CODE_THREAD_ID=abc", "LEASE_TEST_DROP=x"} {
+	for _, bad := range []string{"TMPDIR=/tmp/wrong", "LEASE_TEST_DROP=x"} {
 		if slices.Contains(env, bad) {
 			t.Errorf("env carries %s", bad)
 		}
@@ -173,14 +172,7 @@ func (s *suite) marks(t *testing.T) {
 // not members.
 func (s *suite) membership(t *testing.T) {
 	dir := t.TempDir()
-	skipExe := filepath.Join(dir, "skipped")
-	b, err := os.ReadFile(s.h.Helper)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(skipExe, b, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	skipExe := s.skipCopy(t)
 	p, root, k := s.setup(t, core.AbsPath(skipExe))
 
 	launcher := s.spawn(t, p, k, "up", nil, "escape", filepath.Join(dir, "daemon"))
@@ -247,19 +239,43 @@ func (s *suite) membership(t *testing.T) {
 	}
 }
 
+// skipCopy is a copy of the helper at a path the suite lists in [members]
+// skip.
+func (s *suite) skipCopy(t *testing.T) string {
+	exe := filepath.Join(t.TempDir(), "skipped")
+	b, err := os.ReadFile(s.h.Helper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(t, os.WriteFile(exe, b, 0o755))
+	return exe
+}
+
+// reaped: the test's own child has exited.
+func reaped(cmd *exec.Cmd) bool {
+	var ws syscall.WaitStatus
+	pid, _ := syscall.Wait4(cmd.Process.Pid, &ws, syscall.WNOHANG, nil)
+	return pid == cmd.Process.Pid
+}
+
 // verifiedKill: a step's kill takes its members, a TERM-ignoring one after
-// the grace, and leaves the other step and a foreign process; the whole
-// lease's kill leaves nothing.
+// the grace, and leaves the other step, a foreign process and a skipped
+// daemon a member started; the step starts again at once; the whole lease's
+// kill leaves no member.
 func (s *suite) verifiedKill(t *testing.T) {
-	p, root, k := s.setup(t)
+	skipExe := s.skipCopy(t)
+	p, _, k := s.setup(t, core.AbsPath(skipExe))
 	dir := t.TempDir()
 	a1 := s.spawn(t, p, k, "a", nil, "sleep")
 	a2 := s.spawn(t, p, k, "a", nil, "ignore-term", filepath.Join(dir, "ready"))
 	waitFile(t, filepath.Join(dir, "ready"))
 	s.spawn(t, p, k, "a", nil, "escape", filepath.Join(dir, "daemon"))
 	daemon := waitPid(t, filepath.Join(dir, "daemon"))
+	s.spawn(t, p, k, "a", nil, "spawn", skipExe, filepath.Join(dir, "skipped"))
+	skipped := waitPid(t, filepath.Join(dir, "skipped"))
+	t.Cleanup(func() { syscall.Kill(skipped, syscall.SIGKILL) })
 	b1 := s.spawn(t, p, k, "b", nil, "sleep")
-	foreign := s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(root) + "/other"}, "sleep")
+	foreign := s.outside(t, s.h.Helper, []string{"TMPDIR=/tmp/foreign"}, "sleep")
 
 	_, dh, ok := p.MemberOf(daemon)
 	if !ok {
@@ -271,6 +287,10 @@ func (s *suite) verifiedKill(t *testing.T) {
 		t.Fatal(err)
 	}
 	took := time.Since(start)
+	again := s.spawn(t, p, k, "a", nil, "sleep")
+	if m, _, ok := p.MemberOf(again.Pid); !ok || m != (core.LeaseMark{ID: ID(k), Step: "a"}) {
+		t.Errorf("step a started again: MemberOf = %v %v", m, ok)
+	}
 	for _, h := range []core.ProcHandle{a1, a2, dh} {
 		if p.Same(h) {
 			t.Errorf("pid %d of step a alive after its kill", h.Pid)
@@ -282,8 +302,12 @@ func (s *suite) verifiedKill(t *testing.T) {
 	if !p.Same(b1) {
 		t.Error("step b's member died with step a")
 	}
-	if !alive(foreign.Process.Pid) {
+	time.Sleep(50 * time.Millisecond) // a killed orphan is reaped by now
+	if reaped(foreign) {
 		t.Error("a foreign process died")
+	}
+	if !alive(skipped) {
+		t.Error("a skipped daemon a member started died with the step")
 	}
 	if err := p.Kill(k, "", "TERM", time.Second); err != nil {
 		t.Fatal(err)
@@ -296,12 +320,14 @@ func (s *suite) verifiedKill(t *testing.T) {
 	}
 }
 
-// exitWatch: a spawned process reports its code and its killing signal; a
+// exitWatch: a spawned process reports its code, also to a watch that comes
+// after its exit, and its killing signal; a
 // process the platform did not spawn reports its exit; a dead handle
 // reports at once.
 func (s *suite) exitWatch(t *testing.T) {
 	p, _, k := s.setup(t)
 	h := s.spawn(t, p, k, "job", nil, "exit", "3")
+	time.Sleep(200 * time.Millisecond) // the executor may watch only after it journals
 	if e := recv(t, p.Watch(h)); e.Code != 3 || e.Signal != "" {
 		t.Errorf("exit 3 watched as %+v", e)
 	}
@@ -426,8 +452,8 @@ func freePort(t *testing.T) uint16 {
 	return uint16(l.Addr().(*net.TCPAddr).Port)
 }
 
-// clone: a tree's files, modes, folders and links arrive; an existing
-// destination is refused.
+// clone: a tree's files, modes, folders and links arrive, read-only folders
+// included; an existing destination and a source that is a link are refused.
 func (s *suite) clone(t *testing.T) {
 	p, _, _ := s.setup(t)
 	src := filepath.Join(t.TempDir(), "src")
@@ -463,6 +489,21 @@ func (s *suite) clone(t *testing.T) {
 	}
 	if _, err := p.Clone(core.AbsPath(src), core.AbsPath(dst)); err == nil {
 		t.Error("clone over an existing folder succeeded")
+	}
+	ro := filepath.Join(t.TempDir(), "ro")
+	must(t, os.MkdirAll(filepath.Join(ro, "sub"), 0o700))
+	must(t, os.WriteFile(filepath.Join(ro, "sub", "f"), []byte("x"), 0o400))
+	must(t, os.Chmod(filepath.Join(ro, "sub"), 0o500))
+	t.Cleanup(func() { os.Chmod(filepath.Join(ro, "sub"), 0o700) })
+	roDst := filepath.Join(t.TempDir(), "ro")
+	if _, err := p.Clone(core.AbsPath(ro), core.AbsPath(roDst)); err != nil {
+		t.Errorf("clone of a tree with a read-only folder: %v", err)
+	}
+	os.Chmod(filepath.Join(roDst, "sub"), 0o700)
+	link := filepath.Join(t.TempDir(), "link")
+	must(t, os.Symlink(src, link))
+	if _, err := p.Clone(core.AbsPath(link), core.AbsPath(filepath.Join(t.TempDir(), "via-link"))); err == nil {
+		t.Error("clone of a link to a folder succeeded: the clone would write into the source")
 	}
 }
 
