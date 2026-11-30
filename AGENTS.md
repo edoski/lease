@@ -14,3 +14,5 @@ Binding rulings from Edo (30 Nov 2026):
 - **Production is untouched.** Railway, the Academy and the cloud fixer behave exactly as today unless a change is proven better. `lease` never runs there.
 - **No machine-wide memory-cap logic** unless proven necessary.
 - **Go,** one static binary, for macOS and Linux.
+- **System-agnostic core, native engines underneath.** Linux containers come from Apple `container` on macOS (one small VM per container, nothing idle) and from native Docker on Linux, behind one agent-facing kind. Measured basis: `docs/research/` (runtime measurements, 30 Nov).
+- **Postgres** comes only from each machine's packages, with pgvector: Homebrew 17 on the Mac, apt 17 on Linux.
