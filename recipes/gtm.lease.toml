@@ -1,4 +1,6 @@
-# amoreg-gtm/lease.toml: how lease runs gtm's sandbox on an agent machine.
+# amoreg-gtm/lease.toml: how lease runs gtm's sandbox, an agent-only pure client of lease.
+# Its up converges (P3, by code), so the launchers keep the default converges = true.
+# Its seed cache is a need template that up asks for through lease-client/1 (unit G1).
 lease = 1
 
 # gtm's sandbox CLI, unchanged. Its root is <state home>/iris-sandbox/<checkout hash>,
@@ -8,7 +10,7 @@ summary = "gtm sandbox: server; API, web or dev on request"
 args = "pass"
 dirs = ["home"]
 socket_tail = 40
-env = { XDG_STATE_HOME = "${dir.home}", IRIS_SEED_CACHE = "${home}/.local/state/iris-sandbox/seed-cache" }
+env = { XDG_STATE_HOME = "${dir.home}" }
 export = { SERVER = "${out.url}", API = "${out.api_url}", WEB = "${out.web_url}" }
 
 [[recipe.sandbox.step]]
@@ -25,7 +27,7 @@ args = "pass"
 dirs = ["home"]
 ports = { workos = { fixed = 5173 } }
 socket_tail = 40
-env = { XDG_STATE_HOME = "${dir.home}", IRIS_SEED_CACHE = "${home}/.local/state/iris-sandbox/seed-cache" }
+env = { XDG_STATE_HOME = "${dir.home}" }
 export = { WEB = "${out.web_url}", API = "${out.api_url}" }
 
 [[recipe.workos.step]]

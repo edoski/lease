@@ -1,5 +1,7 @@
 # amoreg-eve/lease.toml: how lease runs eve's own runtimes on an agent machine.
-# Stage-2 shape: the dev sandbox CLI runs inside a grant. Production never reads this file.
+# The shape before unit E3: eve's CLI runs its own `self` mechanism inside a grant (--instance 1).
+# Unit E3 lands this file in eve without --instance 1, which selects eve's lease adapter.
+# Production and the fixer never read this file.
 lease = 1
 
 # eve's sandbox CLI, unchanged, in a state home the lease owns.
@@ -17,6 +19,7 @@ job = "up"
 cwd = "apps/server"
 run = ["pnpm", "-s", "sandbox", "up", "${args}", "--instance", "1", "--json"]
 leaves = true
+converges = false   # a rerun over a degraded root wipes home and sign-ins; stop then up keeps them (P3)
 output = "json"
 stop = ["pnpm", "-s", "sandbox", "stop", "--instance", "1"]   # keeps eve's resume marker
 
@@ -34,6 +37,7 @@ job = "host"
 cwd = "apps/server"
 run = ["pnpm", "-s", "sandbox", "practice", "up", "${args}"]
 leaves = true
+converges = false   # unmeasured; false is the side that keeps data
 output = { file = "${dir.home}/amoreg-eve-sandbox/practice/host.json" }
 stop = ["pnpm", "-s", "sandbox", "practice", "down"]
 

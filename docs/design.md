@@ -1,16 +1,16 @@
 # `lease`, the ideal design
 
-Goal: the long-term ideal architecture for `lease`, a machine-level, project-agnostic tool through which agents, and the sandboxes they drive, request, use and release reserved computation on Edo's MacBook and his Linux OVH box. Production and the cloud fixer never run it (§9.3).
+Goal: the final, buildable architecture of `lease`, a machine-level, project-agnostic tool through which agents, and the sandboxes they drive, request, use and release reserved computation on Edo's MacBook and his Linux OVH box. Production and the cloud fixer never run it (§9.3).
 
-Labels: **measured** means run, read in code or in a report in this folder (`experiments/E1` to `E6`, `runtime-measurements.md`, `ovh-facts.md`, lanes A to D, `review-1.md`), or counted. **documented** means a primary source says so. **inferred** means reasoned from measured facts. **guess** means nobody has measured it. The 29 Nov design is v1. This revision fixes every finding of review 1; §13 maps each to its fix.
+Labels: **measured** means run, read in code or in a report in this folder (`experiments/E1` to `E6`, `proofs/P1` to `P5`, `runtime-measurements.md`, `ovh-facts.md`, lanes A to D, `review-1.md`), or counted. **documented** means a primary source says so. **inferred** means reasoned from measured facts. **guess** means nobody has measured it. The 29 Nov design is v1. This revision fixes every finding of review 1 (§13 maps each to its fix), folds in proofs P1 to P5 (`proofs/RESULTS.md`) and Edo's rulings of 30 Nov, and ends with the build plan (§14).
 
 The one idea: **`lease` grants, it does not wrap.** A lease is a folder, some ports, a mark and a containment unit, owned by one opaque owner. A project's runtime runs inside that grant and keeps all its state in the lease's folder. So deleting a lease never needs the project's code: the core stops its unit and removes its own folder.
 
 **On agent machines, all resource management lives in `lease`; none of a project's code decides anything there.** eve's and gtm's dev sandboxes pick no ports, take no locks, keep no registry, spawn nothing themselves, gate on no slots or memory, tag no owners, sweep no strays and run no Postgres lifecycle. They are thin clients: a recipe that launches them inside a grant, and a five-method runtime API through which they take every port, process and cluster (§5.4). Coupling runs one way. The core holds no eve, gtm or Amoreg name.
 
-**Production and the fixer are unchanged.** The Academy and the cloud fixer keep the mechanism they run today. Stage 1 moves it, as is, behind one seam in eve, so that on agent machines eve's dev sandbox takes its resources from `lease` through the same seam (§5.4, §9). Agents use eight verbs (§4); the sandboxes use the client API (§5.4).
+**eve has two officially supported paths; gtm has one.** On agent machines eve's dev sandbox takes every resource from `lease`. Production, the cloud fixer and lease-less laptops run eve's own mechanism, which moves as is behind one seam in eve and stays documented and tested, with the parity and fixer gates on every change to it (§5.4, §9). Neither production nor the fixer runs `lease`. gtm's sandbox is agent-only, so its own mechanism is deleted and gtm is a pure client. Agents use eight verbs (§4); the sandboxes use the client API (§5.4).
 
-The lifecycle is on demand, with no lifecycle timer. Nothing runs before something asks. Everything stops when no owner or holder needs it: leased processes, containers, the Mac's container services and builder, Postgres clusters, and the daemon itself. Every stop is triggered by an event. The only clocks bound one operation: a step's `ready_within`, a hook's `stop_within`, a command's `--max`.
+The lifecycle is on demand, with no lifecycle timer. Nothing runs before something asks. Everything stops when no owner or holder needs it: leased processes, containers, the Mac's container services and builder, Postgres clusters, and the daemon itself. Every stop is triggered by an event. The only clocks bound one operation: a step's `ready_within`, a hook's `stop_within`, a command's `--max`. One OS floor sits beside them: on the Mac the daemon lives at least 1 s after its launch, because launchd delays the relaunch of a job that exits sooner (P5).
 
 The example recipes are real files in `recipes/`. Each parses with Python's `tomllib` (measured).
 
@@ -20,7 +20,7 @@ The example recipes are real files in `recipes/`. Each parses with Python's `tom
 
 | v1 (29 Nov) | This design | Why |
 |---|---|---|
-| Wraps eve and gtm through a machine interface, nonces and a legacy mode; their own arbitration stays | On agent machines the dev sandboxes take every resource from `lease` through one seam; production, the fixer and lease-less laptops run eve's own mechanism, moved as is behind the same seam | One arbiter on agent machines (lane D); production and the fixer unchanged; the fixer cannot run `lease` cleanly (§9.3) |
+| Wraps eve and gtm through a machine interface, nonces and a legacy mode; their own arbitration stays | On agent machines the dev sandboxes take every resource from `lease`. eve keeps its own mechanism behind one seam as a second supported path for production, the fixer and lease-less laptops; gtm's is deleted | One arbiter on agent machines (lane D); production and the fixer unchanged; gtm's sandbox is agent-only (Edo's rulings) |
 | 13 resource kinds, a router, a Docker socket proxy, cache stores, disk reclaim, pins | Three primitives (process tree, port, folder), two kinds (`pg`, `container`), recipes and a 5-method client API | Lane A's bar: nothing else has a recurring, harmful failure behind it |
 | One shared Docker VM on the Mac (Colima), stopped after a grace | Apple `container` on the Mac, one small VM per container; native Docker on Linux | 18 MiB idle against 1,145 MiB, memory and disk back at removal, 0.28 s start (measured) |
 | Postgres from Docker images where no native toolchain fits | Packaged Postgres with pgvector only; one cluster per lease from a content-keyed template cluster | Edo's ruling; eve's tests drop and create fixed-name databases and roles |
@@ -28,7 +28,7 @@ The example recipes are real files in `recipes/`. Each parses with Python's `tom
 | Start, heavy and quiet slots, memory-demand stops, default caps | One opt-in quiet grant and a load stamp; no memory logic | No measured benefit from queues; Edo's rule on memory |
 | A Node daemon, a Swift helper, always running | One static Go binary, socket-activated, exiting when it supervises nothing | Edo's decision (Go); zero processes when nothing is leased |
 | Delete runs the repo's teardown | Delete never runs repo code; a recipe's bounded graceful stop runs before every shed and restart | eve's resume marker needs its own `stop` (E5) |
-| An owner's `ended` deletes at once | Shed first; delete only on a second fresh `ended` in a later batch; `ended` only for archived or deleted threads | One wrong answer from a plug-in must not wipe data |
+| An owner's `ended` deletes at once | Shed first; delete only on a second fresh `ended` in a later batch; a T3 thread ends when settled | One wrong answer from a plug-in must not wipe data |
 | `--recipe <ref>` for old commits, a parser per major | `lease.toml` from the working tree only, one contract major | Clean break: Edo's ruling |
 
 ## Measured basis
@@ -42,8 +42,14 @@ The example recipes are real files in `recipes/`. Each parses with Python's `tom
 | No port holds; a shed lease's ports are simply unbound | review 1 (Mac) | A bound, non-listening socket made `connect` time out after 2 s; with nothing bound, refused in 0.00 s. Node's `listen` succeeded on `127.0.0.1`, `::` and `::1` beside a hold; the three-way hold itself fails with `EADDRINUSE` |
 | A journal that fsyncs only before destructive effects | E4-mac | One `F_FULLFSYNC` 5 ms p50, 12 ms p99; two per `get` reach 16.5 to 17.6 ms p99 of a 20 ms budget |
 | A bounded graceful stop before every shed and restart | E5 (Mac) | After a kill eve restarts in 9.3 s against 11.9 s, but clean: threads, sign-ins and blobs gone |
-| Postgres stops by `INT` before any kill; recorded IPC ids reclaimed | review 1 (Mac) | `kern.sysv.shmmni` 32; 13 segments, 8 with `NATTCH 0`, against 5 live postmasters: leaks of killed clusters |
+| Postgres stops by `INT` before any kill; recorded IPC ids reclaimed | review 1, P2 (Mac) | `kern.sysv.shmmni` 32; 13 segments, 8 with `NATTCH 0`, against 5 live postmasters: leaks of killed clusters |
 | The listener check reads the members' own sockets | review 1 (Mac) | A libproc scan of every socket (1,526 pids, 1,325 sockets) took 7.6 to 9.0 ms in Python at load 3.6 |
+| I8 runs on every reuse; Linux `ListenerOf` reads a netlink `sock_diag` dump of listening sockets | P1 (Mac, Linux VM) | Mac 0.117 ms p50 over 31 members and 70 sockets. Linux `/proc/net/tcp` 4.6 ms p50 at 5,105 machine rows, up to 29.5 ms at 12,389; `sock_diag` 0.26 to 0.34 ms at any row count; 0 errors in 15,000 calls |
+| After a kill, delete reclaims the segment and, on the Mac, the semaphore sets keyed inode+1 to inode+7 | P2 (Mac, Linux VM) | Mac 17.11 leaves 1 segment keyed by the data folder's inode (named in `postmaster.pid`) and 7 sets keyed inode+1 to inode+7 (not named there); Linux 17.12 leaves 1 segment. `INT` with 22 clients: 0.12 to 0.23 s, 0 ids left |
+| eve's launcher declares `converges = false`; gtm's converges | P3 | eve's rerun over a degraded root wiped home and sign-ins 5/5 in 29 to 43 s; `stop` then `up` kept them 3/3 in 8.4 s. gtm by code: "an up over a running sandbox changes nothing" (ADR 0167) |
+| `ready_within` defaults to 600 s | P4 (Mac) | eve's cold start with a seed miss 44.1 to 51.9 s; gtm's documented miss 123.6 s; twice the slowest is 247 s |
+| launchd `ThrottleInterval` 1 and a 1 s daemon floor; systemd `StartLimitIntervalSec=0` and `TriggerLimitIntervalSec=0`; an idle check at activation | P5 (Mac, Linux VM) | Defaults: each Mac relaunch waited 10 s; the Linux socket failed at the 6th quick exit. With the settings: Mac 420/420 calls, p50 ≤ 0.7 ms; Linux 480/480, p50 11 to 13 ms. launchd starts the job at bootstrap with no client |
+| A T3 restart leaves lease's processes alone | P5, T3's kills emulated from its shipped code | 3/3 per OS: lease child and daemon untouched; a daemon `SIGKILL` leaves the child, adopted at the next call in 10 to 29 ms |
 | Databases inside a cluster come from `CREATE DATABASE … TEMPLATE` | E6 | 0.151 s on APFS, 38.5 ms on ext4, against 1.90 s and 0.74 s for CI's fresh build |
 | One cluster per lease, cloned from a template cluster | E6-mac, eve's tests | `cp -c` of a 321 MB cluster 2.20 s (2.36 s to ready); eve's `*.postgres.test.ts` run `DROP DATABASE IF EXISTS <fixed> WITH (FORCE)` and `CREATE ROLE <fixed>` (`origin/dev`) |
 | Postgres from packages | E6, `ovh-facts.md` | Mac Homebrew 17.11 + pgvector 0.8.7; OVH apt 17.12 + 0.8.7; Homebrew's pgvector exists for 17 and 18 only |
@@ -85,7 +91,7 @@ The example recipes are real files in `recipes/`. Each parses with Python's `tom
 
 | Component | What it is | Runs where |
 |---|---|---|
-| `lease` | One static Go binary: CLI, daemon, installer (`lease setup`), spawn shim | Socket-activated: launchd `Sockets` on the Mac, `lease.socket` with linger on Linux |
+| `lease` | One static Go binary: CLI, daemon, installer (`lease setup`), spawn shim | Socket-activated: launchd `Sockets` with `ThrottleInterval` 1 on the Mac; `lease.socket` (`TriggerLimitIntervalSec=0`) and `lease.service` (`StartLimitIntervalSec=0`) with linger on Linux (P5) |
 | Core | A pure reducer over leases, owners, holds, calls and steps, with no I/O | Inside the daemon |
 | Kinds and drivers | `pg`, `container`; the container driver is chosen by platform | Compiled in. The `core` package imports none |
 | Platform | Ten OS operations, one backend per platform, plus a fake | Inside the daemon |
@@ -95,7 +101,7 @@ The example recipes are real files in `recipes/`. Each parses with Python's `tom
 Six rules carry the design:
 
 1. **A lease owns a folder, ports, a mark and a unit.** Everything it starts lives in its unit and carries its mark. Everything it writes lives in `~/.lease/<key>/`.
-2. **The owner's phase decides the grade.** Active runs, dormant sheds (processes stopped, data kept), ended deletes, but only after a shed and a second, fresh `ended` read in a later batch. Unknown counts as active. No timers, no heartbeats.
+2. **The owner's phase decides the grade.** Active runs. Ended deletes, but only after a shed (processes stopped, data kept) and a second, fresh `ended` read in a later batch. Unknown counts as active. No timers, no heartbeats.
 3. **Only the core destroys, and gently first.** Recipes and clients describe. Drivers destroy only inside the core, through a function that rereads the mark first. Every stop runs the step's `stop` hook (never at delete), then its stop signal with a grace, then `KILL`.
 4. **Long-lived processes leave the agent's tree, commands do not.** `lease get` starts servers in lease's units. `lease run -- cmd` runs `cmd` in the caller's tree, under T3's memory cap on Linux. `lease exec`'s command lives exactly as long as its CLI.
 5. **Exact or refused.** A lease records the kind, version, size, image digest and tool paths it resolved. A mismatch is a refusal, never a substitution.
@@ -127,7 +133,7 @@ func ParseOwner(s string) (OwnerURI, error)  // rejects empty parts, whitespace,
 // ---------- phases and grades ----------
 
 type Phase uint8
-const ( Ended Phase = iota; Dormant; Active )
+const ( Ended Phase = iota; Active ) // no owner source needs a third phase (§5.3)
 
 type Answer struct {
 	Phase Phase
@@ -207,7 +213,8 @@ type Job struct {
 	Cwd         RelPath
 	Env         []EnvVar
 	Inputs      []Glob     // the job reruns at use when their content hash changed and nobody else uses the lease
-	Leaves      bool       // a launcher: what it starts stays in its unit; a rerun must converge (§5.2)
+	Leaves      bool       // a launcher: what it starts stays in its unit (§5.2)
+	Converges   bool       // launchers only: a rerun over a live root keeps what runs; false: run Stop first (P3)
 	Output      OutputSpec // none, stdout JSON, or a JSON file; fields feed Exports
 	ReadyWithin Seconds    // the job's whole run, plus its probe if any; same default and cap
 	Stop        Hook
@@ -284,7 +291,7 @@ func want(s *State, l *Lease) Grade {
 }
 ```
 
-`GradeRun` keeps what exists. It never starts a shed lease by itself. A shed lease starts again only when something uses it: `get`, `run`, `exec`, or a dependent lease starting. A dormant owner whose lease an active owner holds keeps it running. An ended owner's lease stays while any holder lives.
+`GradeRun` keeps what exists. It never starts a shed lease by itself. A shed lease starts again only when something uses it: `get`, `run`, `exec`, or a dependent lease starting. An ended owner's lease stays while any holder lives, and keeps running while an active owner holds it.
 
 ### 2.2 The lease state machine
 
@@ -294,7 +301,7 @@ func want(s *State, l *Lease) Grade {
 | `Starting{i}` | step i up | `Starting{i+1}` or `Ready` | at the end: URL check (I8), print exports |
 | `Starting{i}` | step i failed, or not ready within its `ReadyWithin` | `Failed` | stop started steps in reverse (hooks first), keep logs |
 | `Ready` | a step's or added proc's exit, a failed re-probe or URL check | `Degraded` | none; the next use converges |
-| `Degraded`, `Failed`, `Shed` | use by owner or holder | `Starting{first not up}` | resume, same folder and claims. A launcher (`Leaves`) reruns over what it left running; only if the rerun fails are its leftovers stopped, hook first, and it runs once more. A proc step's leftovers are stopped, hook first, before it restarts |
+| `Degraded`, `Failed`, `Shed` | use by owner or holder | `Starting{first not up}` | resume, same folder and claims. A launcher (`Leaves`) that converges reruns over what it left running; only if the rerun fails are its leftovers stopped, hook first, and it runs once more. A launcher with `Converges` false has its `stop` hook run first, then reruns (eve: 8.4 s, data kept, P3). A proc step's leftovers are stopped, hook first, before it restarts |
 | `Starting`, `Ready`, `Degraded`, `Failed` | want ≤ Shed, or `lease stop` | `Shedding{n-1}` | stop added procs; per step in reverse its `stop` hook (the step is journaled down the moment the hook returns), then its procs and objects; remove scratch; release needs |
 | `Shedding{i}` | use by owner or holder | `Shedding{i, Resume}` | none: step i's effect is in flight |
 | `Shedding{i, Resume}` | step i's effect returns | `Starting{first not up}` | remaining shed steps dropped |
@@ -304,14 +311,14 @@ func want(s *State, l *Lease) Grade {
 | `Shed{b}` | any other answer, or the epoch moved | `Shed{0}` | none |
 | any but `Deleting` | `lease rm` by owner, no other holder | `Deleting{n-1}` | stop every step by its stop signal and grace, then `KILL`; no hooks |
 | `Deleting{i}` | use of its id | `Deleting{i}` | refuse: `gone` (exit 2) |
-| `Deleting{0}` | done | removed | reclaim recorded SysV ids (§5.1), free ports and fixed claims, tombstone |
+| `Deleting{0}` | done | removed | reclaim recorded SysV ids (§5.1); on Linux stop `lease-<key>.slice`, which stays active while empty (P5); free ports and fixed claims; tombstone |
 | `Starting`, `Ready` | a job's `Inputs` hash changed, seen at use, no other call or holder live | `Starting{that job}` | rerun it and every later step. With another user live: serve as is, `WARN=<job> inputs changed; rerun when free` |
 
 **Teardown racing a new user.** During `Shedding`, the current step's effect finishes, bounded by its hook's `Within`; the rest is dropped and the lease resumes, inside the caller's `--max`. A graceful stop is never cut short, because a half-run `stop` can leave a runtime's state inconsistent (inferred). During `Shed` with a pending confirm, every use bumps the epoch, so the confirm is dropped. During `Deleting`, the delete is committed and `get <id>` answers `gone`; `get <recipe>` from a live owner makes a new lease with a fresh key under the same name, while the old one finishes deleting.
 
-**Why a graceful stop before every shed and restart.** A shed keeps data, and only a runtime's own stop knows how to leave data it can resume from. After a kill of its whole process set, eve's `up` was faster (9.3 s against 11.9 s) but started clean, deleting threads, sign-ins and blobs, because only its `stop` writes the marker its resume reads (E5). A restart that killed a launcher's processes would wipe the same data, so a launcher reruns over its live processes, and any stop of a step, at shed or at restart, runs its hook first. The hook is generic. Delete never runs it.
+**Why a graceful stop before every shed and restart.** A shed keeps data, and only a runtime's own stop knows how to leave data it can resume from. After a kill of its whole process set, eve's `up` was faster (9.3 s against 11.9 s) but started clean, deleting threads, sign-ins and blobs, because only its `stop` writes the marker its resume reads (E5). A restart that killed a launcher's processes would wipe the same data, so a converging launcher reruns over its live processes, a launcher that does not converge is stopped by its hook and then rerun, and any stop of a step, at shed or at restart, runs its hook first. The hook is generic. Delete never runs it.
 
-**The two-step delete.** An `ended` answer never deletes on its own. It sheds, which is reversible, and journals `ended-seen` with its batch. The delete needs a second, fresh read in a later batch that an outside event triggered (a CLI connection or a `changed` hint), never the batch the shed itself caused, with no epoch change between. So the two reads are separated by real activity on the machine, not by milliseconds, and on a quiet machine the confirm simply waits. The two reads guard against a misread that one read gets wrong. A persistent misread passes both; three things guard against it: `lease-t3` answers `ended` only for archived or deleted threads, it answers `unknown` on a schema it does not pin, and shadow mode must show zero Ended answers for live threads before grades act (§5.3).
+**The two-step delete.** An `ended` answer never deletes on its own. It sheds, which is reversible, and journals `ended-seen` with its batch. The delete needs a second, fresh read in a later batch that an outside event triggered (a CLI connection or a `changed` hint), never the batch the shed itself caused, with no epoch change between. So the two reads are separated by real activity on the machine, not by milliseconds, and on a quiet machine the confirm simply waits. The two reads guard against a misread that one read gets wrong. A persistent misread passes both; three things guard against it: `lease-t3` answers `ended` only for settled or deleted threads, it answers `unknown` on a schema it does not pin, and shadow mode must show zero Ended answers for open threads before grades act (§5.3).
 
 There is no restart policy: a dead proc makes the lease `Degraded`, and the next use brings it back. An automatic restart hides crashes from the agent, and no failure class needs one (inferred).
 
@@ -356,9 +363,9 @@ The deterministic simulation (DST) drives the real reducer with a seeded schedul
 
 Each invariant has a DST seed that fails when its guard is removed. Liveness, checked once a run goes quiet: **L1**, if every reference of a lease is Ended, the lease ends with no marked process, object, port, folder or SysV id; the daemon re-asks owners in batches (§5.3), so this holds while the daemon runs, not only at activation. **L2**, after a crash or idle exit, one reconcile pass at the next start makes journal and world agree: a marked thing of a live lease or call is adopted, one of a deleting lease destroyed, one of a call whose CLI is gone stopped, and one with no record is matched to its folder's `plan.json` and destroyed only after the two-step rule says its owner ended.
 
-**Storage.** An append-only redo log: each record is the whole resulting state of one lease or call after a transition, checksummed, and replay keeps the last valid record per id and stops at the first bad one. A newer release reads an older release's records without running the old reducer; a release that changes a record's shape converts the log once at start and drops the converter in the next release. One `plan.json` per lease folder, written at create and shed. A plain `get` pays zero fsyncs; a destructive effect or a new driver object pays one (5 ms p50, 12 ms p99 on APFS, E4-mac). A call's records pay none: a daemon crash loses nothing in the page cache, and a machine crash takes the call's processes with it. OVH's NVMe flush is unmeasured: E4-linux ran on a VM disk.
+**Storage.** An append-only redo log: each record is the whole resulting state of one lease or call after a transition, checksummed, and replay keeps the last valid record per id and stops at the first bad one. A newer release reads an older release's records without running the old reducer; a release that changes a record's shape converts the log once at start and drops the converter in the next release. One `plan.json` per lease folder, written at create and shed. A plain `get` pays zero fsyncs; a destructive effect or a new driver object pays one (5 ms p50, 12 ms p99 on APFS, E4-mac). A call's records pay none: a daemon crash loses nothing in the page cache, and a machine crash takes the call's processes with it. OVH's NVMe flush is unmeasured, since E4-linux ran on a VM disk; unit L2 measures it (§14).
 
-**Daemon lifetime.** The daemon is socket-activated and exits when it supervises nothing: no lease has a live process or object, no call is open, and nothing is starting, shedding, deleting or building. Shed leases need no supervisor; their owners are asked at the next activation. So with nothing leased, `lease` runs zero processes. The cost: a shed lease whose owner ended keeps its folder until the next `lease` call, hours on a machine used daily (inferred).
+**Daemon lifetime.** The daemon is socket-activated and exits when it supervises nothing: no lease has a live process or object, no call is open, and nothing is starting, shedding, deleting or building. Shed leases need no supervisor; their owners are asked at the next activation. Two OS facts shape the exit (P5). launchd starts the job at bootstrap with no client waiting, so every activation begins with an idle check: one non-blocking `accept` (through `SyscallConn().Control` and `syscall.Accept`, since Go's `SetDeadline` returns without calling `accept`), and an exit if nothing is pending and nothing is supervised. On the Mac the daemon also never exits sooner than 1 s after its launch, the floor `ThrottleInterval` 1 needs. So with nothing leased, `lease` runs zero processes. The cost: a shed lease whose owner ended keeps its folder until the next `lease` call, hours on a machine used daily (inferred).
 
 ---
 
@@ -422,7 +429,7 @@ Targets are against Go's measured 3.6 ms start and 6 µs socket round trip. Toke
 
 | Command | Lease's own latency | Tokens in / out |
 |---|---|---|
-| `get` of a ready lease | p50 ≤ 10 ms, p99 ≤ 20 ms: the CLI's start, one round trip, the listener check over the members' own sockets (P1), and input hashes read from a cache keyed by path, inode, size and mtime. The owner batch runs after the reply | 10 / 30 |
+| `get` of a ready lease | p50 ≤ 10 ms, p99 ≤ 20 ms: the CLI's start, one round trip, the listener check over the members' own sockets (0.12 ms p50 on the Mac, 0.26 to 0.34 ms with `sock_diag` on Linux, P1), and input hashes read from a cache keyed by path, inode, size and mtime. The owner batch runs after the reply | 10 / 30 |
 | `get`, new lease | ≤ 20 ms plus the resource's own start; one shim per proc with systemd (2.6 ms p50, E2) | 12 / 40 |
 | new database from a stored template | ≤ 20 ms plus cluster clone and start: 2.36 s for a 321 MB cluster on APFS (E6-mac); a recipe's smaller template is unmeasured on either disk | 12 / 40 |
 | new container | ≤ 20 ms plus the image pull at first use; on the Mac about 0.6 s of VM boot (warm `run` 0.65 s) | 12 / 40 |
@@ -471,7 +478,8 @@ A release that changes a handle's shape converts the journal once at start and d
 - `major` is required, never defaulted. Optional: `extensions`, `user`, `password`, `databases`, `max_connections` (default 100), `comment`, `template`.
 - **Toolchains come only from the machine's packages,** by absolute path in machine config: `[pg.bin] 17 = "/opt/homebrew/opt/postgresql@17/bin"` on the Mac (17.11) and `"/usr/lib/postgresql/17/bin"` on OVH (17.12), each with pgvector 0.8.7 from the same package manager (measured). `lease setup pg <major>` installs from Homebrew or PGDG apt and nothing else: no source builds, no Postgres in a container. `Lower` checks `--version` and each `share/extension/<ext>.control`; a pair the packages cannot give is `unsatisfiable`, naming what they can.
 - Steps: `Dir data`, `Dir sock`, `Port pg`, a `Template` clone into `data`, then `Proc postgres -D … -p … -k <sock> -c listen_addresses=127.0.0.1 -c max_connections=N` with `StopSignal: INT` and `Ready: pg_isready`. Roles, databases, extensions and the comment are already in the template.
-- **Stopping without leaking IPC.** On the Mac `kern.sysv.shmmni` is 32, and every killed cluster has left a segment that no later start reclaims, since its data folder is gone (review 1, measured: 8 of 13 segments orphaned). So every stop of a cluster, `lease rm` and a delete after a crash included, sends `INT` (fast shutdown, in which Postgres removes its own IPC) and waits up to 60 s before any `KILL`. At ready, `AtReady` records the cluster's SysV ids: the segment key and id from `postmaster.pid`, and the semaphore sets keyed from the same base (P2). After a `KILL`, once no member is left, the delete removes each recorded id with `ipcrm`, only if its key still matches, `NATTCH` is 0 and its creator was the recorded postmaster (I3). Nothing else is ever removed; `lease doctor` lists orphaned ids of the user's that no lease recorded, for Edo.
+- **Stopping without leaking IPC.** On the Mac `kern.sysv.shmmni` is 32, and every killed cluster has left a segment that no later start reclaims, since its data folder is gone (review 1, measured: 8 of 13 segments orphaned). So every stop of a cluster, `lease rm` and a delete after a crash included, sends `INT` and waits up to 60 s before any `KILL`. In a fast shutdown Postgres removes its own IPC; with 22 clients it took 0.12 to 0.23 s and left no id (P2), so the grace is no recipe parameter.
+- **Reclaiming after a `KILL`.** Every leftover is keyed by the data folder's inode (P2). At ready, `AtReady` records the segment's key and id from line 7 of `postmaster.pid`, whose key is that inode, and on the Mac the semaphore sets keyed inode+1 to inode+7 that exist then (7 on 17.11; Linux 17.12 makes none). `postmaster.pid` does not name the sets, so the record at ready is their identity. After a `KILL`, once no member is left, the delete removes each recorded id with `ipcrm` before it removes the folder: a segment only if its key and id still match, `NATTCH` is 0 and its creator was the recorded postmaster; a set only if its key and id still match and the user owns it (I3). Nothing else is ever removed; `lease doctor` lists orphaned ids of the user's that no lease recorded, for Edo.
 - Exports: `url.<db>`, `port`, `sock`.
 
 **Why one cluster per lease, not a shared cluster per toolchain.** A shared cluster clones a database in 0.15 s on APFS and 38.5 ms on ext4, where a cluster copy costs 2.2 s on APFS for a 321 MB cluster (E6). It loses on three counts that matter more:
@@ -537,14 +545,15 @@ ready_within = 600                          # seconds to ready (a job: to its en
 stop   = ["argv", …]                        # the graceful-stop hook; before shed and restart
 stop_within = 60                            # seconds, at most 60
 inputs = ["glob", …]                        # jobs only
-leaves = true                               # jobs only: a launcher, which must converge
+leaves = true                               # jobs only: a launcher
+converges = false                           # launchers only; default true. false: a rerun runs `stop` first
 output = "json" | { file = "<template>" }   # jobs only
 stop_signal = "INT"                         # procs only
 ```
 
 **Lifecycle hooks, a closed set:** `ready` and `stop`. A resume reruns the steps that are not up. Anything else a runtime needs runs as a step, through `lease exec`, or through the client API.
 
-**A launcher converges.** `leaves = true` declares that rerunning the job on a root it already started starts what is missing and leaves the rest running, as eve's and gtm's `up` do (P3). That is what lets a degraded lease recover without a kill.
+**A launcher declares whether it converges.** `leaves = true` makes a job a launcher. By default it also converges: rerunning it on a root it already started starts what is missing and leaves the rest running, as gtm's `up` does (P3, by code). That lets a degraded lease recover without a stop. `converges = false` says the rerun would wipe or restart what runs, so `lease` runs the step's `stop` hook and then the launcher. eve's `up` restarts every service and wipes home and sign-ins over a degraded root (5/5), while its `stop` then `up` keeps them (3/3) and takes 8.4 s against 29 to 43 s (P3). If eve's `up` later converges, its recipe drops the line; that is eve's change, not `lease`'s.
 
 **Templates, a closed set:** `${port.<n>}`, `${dir.<n>}`, `${args}`, `${param.<p>}`, `${need.<alias>.<KEY>}`, `${out.<json path>}`, `${url}` (inside a pg `template`), `${checkout}`, `${home}`, `${lease.id}`. A template naming a missing step, port or dir fails at freeze.
 
@@ -570,13 +579,13 @@ A process that answers, for the URIs of the schemes it registers: what phase is 
 
 A source answers `ended` only when irreversible, `unknown` on any doubt or schema mismatch, and only from the platform's durable record, never from a process being alive. With `fresh: true` it must not answer from a cache.
 
-**`lease-t3`** (about 900 lines with its hooks, guess) reads T3's state database read-only, pinned to one schema version, and watches its WAL for hints. Open, running or paused threads are active (a usage-limit pause included); settled threads are dormant, with or without their worktree, since a settled thread can reopen and a worktree can be handed off; archived or deleted threads are ended; a helper is active while in its parent's `pendingBackgroundTasks` and ended after; T3 unreachable or an unpinned schema is unknown. It ships two optional Claude Code hooks: **the stamper**, which prefixes `LEASE_OWNER=t3:thread/<thread>/agent/<agent_id>` to a Bash command that mentions `lease`, so a helper's leases end with it; and **the kill guard**, which resolves the pids of `kill`, `pkill`, `killall` and `lsof … | xargs kill` through `lease owns` and refuses only a kill that would hit another owner's leased process.
+**`lease-t3`** (about 900 lines with its hooks, guess) reads T3's state database read-only, pinned to one schema version, and watches its WAL for hints. Open, running or paused threads are active (a usage-limit pause included). Settled or deleted threads are ended (Edo's ruling): a settled thread's leases shed, then delete at the next confirm, and a thread reopened after that rebuilds them from templates. T3 tracks archiving apart from settling; Edo never archives, so `lease-t3` does not read it. A helper is active while in its parent's `pendingBackgroundTasks` and ended after. T3 unreachable or an unpinned schema is unknown. Its installer writes two machine-config lines: the owner entry `t3:thread/$T3CODE_THREAD_ID` (§2.3), and `[spawn] drop_env = ["T3CODE_THREAD_ID"]`, so T3's port discovery, which reads that variable through `ps -E`, never files a leased listener under a thread and offers a person a Stop for it (P5). It ships two optional Claude Code hooks: **the stamper**, which prefixes `LEASE_OWNER=t3:thread/<thread>/agent/<agent_id>` to a Bash command that mentions `lease`, so a helper's leases end with it; and **the kill guard**, which resolves the pids of `kill`, `pkill`, `killall` and `lsof … | xargs kill` through `lease owns` and refuses only a kill that would hit another owner's leased process.
 
 ### 5.4 The client boundary: how a dev sandbox uses `lease`
 
 A dev sandbox is coupled to `lease` in three ways: a recipe that launches it inside a grant, a five-method runtime API through which it takes every port, process and cluster, and a socket it finds and is known on. Nothing else crosses: no shared files, no environment conventions, no `lease` code in the repo and no repo code in `lease`.
 
-**1. The recipe launches the sandbox.** eve's and gtm's recipes keep one launcher step (`up`, `leaves = true`) with a graceful `stop`, plus their database recipes (`recipes/eve.lease.toml`). Their services are not listed as recipe `proc`s, because eve's sandbox must also run where `lease` never runs (the Academy, the fixer, a lease-less laptop): a second description of its services in `lease.toml` would drift from the one eve runs there.
+**1. The recipe launches the sandbox.** eve's and gtm's recipes keep one launcher step (`up`, `leaves = true`) with a graceful `stop`, plus their database recipes (`recipes/eve.lease.toml`). eve's services are not listed as recipe `proc`s, because eve's sandbox must also run where `lease` never runs (the Academy, the fixer, a lease-less laptop): a second description of its services in `lease.toml` would drift from the one eve runs there. gtm has no second path, but its `up` holds app knowledge (sign-in, seeds, checkpoints) that a recipe cannot express, so it keeps a launcher too.
 
 **2. `lease-client/1` carries every resource.** A member of a lease calls it over the daemon's socket as JSON lines, or from a shell as `lease api <method> '<json>'`. Every method is idempotent by `name`, so a launcher that reruns after a crash, a shed or a degraded service converges instead of duplicating.
 
@@ -594,23 +603,27 @@ Each call is journaled into `Lease.Added` before its effect (I1), so the invaria
 
 **Versioning.** `lease-client/1` is a major. New methods are additive and listed by `hello`; a client that needs one the daemon lacks fails closed with `contract`. A breaking change is `lease-client/2`, shipped with both sandboxes' change in one wave.
 
-**The seam inside eve, two adapters.** eve keeps one resource interface (ports, processes, Postgres and the seed store) with two implementations:
+**The seam inside eve, two supported adapters.** eve keeps one resource interface (ports, processes, Postgres and the seed store) with two implementations:
 
 | Adapter | Chosen when | Ports | Processes | Postgres, seed store | Coordination |
 |---|---|---|---|---|---|
 | `lease` | the caller is a member of a lease (`hello` answers) and passes no `--instance` | `port` | `spawn`, `release` | `need` of a `pg` with a seed `template` | none; `lease` decides |
 | `self` | every other case: the Academy, the practice host, the fixer, a lease-less laptop, `--instance N` | today's allocator under its lock | today's `spawnService` | today's `startPostgres`, `seedCache` | today's slots, memory guard and registry |
 
-The `self` adapter is today's code moved as is in stage 1, which production needs anyway (lane D, fact 1). An agent caller outside any lease (`T3CODE_THREAD_ID` set) is refused by eve with `next: lease get sandbox`, so on an agent machine `lease` is the only arbiter. `academy up` inside a grant passes `--instance 0`, so on agent machines it runs production's mechanism inside the grant, contained like any launcher's daemons; the practice host never learns `lease` exists. Inside a lease, eve refuses `academy up --launchd`: lease's units already survive a T3 restart, and launchd's heal job would bring killed processes back after a shed or delete. gtm has the same seam; its `self` adapter is its current mechanism (§11, decision 5).
+The `self` adapter is today's code moved as is in unit E2, which production needs anyway (lane D, fact 1). An agent caller (`T3CODE_THREAD_ID` set) outside any lease, on a machine where `lease` is installed (`~/.lease/d.sock` exists), is refused by eve whatever its flags, with `next: lease get sandbox`. So on an agent machine `lease` is the only arbiter, and on a lease-less laptop the same caller runs `self`. `academy up` inside a grant passes `--instance 0`, so on agent machines it runs production's mechanism inside the grant, contained like any launcher's daemons; the practice host never learns `lease` exists. Inside a lease, eve refuses `academy up --launchd`: lease's units already survive a T3 restart, and launchd's heal job would bring killed processes back after a shed or delete.
+
+**Both eve paths are official.** Neither is a fallback or a legacy leftover. eve's `docs/operations/local-sandbox.md` documents each: when it is chosen, what it owns, how to run it. Every eve change to `apps/server/scripts/sandbox/` or `scripts/fixer/` runs `self`'s own tests, the parity harness and the fixer bench at base and candidate (unit E1). A change that touches the `lease` adapter also runs that adapter's real-OS check on one agent machine (unit E3).
+
+**gtm has no seam.** Its sandbox is agent-only (Edo's ruling), so its `lease` adapter is its only resource code. Outside a lease gtm's `up` refuses with `next: lease get sandbox`.
 
 **What is state, not coordination, stays.** `resume.ts` is eve's stop and resume state: the `stopped.json` marker its `stop` writes and its `up` reads (E5), `seeded.json`, and `ports.json`, which keeps ports stable across resume (E3). `strayInstalls.ts` guards the checkout against a stray pnpm install (the 24 Nov incident). Both run under both adapters; under `lease`, `port` makes `ports.json` redundant, so it is read only by `self`.
 
-**What each repo deletes and keeps.** eve's line counts are measured file sizes (lane D); gtm's split is inferred from file names.
+**What each repo deletes and keeps.** eve's line counts are measured file sizes (lane D); gtm's split is inferred from its file headers at `origin/main`.
 
-| Repo | Deletes, in stage 3 | Keeps |
+| Repo | Deletes | Keeps |
 |---|---|---|
-| eve, `apps/server/scripts/sandbox/` | Agent-only coordination, each only once the parity harness and the fixer bench show it inert in `self`: `owner.ts`, `inventory.ts`, `checkoutDrift.ts` (`lease`'s `serves` warning replaces it) and their `cli.ts` callers (`autoInstance`, `ownedByThisThread`, `leastRecentlyUsedOfMine`). A file the harness shows acting stays in `self` | App knowledge: services' argv, env and probes, the fakes, the egress sink, seeds, scenarios, `dateShift`, the app verbs. State: `resume.ts`, `strayInstalls.ts`. The `self` adapter: `lock.ts`, `processes.ts`, `services.ts`'s ports and spawn specs, `state.ts`, `postgres.ts`, `seedCache.ts`, `startSlots.ts`, `memory.ts`. The new `lease` adapter (≈200 lines, guess) |
-| gtm, `apps/server/src/bin/sandbox/` | `owner.ts`, `inventory.ts`, the checkout-hash roots in `paths.ts` | Sign-in and `workos-credentials.ts` (port 5173 is a fixed recipe port), `act`, `chat`, `interpret`, `observe`, `plan`, `checkpoint`, `snapshot`, `words`, the fakes in `src/sandbox/`, its mechanism as `self`, and the new `lease` adapter; its seed cache becomes a `need` template under `lease` |
+| eve, `apps/server/scripts/sandbox/` | Nothing. `self` stays whole, its agent coordination included (`owner.ts`, `inventory.ts`, `checkoutDrift.ts`), since an agent on a lease-less laptop still runs it | App knowledge: services' argv, env and probes, the fakes, the egress sink, seeds, scenarios, `dateShift`, the app verbs. State: `resume.ts`, `strayInstalls.ts`. The `self` adapter: `lock.ts`, `processes.ts`, `services.ts`'s ports and spawn specs, `state.ts`, `postgres.ts`, `seedCache.ts`, `startSlots.ts`, `memory.ts`, `owner.ts`, `inventory.ts`, `checkoutDrift.ts`. The new `lease` adapter (≈200 lines, guess) |
+| gtm, `apps/server/src/bin/sandbox/` | Its whole mechanism, in unit G1: `lock.ts`, `owner.ts`, `inventory.ts`, `seed-cache.ts` (a `need` template replaces it), `host.ts`'s process and port discovery, the checkout-hash roots in `paths.ts`, `act.ts`'s port, spawn and cluster effects, and the tests that pin them (`act-contracts`, the kill contracts) | Sign-in and `workos-credentials.ts` (port 5173 is a fixed recipe port), `act`'s app effects, `chat`, `interpret`, `observe`, `plan`'s app verdicts, `checkpoint`, `snapshot`, `words`, `cluster-recipe.ts` and `migrations.ts` as the template's inputs, the fakes in `src/sandbox/`, and the new `lease` adapter |
 
 ---
 
@@ -618,7 +631,7 @@ The `self` adapter is today's code moved as is in stage 1, which production need
 
 ```go
 type Platform interface {
-	Spawn(l Key, step string, s SpawnSpec) (ProcHandle, error)   // in the step's unit, TMPDIR set before exec; stdio may be passed fds
+	Spawn(l Key, step string, s SpawnSpec) (ProcHandle, error)   // in the step's unit, TMPDIR set and [spawn] drop_env removed before exec; stdio may be passed fds
 	Members(l Key) ([]ProcHandle, error)                          // every live process of the lease
 	MemberOf(pid int) (Mark, ProcHandle, bool)                    // for why, owns, I8, call cleanup and client auth
 	Kill(l Key, step string, sig Signal, grace time.Duration) error // step "" = the whole lease
@@ -646,12 +659,12 @@ Every stamp a scan finds is remembered until that process exits, and journaled a
 |---|---|---|
 | Spawn | `fork`, `setsid`, `exec`, `TMPDIR` set; stamp from `proc_pidinfo` | `lease shim` blocks on a pipe, D-Bus `StartTransientUnit` makes `lease-<key>-<step>.scope` in `lease-<key>.slice` with `PIDs=[shim]`, then the shim `execve`s: in its scope before its first instruction |
 | Members | stamps, `TMPDIR` carriers (`KERN_PROCARGS2`), closure | the slice's `cgroup.procs`, `TMPDIR` carriers anywhere (`/proc/*/environ`), closure |
-| Kill | each member by verified stamp: `sig`, grace, `SIGKILL`, until none is left | `cgroup.kill` after `sig` and grace on the slice or scope (unprivileged, E2), then verified signals for carriers outside, such as a launcher's own `systemd-run` scopes |
+| Kill | each member by verified stamp: `sig`, grace, `SIGKILL`, until none is left | `cgroup.kill` after `sig` and grace on the slice or scope (unprivileged, E2), then verified signals for carriers outside, such as a launcher's own `systemd-run` scopes. At delete, stop `lease-<key>.slice`, which otherwise stays active while empty (P5) |
 | Watch | `kqueue NOTE_EXIT`, rescan when the leader exits | pidfd; `cgroup.events`; `memory.events` `oom_kill` |
-| ListenerOf | each given process's fds (`PROC_PIDLISTFDS`), then `proc_pidfdinfo` on its sockets | each given process's socket inodes (`/proc/<pid>/fd`), matched in `/proc/net/tcp{,6}` |
+| ListenerOf | each given process's fds (`PROC_PIDLISTFDS`), then `proc_pidfdinfo` on its sockets | each given process's socket inodes (`/proc/<pid>/fd`), matched against one `NETLINK_SOCK_DIAG` dump per family filtered to `TCP_LISTEN` (P1: `/proc/net/tcp` grows with the machine's rows and crossed 2 ms at about 5,000) |
 | Clone | `clonefile(2)`: `cow` | plain copy (ext4 has no reflink on OVH, measured) |
 
-The Linux backend needs a systemd user manager, which both agent machines have.
+The Linux backend needs a systemd user manager, which OVH has. `lease setup` writes the activation units with the settings P5 needs: on the Mac a LaunchAgent with `Sockets`, `ThrottleInterval` 1, `AbandonProcessGroup` and no `KeepAlive`; on Linux `lease.socket` with `TriggerLimitIntervalSec=0` and `lease.service` with `StartLimitIntervalSec=0`. With the defaults, the Mac relaunch waits 10 s and the Linux socket fails after five quick idle exits until someone runs `reset-failed`.
 
 **Why a scope per step on Linux.** A scope has no main process. A launcher such as `pnpm -s sandbox up` exits 0, and the daemons it started stay in its scope (2/2, E2). A oneshot service without `RemainAfterExit` kills them at once; with it, it reads `active (exited)` after `cgroup.kill`, a state that lies. A dash in a slice name means nesting, so `lease-q8rt5.slice` is a child of `lease.slice` by name alone.
 
@@ -669,13 +682,13 @@ Each file in `recipes/` parses with `tomllib`. Line counts are `wc -l`, then con
 
 | Recipe | Lines | What it shows |
 |---|---|---|
-| `eve.lease.toml` | 51 / 37 | Stage-2 shape: `sandbox` and `practice` launch eve's CLI inside a granted state home (`leaves = true`, a JSON or file `output` for exports, a graceful `stop` that keeps eve's resume marker); `test-db` and `comments-db` are packaged PostgreSQL 17 clusters, the second with pgvector. In stage 3 the `sandbox` step drops `--instance 1`, which selects eve's `lease` adapter. CI runs 16; aligning it is a later eve cleanup (Edo's ruling) |
-| `gtm.lease.toml` | 43 / 33 | `sandbox` with exports from gtm's JSON; `workos` claims port 5173 exclusively, since WorkOS redirects only there, and probes it so I8 checks its listener; `gate-db` on CI's PostgreSQL 18, which the Mac's Homebrew has and OVH answers `unsatisfiable` for, until `lease setup pg 18` |
+| `eve.lease.toml` | 55 / 39 | The shape before unit E3: `sandbox` and `practice` launch eve's CLI inside a granted state home (`leaves = true`, `converges = false`, a JSON or file `output` for exports, a graceful `stop` that keeps eve's resume marker); `test-db` and `comments-db` are packaged PostgreSQL 17 clusters, the second with pgvector. Unit E3 lands it in eve without `--instance 1`, which selects eve's `lease` adapter. CI runs 16; aligning it is a later eve cleanup (Edo's ruling) |
+| `gtm.lease.toml` | 45 / 33 | gtm's final shape: `sandbox` with exports from gtm's JSON; `workos` claims port 5173 exclusively, since WorkOS redirects only there, and probes it so I8 checks its listener; `gate-db` on CI's PostgreSQL 18, which the Mac's Homebrew has and OVH answers `unsatisfiable` for, until `lease setup pg 18` |
 | `pronta.lease.toml` | 31 / 23 | `db` with a migrated template keyed by `drizzle/**`; `dev` on a granted port; `s3`, MinIO as a `container` with its data in the lease and the bucket made by `curl --aws-sigv4` (not run here). Zero pronta changes |
 | `rails.lease.toml` | 29 / 23 | A stack nobody designed for: a `db:prepare` template, Redis as a `proc`, puma with `-P ${dir.scratch}/server.pid` so leases in one checkout do not collide, Sidekiq |
 
 - **eve:** `lease get sandbox --pg --api --seed`; `lease run sandbox name=sandbox -- pnpm playwright test e2e/findings` on that same lease; `lease run test-db -- node --test packages/database/src/queries/user-connections.test.ts` on a cluster of its own, even with another such run in the same thread. Its Postgres socket path is 28 + 67 = 95 bytes, under the 100 checked (computed). `WEB` and `SERVER` come from eve's JSON, and I8 checks both before `READY`.
-- **gtm:** five verifiers in one checkout each get their own sandbox root, ending gtm's one-sandbox-per-checkout serialisation (F8). `socket_tail = 40` is a guess. In stage 2 gtm's seed cache sits outside the lease folder, shared by every lease through one inert line; that is an accepted exception to rule 1 (gtm's cache is already shared by its sandboxes today), and stage 3 replaces it with a `need` template.
+- **gtm:** five verifiers in one checkout each get their own sandbox root, ending gtm's one-sandbox-per-checkout serialisation (F8). `socket_tail = 40` is a guess. gtm's seed cache is a `need` template its `up` asks for (unit G1), so nothing a gtm lease uses lives outside its folder.
 - **pronta:** `lease run db --ports E2E_PORT -- pnpm e2e` gets its own port and `TMPDIR`, which isolates `os.tmpdir()/pronta-e2e-storage`. `S3_ENDPOINT` comes from `addr.api`, right even when the Mac falls back to the container's IP.
 - **Rails:** `lease run db -- sh -c 'DATABASE_URL=$TEST_DATABASE_URL bin/rails test'`. A Django and Celery stack has the same shape.
 
@@ -686,7 +699,7 @@ Each file in `recipes/` parses with `tomllib`. Line counts are `wc -l`, then con
 | Class | Mechanism | Left unprevented |
 |---|---|---|
 | F1 kills of another's processes | No name or port is a kill target (I3). `lease why` answers whose a thing is. The kill guard refuses raw kills of another owner's leased process. A cluster per lease and per call, so tests cannot drop another's databases. Shared daemons are skipped by membership | Raw kills of processes no lease owns |
-| F2 lifetime tied to the shell, harness or T3 | Long-lived processes run in lease's own units, outside every agent tree. Owner liveness is a durable record, so a usage-limit pause or a T3 restart is Active. A daemon restart ends no call | Whether a T3 restart on the Mac reaches a LaunchAgent's children (P5) |
+| F2 lifetime tied to the shell, harness or T3 | Long-lived processes run in lease's own units, outside every agent tree. Owner liveness is a durable record, so a usage-limit pause or a T3 restart is Active. A daemon restart ends no call. T3's kills, emulated from its code, left lease's processes alone 3/3 per OS (P5) | A genuine T3 restart is still unrun; unit L9 runs it |
 | F3 orphans and leaks | Every leased thing has an owner whose end sheds and then deletes it (L1), re-read in batches while the daemon runs. `lease run` and `exec` stop their call's leftovers, including a timed-out test's Chrome. Postgres IPC is recorded and reclaimed | Processes started by hand |
 | F4 port collisions, wrong server | Band ports, unique (I7); a shed lease's ports are unbound, so connections are refused at once. Every probed port and exported URL checked at `READY` and on reuse (I8). The `serves` warning | A URL an agent kept from before a port moved; a fresh `get` is always checked |
 | F5 shared Docker VM stop, context switch, resize | No shared VM: each Mac container is its own VM, sized by its request. No driver touches the Docker context | Raw `colima` or `docker context use` |
@@ -694,37 +707,36 @@ Each file in `recipes/` parses with `tomllib`. Line counts are `wc -l`, then con
 | F7 wrong Postgres version or setup | `major` required; package binaries; extensions checked; I9; exact `max_connections`; short sockets; migrations as a keyed template | CI's 16 against 17 until eve's CI moves |
 | F8 app stack identity and isolation | A state home per lease; holds for other owners; `--for root` | A `--for root` lease after its creator's worktree is removed |
 | F9 overload | One opt-in quiet grant, admission per call tree, `LOAD=` on every result | Outside load; lane A rules out gating on it |
-| F10 disk leaks | Per-call and per-lease `TMPDIR` removed at end or shed; homes at delete; templates capped at three per family; `--platform` (33.8 against 5.3 GiB) | Tool caches and Playwright outputs (out of scope); shed leases of settled threads until archived (decision 4) |
-| F11 slow cold starts after cleanup | Dormant owners shed and keep data; eve's graceful `stop` keeps its resume marker, before a shed and before a restart; new databases are clones | A cold start after a real delete, by design |
+| F10 disk leaks | Per-call and per-lease `TMPDIR` removed at end or shed; homes at delete; templates capped at three per family; `--platform` (33.8 against 5.3 GiB) | Tool caches and Playwright outputs (out of scope) |
+| F11 slow cold starts after cleanup | A shed keeps data until the delete confirm; eve's graceful `stop` keeps its resume marker, before a shed and before a restart; new databases are clones | A cold start after a real delete, by design, including a settled thread reopened after its leases were deleted (Edo's ruling) |
 | F12 cleanup of something in use | Holds keep a lease for every user; `stop` and `rm` refused while held; a `get` during teardown resumes; no input rerun under another user | Playwright's browser GC setting |
 
 ---
 
 ## 9. Delivery
 
-### 9.1 The staged path
+### 9.1 Order
 
-Each stage ends in a check, and nothing in a later stage starts before it passes. Separation and its proof come before any deletion; deletion comes last.
+§14 is the build plan: the units, the check that ends each, and the repo each lands in. Four rules order it:
 
-| Stage | What lands | Check |
-|---|---|---|
-| **1. Production's parity harness, and eve's mechanism behind one seam, behaviour unchanged** (eve, amoreg-academy) | Lane D's parity harness for the Academy, kept as a rerunnable script, and the fixer bench on a locally built box. Then eve's resource code (ports, locks, registry, spawning, Postgres, seed store, slots, memory guard, `resume.ts`'s ports) moves as is behind one interface with a single adapter, `self`. Nothing is deleted, no flag changes, and the academy↔eve contract (lane D §1.1) stays byte for byte. It rides a normal Academy pin bump | The harness at pin against pin first: three runs, to measure its own spread; request outcomes that differ between pin runs are fixed in the harness before any candidate. Then pin against candidate, three runs per arm: identical request outcomes and lifecycle sequences (cold start, warm restart, `kill -9` heal, SIGTERM leaves nothing, idle copy close, `/end`, pool hours, `academy down` then `up` resumes instance 0 with its data), resources within the pin's spread. The fixer bench (`bench.sh` with `summarise.py`: cold and cached `up`, `two-up-idle`, one repro plan, plus `status`, `world`, `doctor`, `stop` and resume) three runs at base and candidate: equal. eve's suite green |
-| **2. `lease` v1 on agent machines** (lease repo; may be built alongside stage 1, since it changes no eve code) | U0: the proofs before building (§11). U1: core, DST, journal, ports, CLI. U2: the macOS and Linux backends, socket activation, idle exit, the shim. U3: `pg`, `container`, templates. U4: `lease-t3` in shadow mode, then acting with the kill guard and the skill. eve's and gtm's `lease.toml` in the launcher shape: their CLIs run unchanged inside a grant, on their own mechanism (eve's with `--instance 1`). The logbook moves onto `lease` (`lease get <recipe> --for root`), deleting its own environment pipeline and kill guard | DST 10,000 seeds green. Real-OS suite on both machines: the daemon `SIGKILL`ed at every fault point, including during a `lease run` and an `exec`, with leases and calls adopted and no command killed; a CLI killed mid-`exec` leaves no process of its call; a step from an agent scope survives that scope's stop; a shed port refuses at once; `lease rm` of a cluster leaves no IPC id (`ipcs`); a degraded eve and gtm lease recovers by a launcher rerun with its data; zero processes with nothing leased; ready `get` p50 ≤ 10 ms, p99 ≤ 20 ms on eve's sandbox; E4 rerun on OVH's NVMe; template clones timed on APFS and ext4. `lease-t3` replay of `release.log`: zero Ended answers for open or settled threads. eve's suite green; the fixer bench unchanged at base and candidate, since the fixer runs dev's head |
-| **3. eve and gtm take every resource from `lease` on agent machines** (needs 1 and 2) | eve's `lease` adapter (§5.4), selected inside a lease with no `--instance`; the refusal of an agent caller outside a lease; the refusal of `--launchd` inside one; then the deletion of agent-only coordination that the harness and bench show inert (§5.4). eve's recipe drops `--instance 1`. gtm: the same seam and deletions, and its seed cache becomes a `need` template | The stage-1 harness at pin against candidate and the fixer bench, as in stage 1: equal. Both suites green. On both machines, under `lease`: eve's and gtm's sandboxes start, shed and resume with their threads and sign-ins kept; a killed service degrades the lease and the next `get` restores it without a clean start; `restart web` keeps its port; a grep of each repo's `lease` adapter finds no port probing, locking, spawning or cluster code |
+- **Proof before change.** eve's parity harness and fixer bench exist, and measure their own spread, before any eve code moves.
+- **Separation before use.** eve's mechanism moves behind its seam, unchanged, before eve takes anything from `lease`.
+- **`lease` proven before any repo depends on it.** eve's and gtm's client units start once the CLI unit passes its real-OS suite on both machines.
+- **gtm migrates and deletes in one unit.** gtm's sandbox has no user but agents, so its client lands with the deletion of its own mechanism, and no second path survives.
 
-`lease doctor --strays` reports hand-made clusters, Colima profiles, containers, SysV ids no lease recorded, and launchd jobs whose environment names a lease folder, once; removal waits for Edo. `docs/final-cleanup.md` runs after stage 3.
+`lease doctor --strays` reports hand-made clusters, Colima profiles, containers, SysV ids no lease recorded, and launchd jobs whose environment names a lease folder, once; removal waits for Edo. `docs/final-cleanup.md` runs last, as unit C1.
 
 ### 9.2 Production: behaviour unchanged
 
-Production runs eve's sandbox mechanism today. The practice host calls `allocatePorts`, `spawnService`, `startPostgres` and `seedStoreFor` (about 1.8k lines), and `academy up` also runs the dev sandbox's `up` on instance 0, plus instance 98 on a seed-cache miss (about 3.9k lines, the host's set a subset; lane D, measured). Stage 1 moves exactly that code behind eve's seam as the `self` adapter, moved rather than rewritten, so Railway, the academy-dev droplet and Edo's review stack run the same instructions at the same cost. That is the only stage that changes code the Academy runs for its behaviour, and the harness proves it unchanged before its pin bump. Stage 3 deletes only agent-only code from `self`, and only what the harness shows inert there; anything it shows acting stays. There is one mechanism in eve, not two: `self` serves production, the fixer and lease-less laptops, and `lease` serves agent machines.
+Production runs eve's sandbox mechanism today. The practice host calls `allocatePorts`, `spawnService`, `startPostgres` and `seedStoreFor` (about 1.8k lines), and `academy up` also runs the dev sandbox's `up` on instance 0, plus instance 98 on a seed-cache miss (about 3.9k lines, the host's set a subset; lane D, measured). Unit E2 moves exactly that code behind eve's seam as the `self` adapter, moved rather than rewritten, so Railway, the academy-dev droplet and Edo's review stack run the same instructions at the same cost. E2 is the only unit that changes code the Academy runs, and E1's harness proves it unchanged; the Academy takes it through its own pin bump, which is the Academy's change, not a unit here. eve's mechanism lives in one place: `self` serves production, the fixer and lease-less laptops, and the `lease` adapter serves agent machines.
 
 Production gains such as no instance 0 or fixed container ports are optional, proven separately by the same harness, and owned by the Academy thread, not this design.
 
-**`lease` in production: rejected for now.** It would put a developer tool, built for agents, inside a production container. Railway containers have no systemd, so it would need another platform backend, and an owner source for learner sessions, widening `lease` from agents to any program holding resources for anyone. A `lease` bug would become a production incident debugged inside a container. None of that reduces cost or problems for production today, which is Edo's bar.
+**`lease` never runs in production (Edo's ruling).** It would put a developer tool, built for agents, inside a production container. Railway containers have no systemd, so it would need another platform backend, and an owner source for learner sessions, widening `lease` from agents to any program holding resources for anyone. None of that reduces cost or problems for production.
 
-### 9.3 The cloud fixer: it keeps eve's standalone path
+### 9.3 The cloud fixer: eve's standalone path
 
-Edo approved `lease` on the fixer only once proven, and only as a clean, orthodox change. It is not one, for five reasons read in eve's `scripts/fixer/box/` at `origin/dev` (measured):
+The fixer never runs `lease` (Edo's ruling). Five facts read in eve's `scripts/fixer/box/` at `origin/dev` show the ruling costs nothing (measured):
 
 1. **Its network jail.** The gate and the named tests run as `fixer-tests` in a network namespace of their own with only loopback (`isolated`, `unshare --net`; `verify.ts`'s runner). `lease` runs long-lived services in its own units, outside the caller's tree and so outside that namespace: a jailed test could not reach a leased Postgres over TCP. A namespace-aware spawn is a feature no agent machine needs.
 2. **No systemd and no socket activation.** The box is `node:24-bookworm` with `tini` as PID 1. It would need a third backend (the Mac's `setsid`, stamps and closure on `/proc`) and a `lease daemon` that `run.sh` starts per user, closing fd 3 so Railway's exec returns.
@@ -732,52 +744,48 @@ Edo approved `lease` on the fixer only once proven, and only as a clean, orthodo
 4. **Two generations.** The box's scripts come from main's sha and drive dev's head on a request run, while an incident run uses main's sandbox, which has no `lease.toml`. `sandbox.sh` would carry both paths: a compatibility shim.
 5. **Nothing to gain.** Each box lives for one run and is destroyed; `run.sh` already kills each user's processes (`pkill -KILL -u`) and wipes the sandbox's files between passes (`fresh_sandbox`). No failure `lease` prevents is open there.
 
-**The minimal standalone path.** The fixer keeps running `pnpm -s sandbox up --pg --api --findings-next --seed --instance 1`, which selects eve's `self` adapter, unchanged: no change to the box, its scripts or its users. Its bench runs at base and candidate before every eve merge in stages 1 and 3, because it is unpinned.
+**The minimal standalone path.** The fixer keeps running `pnpm -s sandbox up --pg --api --findings-next --seed --instance 1`, which selects eve's `self` adapter, unchanged: no change to the box, its scripts or its users. Its bench runs at base and candidate on every eve change to the sandbox, because the fixer is unpinned (§5.4).
 
-**What it means for the full handover.** The handover is complete where `lease` runs: on agent machines eve's and gtm's sandboxes make no resource decision. eve's own mechanism is not deleted, because production needs it anyway and the fixer is a second lease-less user of it; it shrinks by the agent-only coordination and lives in one place, behind one seam. A teammate's laptop rides the same `self` path, so no human ever needs `lease` (finding 16). Reopen the fixer question only if the box drops its network jail or `lease` gains a reason of its own to spawn into a caller's namespace, and then with a bench that shows a gain.
+**What it means for the full handover.** The handover is complete where `lease` runs: on agent machines eve's and gtm's sandboxes make no resource decision. eve's own mechanism stays whole, because production needs it and the fixer and lease-less laptops are its other users; it lives in one place, behind one seam. A teammate's laptop rides the same `self` path, so no human ever needs `lease` (finding 16).
 
 ---
 
 ## 10. Size
 
-Estimates (guess), Go, excluding tests: core reducer 1,150; recipe, plan and hooks 550; world (executor, redo log, ports, owner batches, templates, idle exit, client API, call re-attach) 1,300; platforms 520 (macOS) and 480 (Linux); CLI and server 850. **Core total ≈ 4,850.** Kinds and drivers: `pg` 500, `container` 800. `lease-t3` 900, in its own repo. DST harness 1,900. In eve: the seam is a move; the `lease` adapter ≈200 lines.
+Estimates (guess), Go, excluding tests: core reducer 1,150; recipe, plan and hooks 550; world (executor, redo log, ports, owner batches, templates, idle exit, client API, call re-attach) 1,300; platforms 520 (macOS) and 480 (Linux); CLI and server 850. **Core total ≈ 4,850.** Kinds and drivers: `pg` 500, `container` 800. `lease-t3` 900, in the lease repo as its own binary, outside the core. DST harness 1,900. In eve: the seam is a move; the `lease` adapter ≈200 lines.
 
 Concepts an implementer holds: **lease, owner, hold, call, phase, grade, step, mark, plan, quiet, template**: eleven. An agent holds a lease, its name and eight verbs; a sandbox holds five methods. Against v1's 13 resource kinds, 4 grades, 10 states, 3 slots, router, socket proxy, pins, reclaim, cache API, Swift helper, shared VM lifecycle and legacy mode, this design has 2 kinds, 3 grades, 7 states, 1 slot and no lifecycle timer.
 
 ---
 
-## 11. Proofs before building, risks and decisions
+## 11. Proofs, risks and decisions
 
-**Proofs before building** (U0). Each is a fact a fix depends on, with its test and the result that would change the design.
+**Proofs.** P1 to P5 ran on 30 Nov on the Mac and a local Linux VM (`docs/research/proofs/RESULTS.md`), and their consequences are folded in above. Four legs are still open. Each is now the acceptance check of the unit it belongs to (§14):
 
-| # | Fact | Test | Result that changes the design |
-|---|---|---|---|
-| P1 | The listener check over members' own sockets fits the ready `get` budget | A Go probe of `ListenerOf` over a running eve sandbox lease (about 25 members), 1,000 calls at a load near 4 on the Mac, and on OVH | p50 above 2 ms: I8 runs at `Ready`, at resume and after `Degraded` only, not on every reuse |
-| P2 | Which SysV objects a killed Postgres 17 leaves, and how they tie to its cluster | A packaged cluster on the Mac and a Linux VM: `ipcs -m -s` and `postmaster.pid` before, `SIGKILL` of the postmaster, `ipcs` after; then a fast shutdown by `INT`, with clients connected, timed | Semaphores left that no key in `postmaster.pid` or the data folder's inode ties to the cluster: delete relies on the `INT` stop alone and `lease doctor` reports leftovers. A fast shutdown over 60 s with clients: the grace becomes a recipe parameter |
-| P3 | eve's and gtm's `up` converge on a running root | `up` with one service killed, rerun on the live root, five times each: every service back, threads and sign-ins kept, no other pid changed | Either one kills or wipes: its launcher rerun runs its `stop` hook first (slower, data kept), and the recipe says so with `converges = false` |
-| P4 | The longest legitimate start, for the `ready_within` default | eve's `up --pg --api --findings-next --seed` with a template miss, and gtm's `up --dev`, three runs each on the Mac and OVH | The slowest run times two above 600 s: the default rises to it; above 3600 s, template builds get their own bound |
-| P5 | Socket activation, idle exit and T3 restarts | launchd `Sockets` and `lease.socket` with linger activating the Go binary, idle exit, then a T3 restart on each machine with a lease running | A T3 restart that reaches a LaunchAgent's children, or an activation that fails: stage 2 stops until another start path is designed |
+| Open leg | Unit | Result that changes the design |
+|---|---|---|
+| P1 on OVH: `ListenerOf` with `sock_diag` at OVH's real TCP row count | L4 | p50 above 2 ms: I8 runs at `Ready`, at resume and after `Degraded` only |
+| P4 on OVH: eve's cold start with a seed miss, three runs | E3 | The slowest run times two above 600 s: the default rises to it |
+| A genuine T3 restart on each machine, with leases running | L9 | A leased process killed, or a lease shed: `lease-t3` stays in shadow mode until the cause is fixed |
+| gtm by a run: its convergence and its cold start | G1 | A rerun that restarts or wipes kept stacks: gtm's recipe says `converges = false`. A cold start over 300 s: the default rises |
 
 **Risks.**
 
-1. *A persistent owner-source misread.* The two-step delete stops a misread that lasts one read, not a repeated one. `ended` only for archived or deleted threads, schema pins that answer `unknown`, and a shadow mode with zero Ended answers for live threads before grades act, are the guards.
-2. *Two adapters in eve.* A change to eve's services must work under `self` and under `lease`. The fixer bench and the harness prove `self`; `lease`'s real-OS suite proves the other. A change that skips one can break it.
-3. *Apple `container` is young* (1.0 in June 2026). Localhost publishing failed for about 100 minutes at first, likely until a Local Network prompt was approved (guess); the IP fallback covers it. `npm i` inside a container took 6.4 s against 1.4 s on the shared-VM runtimes (one run, unprofiled). Many containers at once are unmeasured.
+1. *A persistent owner-source misread.* The two-step delete stops a misread that lasts one read, not a repeated one. `ended` only for settled or deleted threads, schema pins that answer `unknown`, and a shadow mode with zero Ended answers for open threads before grades act, are the guards.
+2. *Two adapters in eve.* A change to eve's services must work under `self` and under `lease`. Both are gated on every change to the sandbox: `self` by its tests, the harness and the bench; `lease` by its real-OS check (§5.4).
+3. *Apple `container` is young* (1.0 in June 2026). Localhost publishing failed for about 100 minutes at first, likely until a Local Network prompt was approved (guess); the IP fallback covers it. `npm i` inside a container took 6.4 s against 1.4 s on the shared-VM runtimes (one run, unprofiled).
 4. *macOS membership depends on `TMPDIR` and the closure.* A runtime that scrubs `TMPDIR` and re-parents children into new groups would hide them, and so would an Apple binary born and orphaned between two scans. E1 found none among eve, the practice host, Chromium and Postgres. `lease doctor` reports unmarked processes whose cwd is in a lease folder.
-5. *Separating eve's mechanism is a move of live code.* Stage 1 changes no behaviour by intent, and the harness at pin against candidate is what proves it; the Academy's pin keeps it away from production until then.
+5. *Separating eve's mechanism is a move of live code.* E2 changes no behaviour by intent; E1's harness at pin against candidate proves it, and the Academy's pin keeps it away from production until then.
 6. *T3's state database is private.* `lease-t3` answers Unknown on a schema it does not pin, which keeps everything but stops shedding until updated.
 7. *Unbounded `lease.slice` memory on OVH.* The read-only OOM analysis decides it.
-8. *eve's `--inspector-docker` assumes Colima.* `docs/final-cleanup.md` removes Colima; that flag then needs a Docker engine of its own, outside `lease`.
+8. *Colima's removal.* eve's `--inspector-docker` assumes Colima, and lane D ran the parity harness under it. E1 runs the harness and the fixer bench on OVH's native Docker, which is amd64 with cgroup v2 like Railway, and `docs/final-cleanup.md` checks that `--inspector-docker` has another engine before Colima goes.
 
-**Still unmeasured:** fsync on OVH's NVMe; a template clone on ext4, and on APFS below E6's 321 MB; Apple `container` under many parallel containers; the owner batch's read time on T3's database (off every command's path either way).
+What else is unmeasured sits in its unit's check: fsync on OVH's NVMe (L2), template clones on ext4 and on APFS below 321 MB (L5), many Apple containers at once (L6), and the owner batch's read time on T3's database (L7).
 
 **Edo's decisions**, each with my default:
 
 1. On OVH, a static `MemoryMax` on `lease.slice` after the OOM analysis? Default: no line unless stack services exceed 4 GiB in most machine-wide OOMs.
 2. The Mac's default container size when a request names none (Apple's own is 4 CPUs and 1 GiB, which undersizes a browser). Default: 4 CPUs and 4 GiB (guess).
-3. The cloud fixer stays on eve's `self` path (§9.3). Default: yes, reopened only on the conditions there.
-4. Shed leases of settled threads keep their data until the thread is archived, since a settled thread can reopen. Default: yes; revisit if `lease ls --all` shows their folders growing.
-5. gtm's own mechanism, kept as its `self` adapter for lease-less users, or deleted if only agents use gtm's sandbox? Default: kept, like eve's.
 
 ---
 
@@ -786,10 +794,10 @@ Concepts an implementer holds: **lease, owner, hold, call, phase, grade, step, m
 | Alternative | Why rejected |
 |---|---|
 | **Wrap each runtime through a machine interface (v1)** | Schemas, nonces and a legacy mode, because v1 did not own the state home. Granting the home makes delete a folder removal plus a unit stop |
-| **`lease` in production** | A developer tool inside a production container, another platform backend for no-systemd containers, and a scope widened beyond agents, with no cost or problem it removes there (§9.2) |
-| **`lease` on the cloud fixer, for now** | Its network jail, no systemd, two users with empty environments and two sandbox generations, for no failure left open there (§9.3) |
+| **`lease` in production** | Edo's ruling. A developer tool inside a production container, another platform backend for no-systemd containers, and a scope widened beyond agents, with no cost or problem it removes there (§9.2) |
+| **`lease` on the cloud fixer** | Edo's ruling. Its network jail, no systemd, two users with empty environments and two sandbox generations, for no failure left open there (§9.3) |
 | **A rewritten container-native runtime for the Academy** | A rewrite of every production lifecycle path at once, which lane D rated high risk; moving today's code as is gives the same separation with no behaviour change |
-| **Eve's services as recipe `proc`s (the old stage 4)** | A second description of eve's services beside the one production and the fixer run; the client API gives `lease` the same ownership through eve's own code |
+| **Eve's services as recipe `proc`s (an earlier draft's stage 4)** | A second description of eve's services beside the one production and the fixer run; the client API gives `lease` the same ownership through eve's own code |
 | **Leave the sandboxes' own arbitration beside `lease`** | Two arbiters disagree: eve's slot cap against `lease`'s admission, eve's memory refusal against `lease`'s grants (lane D). On agent machines only the `lease` adapter runs |
 | **Grants patched into eve's allocator (`LEASE_PORT_*`)** | It keeps eve's allocator and adds a second. The `lease` adapter's `port` replaces the allocator there instead |
 | **Port holds while a step is down** | On the Mac a bound, non-listening socket blocks no binder and makes connections hang 2 s (review 1); unbound, they are refused at once |
@@ -797,6 +805,9 @@ Concepts an implementer holds: **lease, owner, hold, call, phase, grade, step, m
 | **A `docker-api` kind and `socktainer` in v1** | No repo uses the Docker API from an agent path (review 1, grep) |
 | **A shared Docker VM on the Mac (Colima, OrbStack)** | Colima idles at 1,145 MiB, never returns memory or disk, and starts in 12.7 s. OrbStack idles at 645 MiB, is a paid GUI app, and edited `~/.zprofile`, `~/.ssh/config` and the CLI plugins on first launch. Either needs a grace timer |
 | **Postgres in containers, or from source** | Edo's ruling. Packages give exact majors with pgvector by absolute path |
+| **Settled threads as dormant, ended only at archive** | Edo's ruling: a thread's resources end when it is settled. He never archives, so those leases would never end |
+| **gtm's mechanism kept as a `self` adapter** | Edo's ruling: gtm's sandbox is agent-only, so a second path would have no user |
+| **`/proc/net/tcp` for the Linux listener check** | It parses the machine's whole table: 4.6 ms p50 at 5,105 rows, up to 29.5 ms at 12,389 (P1) |
 | **A shared Postgres cluster per toolchain** | Faster to clone, but eve's tests drop and create fixed-name databases and roles, settings cannot be exact per lease, and one OOM kill restarts every lease's backends (§5.1) |
 | **An environment variable mark (`LEASE_MARK`), or any variable holding a lease path** | eve's allowlist drops the first (0 of 35, E1); the second claims an agent's own `lease run` command through `PWD` |
 | **A `.service` per step** | Without `RemainAfterExit` it kills a launcher's daemons; with it, its state goes stale after `cgroup.kill` (E2) |
@@ -805,7 +816,7 @@ Concepts an implementer holds: **lease, owner, hold, call, phase, grade, step, m
 | **A kill-only shed, or a restart that kills a launcher's processes** | eve then restarts clean and loses threads, sign-ins and blobs (E5) |
 | **`lease.toml` from a git ref, parsers for old majors** | Clean break (Edo's ruling) |
 | **A token or environment variable for client auth** | Peer credentials plus membership identify a caller exactly, with nothing to leak or forget |
-| **Any lifecycle timer: TTLs, heartbeats, idle detection, a VM grace** | A timer reaps paused agents and approximates what the owner's record states exactly. Bounds on one operation (`ready_within`, `stop_within`, `--max`) are not lifecycle timers |
+| **Any lifecycle timer: TTLs, heartbeats, idle detection, a VM grace** | A timer reaps paused agents and approximates what the owner's record states exactly. Bounds on one operation (`ready_within`, `stop_within`, `--max`) are not lifecycle timers, nor is the Mac daemon's 1 s floor, which launchd's throttle imposes (P5) |
 | **Out-of-process providers; recipes as code; plug-ins that destroy** | The label check must sit where the deletion happens, and teardown must not need the plug-in that made a thing |
 | **Repo code at delete** | Up to 120 s, at whatever commit the checkout is now on |
 | **`lease run` inside lease's units** | The work that ran away (tests, `tsgo`) would leave T3's capped slice |
@@ -822,28 +833,133 @@ Concepts an implementer holds: **lease, owner, hold, call, phase, grade, step, m
 | # | Finding | Fix, or why accepted |
 |---|---|---|
 | 1 | A daemon restart deletes a database a running test uses | Calls are journaled with their CLI's handle; `call:` is Active while that process lives; a lost connection ends nothing and the CLI re-attaches; at the CLI's exit the call's marked processes stop first, then its holds go (§2.3, I12, I13) |
-| 2 | Stage 1 deletes `resume.ts` | `resume.ts` and `strayInstalls.ts` are state and checkout integrity: kept under both adapters. Deletions are re-derived by what each file does, and come last, after the harness (§5.4, §9.1) |
-| 3 | A degraded launcher's restart wipes eve's data | A launcher reruns over its live processes; only a failed rerun stops its leftovers, hook first; every stop runs the hook (rule 3, §2.2, P3) |
+| 2 | Stage 1 deletes `resume.ts` | `resume.ts` and `strayInstalls.ts` are state and checkout integrity: kept under both adapters. eve deletes nothing from `self`, which stays a supported path (§5.4) |
+| 3 | A degraded launcher's restart wipes eve's data | A converging launcher reruns over its live processes; eve's does not converge (P3), so its `stop` hook runs first; every stop runs the hook (rule 3, §2.2) |
 | 4 | An input change restarts a server under another holder's test | Rerun only with no other call or holder live; else serve as is with a `WARN` (I4, §2.2) |
-| 5 | One wrong `ended` refuses new leases forever; reads milliseconds apart | `State.Ended` is gone; only a delete commit is final (I6). The confirm needs a later batch triggered by an outside event. `ended` only for archived or deleted threads; settled is dormant (§2.2, §5.3) |
-| 6 | A start that never readies blocks quiet, waiters and idle exit | `ready_within` on every step, default 600 s, at most 3600 (I16, P4) |
+| 5 | One wrong `ended` refuses new leases forever; reads milliseconds apart | `State.Ended` is gone; only a delete commit is final (I6). The confirm needs a later batch triggered by an outside event. `ended` only for settled or deleted threads, and shadow mode first (§2.2, §5.3) |
+| 6 | A start that never readies blocks quiet, waiters and idle exit | `ready_within` on every step, default 600 s, at most 3600 (I16); P4's slowest start doubled is 247 s |
 | 7 | Leases of ended owners leak while the daemon runs | Owner batches on every CLI connection, hint and transition, off the command path (§5.3, L1) |
 | 8 | Mac port holds block nothing and make connections hang | Holds dropped on both platforms; claims live in the reducer; resume moves a taken port with `WARN` (§6) |
 | 9 | Killing Postgres leaks SysV memory; 32 segments | `INT` before any kill, `lease rm` included; the cluster's IPC ids recorded at ready and reclaimed by verified id (§5.1, P2) |
-| 10 | eve's `--launchd` heal revives killed processes | eve refuses `--launchd` inside a lease; `lease doctor` lists launchd jobs naming a lease folder (§5.4, §9.1) |
+| 10 | eve's `--launchd` heal revives killed processes | eve refuses `--launchd` inside a lease; `lease doctor` lists launchd jobs naming a lease folder (§5.4, §9) |
 | 11 | `lease run <recipe>` shares one cluster between parallel runs | A recipe in `lease run` makes a per-call lease unless `name=` is given (§4.1) |
 | 12 | The client API cannot express eve's verbs or recover after resume | Every method idempotent by name; `hello` lists `added`; restart and park are `release` and `spawn`, so five methods suffice (§5.4) |
 | 13 | `lease exec` commands outlive the call | The exec's tree lives exactly as long as its CLI; stdio by `SCM_RIGHTS`; what must outlive it uses `spawn` (§4.1) |
 | 14 | Stage 2 needs the no-systemd backend §9.2 rejects | The fixer does not run `lease`; it keeps eve's `self` path unchanged (§9.3) |
-| 15 | Stages delete what the Academy runs before the harness exists | Reordered: harness and separation first, `lease` second, deletion last, each proven by harness and bench (§9.1) |
+| 15 | Stages delete what the Academy runs before the harness exists | Reordered: harness and seam first, `lease` alongside, eve's client path last; `self` loses nothing, and gtm, with no production user, deletes its mechanism in the same unit as its client (§14) |
 | 16 | Stage 4 needs teammates to install `lease` | Lease-less machines use `self`; no human needs `lease` (§9.3) |
 | 17 | macOS membership blind spots; closure overrides a call mark | A readable `TMPDIR` always wins; stamps remembered until exit and journaled. A process born and orphaned between scans: accepted (risk 4) |
 | 18 | The mark captures shared daemons | `[members] skip` in machine config; `lease why` shows `skipped` (§6) |
-| 19 | A ready `get` will not fit 10 ms | Members' own sockets only; input hashes cached by stat; p50 ≤ 10, p99 ≤ 20 ms; P1 decides how often I8 runs (§4.3) |
+| 19 | A ready `get` will not fit 10 ms | Members' own sockets only; input hashes cached by stat; p50 ≤ 10, p99 ≤ 20 ms; I8 runs on every reuse, with `sock_diag` on Linux (P1, §6) |
 | 20 | `get <recipe>` during `Deleting` contradicts I7 | The name frees at the delete commit; the new lease gets a fresh key (I7) |
 | 21 | `Shedding{i, Resume}` leaves the stopped step undefined | A step is journaled down the moment its hook returns (§2.2) |
-| 22 | Project names in the platform and recipes | The slice weight is machine config. Recipes only from the git top level: accepted, every repo in scope is one. gtm's shared seed cache: accepted for stage 2, removed in stage 3 (§7) |
+| 22 | Project names in the platform and recipes | The slice weight is machine config. Recipes only from the git top level: accepted, every repo in scope is one. gtm's shared seed cache is gone: unit G1 makes it a `need` template (§7, §14) |
 | 23 | `docker-api` is ahead of its evidence | Dropped with `socktainer`; `--inspector-docker` stays outside `lease` (risk 8) |
 | 24 | Owner identity can be copied | The peer is read by `SO_PEERPIDFD` or `LOCAL_PEERTOKEN`. The rest accepted: owners are one user's cooperating agents, and a stamper miss only lengthens a lease's life |
 | 25 | Replay through a newer reducer differs | The journal is a redo log of resulting states (§3, Storage) |
 | 26 | gtm's fixed port is only a mutex | The `workos` step probes `tcp:workos`, so I8 checks its listener (recipe) |
+
+---
+
+## 14. Build plan
+
+Each unit is one change that lands on its own, leaves its repo working, and ends in the check named. Nothing starts on a unit before what it needs has passed its check. Sizes are guesses in Go or TypeScript lines, tests excluded unless named. In the Amoreg repos each unit is one commit, and the `pull-request` skill decides how units group into PRs.
+
+| Unit | Repo | Needs | Runs beside |
+|---|---|---|---|
+| L1 core reducer and DST | `edoski/lease` | nothing | E1, E2 |
+| L2 journal and executor | `edoski/lease` | L1 | L6, L7, E1, E2 |
+| L3 macOS platform | `edoski/lease` | L2 | L4, L6, L7 |
+| L4 Linux platform | `edoski/lease` | L2 | L3, L6, L7 |
+| L5 Postgres provider | `edoski/lease` | L3, L4 | L6, L7 |
+| L6 container provider | `edoski/lease` | L1 | L2 to L5, L7 |
+| L7 T3 owner source | `edoski/lease` | L1 | L2 to L6 |
+| L8 CLI and daemon | `edoski/lease` | L2 to L7 | E1, E2 |
+| L9 the skill, grades acting | `edoski/lease` | L8 | E3, G1 |
+| E1 parity harness and fixer bench | `Amoreg-AI/amoreg-eve` | nothing | every L unit |
+| E2 eve's mechanism behind its seam | `Amoreg-AI/amoreg-eve` | E1 | every L unit |
+| E3 eve's `lease` client path | `Amoreg-AI/amoreg-eve` | E2, L8 | L9, G1 |
+| G1 gtm as a pure client, mechanism deleted | `Amoreg-AI/amoreg-gtm` | L8 | L9, E3 |
+| C1 final cleanup | the Mac; ticked in `edoski/lease` | L9, E3, G1 | nothing |
+
+**Parallel lanes.** E1 and E2 run beside all of `lease` from the first day, since they change no behaviour. L3 and L4 run beside each other. L6 and L7 need only L1's types, so they run beside L2 to L5. E3, G1 and L9 run beside each other once L8 passes. The critical path is L1, L2, L3 or L4, L5, L8, then the slowest of L9, E3 and G1, then C1.
+
+### `edoski/lease`
+
+**L1. Core reducer and deterministic simulation.** Needs nothing. Size: 1,700 (reducer 1,150; recipe parsing and plan freezing 550) plus 1,900 of DST.
+- Builds: the `core` package of §2 and §3, pure, with `go-sumtype` over every sealed interface, and the DST with fake platform, drivers, clients and owner sources.
+- Riskiest assumption: seven states, three grades and the epoch express every teardown race with no further state. Killed early by: the DST's schedules for a `get` at every teardown stage and an Ended misread that corrects itself, written before any other fault.
+- Check: 10,000 seeds green; a script that removes each guard of I1 to I16 in turn shows a seed failing for each; `core` imports no I/O package.
+
+**L2. Journal and executor.** Needs L1. Size: 700.
+- Builds: the redo log, `plan.json`, the executor with its fsync before a destructive effect or a new driver object, and L2's reconcile pass.
+- Riskiest assumption: a ready `get` needs no fsync and a destructive effect one, on OVH's NVMe as on APFS. Killed early by: E4's fsync bench rerun on OVH before the replay code.
+- Check: a log cut at every byte replays to its last valid record; the DST over the real executor, with a crash between any two effects, 10,000 seeds green; fsyncs counted per verb: zero for a ready `get`; fsync p50 and p99 recorded on APFS and on OVH.
+
+**L3. macOS platform.** Needs L2. Beside L4. Size: 670 (backend 520, launchd activation and idle exit 150).
+- Builds: §6's ten operations on macOS, the LaunchAgent with `ThrottleInterval` 1, the idle check at activation, the 1 s floor, and adoption after a daemon restart.
+- Riskiest assumption: `TMPDIR` plus the closure finds every member of eve's sandbox when Go spawns it, as E1 found from Python (46/46). Killed early by: porting E1's membership check as the backend's first test, against `ps` and `lsof`.
+- Check: the shared platform conformance suite (marks, membership, verified kill, exit watch, pid reuse, `ListenerOf` against `lsof` with 0 mismatches, `clonefile`); P5's benches, 120/120 calls and a 300-call burst with 0 failures; zero processes after an idle exit; a `SIGKILL`ed daemon leaves its children, adopted at the next call.
+
+**L4. Linux platform.** Needs L2. Beside L3. Size: 690 (backend 480, `sock_diag` 60, units, shim and idle exit 150).
+- Builds: §6's ten operations on Linux, `lease.socket` and `lease.service` with both limits at 0, scopes in `lease-<key>.slice`, and the slice stop at delete.
+- Riskiest assumption, the open leg of P1: `ListenerOf` over `sock_diag` stays under 2 ms p50 at OVH's real TCP row count. Killed early by: running `tools/p1-linux` and `ss -s` on OVH on the unit's first day.
+- Check, on OVH: the conformance suite; `ListenerOf` p50 ≤ 2 ms; 100 rapid and 300 burst activations with 0 failures; a step started from an agent scope survives that scope's stop; no `lease-<key>.slice` left after a delete; T3's kills emulated as in P5, 3/3.
+
+**L5. Postgres provider.** Needs L3 and L4. Beside L6 and L7. Size: 750 (`pg` 500, template store 250).
+- Builds: the `pg` kind of §5.1 with packaged toolchains, the content-keyed template store, the `INT` stop and the IPC reclaim.
+- Riskiest assumption: the ids recorded at ready are exactly this cluster's, with the Mac's semaphore sets at inode+1 to inode+7. Killed early by: two clusters started at once beside a stray one, all `SIGKILL`ed, one deleted: `ipcs` shows only its ids gone.
+- Check, on both machines: `lease get pg major=17 extensions=vector` ready; `major=16` refused as `unsatisfiable`; a `SIGKILL` then delete leaves 0 ids (8 on the Mac, 1 on Linux); one template build per key, waiters served; GC keeps three per family; template clones timed on ext4 and on APFS below 321 MB.
+
+**L6. Container provider.** Needs L1. Beside L2 to L5 and L7. Size: 800.
+- Builds: the `container` kind with the `apple` driver (Mac) and the `docker` driver (Linux).
+- Riskiest assumption: Apple `container` runs many containers at once at their exact sizes and returns memory at removal. Killed early by: eight containers in parallel through the driver on the Mac, on the unit's first day.
+- Check: the driver suite on both engines (create idempotent by mark; destroy rereads the label and spares an unlabelled look-alike; `List`; `Owner` for I8); on the Mac, `container system stop` only when no container at all runs, `builder stop` when builds reach zero, the published-port fallback with its `WARN`, `--platform` on every pull, run and build.
+
+**L7. T3 owner source.** Needs L1. Beside L2 to L6. Size: 900, its own binary, outside the core.
+- Builds: `lease-t3` (§5.3), the stamper and the kill guard hooks, and its installer's two machine-config lines.
+- Riskiest assumption: T3's database records settled, deleted and helper membership durably, at a schema one pin can read. Killed early by: settling, reopening and deleting a throwaway thread on each machine while reading the answers (active, ended, active, ended).
+- Check: a replay of T3's history gives zero Ended answers for open threads; an altered schema answers `unknown`; the owner batch's read time on T3's database measured; the hooks' tests green.
+
+**L8. CLI and daemon.** Needs L2 to L7. Size: 1,450 (CLI and server 850; owner batches, client API, call re-attach and quiet 600).
+- Builds: the eight verbs, `lease-client/1`, `lease setup` and `lease doctor`, with `lease-t3` attached in shadow mode: its answers are journaled, and grades ignore them.
+- Riskiest assumption: a ready `get` of eve's sandbox fits p50 ≤ 10 ms and p99 ≤ 20 ms. Killed early by: wiring the ready `get` end to end first and benching it before any other verb.
+- Check, the real-OS suite on both machines: the daemon `SIGKILL`ed at every fault point, during a `lease run` and an `exec` included, with leases and calls adopted and no command killed; a CLI killed mid-`exec` leaves no process of its call; a shed port refuses at once; eve's and gtm's recipes from `recipes/`, copied into scratch checkouts, start, shed and resume, and a degraded eve lease recovers by `stop` then `up` with its data; `[spawn] drop_env` holds; zero processes with nothing leased; the ready `get` bench.
+
+**L9. The skill, and grades acting.** Needs L8. Beside E3 and G1. Size: the 40-line skill.
+- Builds: the agent skill of §4, the kill guard and stamper enabled, and `lease-t3`'s answers switched from shadow to acting.
+- Riskiest assumption: shadow answers match real thread states under Edo's daily use. Killed early by: shadow mode running from the day L8 lands.
+- Check: a shadow window of seven days (guess) with zero Ended answers for open threads, and every settled thread's leases marked for delete; a genuine T3 restart on each machine with leases running, at a time Edo picks: no leased process killed, no lease shed. These close the last open leg of P5.
+
+### `Amoreg-AI/amoreg-eve`
+
+**E1. Parity harness and fixer bench.** Needs nothing. Beside every `lease` unit. Size: 700 of scripts (guess).
+- Builds: lane D's harness (§4 there) as a rerunnable script, reusing `practice/soakDriver.ts`, `parityMasks.ts` and `parityText.ts`, and a base-against-candidate runner over `scripts/fixer/box/bench.sh` and `summarise.py`. Both run on OVH's native Docker, the Academy image sized to Railway's 24 GB and 8 vCPU. The two-path rule of §5.4 goes into `docs/operations/local-sandbox.md` and eve's PR rules.
+- Riskiest assumption: pin against pin gives identical request outcomes, so the harness can see a change. Killed early by: running pin against pin, three runs, before any candidate exists.
+- Check: pin against pin, three runs: identical outcomes and lifecycle sequences, resource spread recorded; the bench at base against base, three runs: equal.
+
+**E2. eve's mechanism behind its seam, unchanged.** Needs E1. Beside every `lease` unit. Size: a move of about 3.9k lines, plus about 150 for the interface.
+- Builds: eve's ports, locks, registry, spawning, Postgres, seed store, slots, memory guard and `resume.ts`'s ports behind one interface with one adapter, `self`. No flag changes; nothing is deleted.
+- Riskiest assumption: a move changes no behaviour, process groups, lock timing and import side effects included. Killed early by: moving the port allocator first and running one harness pair on it.
+- Check: the harness at pin against candidate, three runs per arm: identical outcomes and lifecycle sequences, resources within the pin's spread; the bench equal at base and candidate; the academy↔eve contract (lane D §1.1) unchanged byte for byte; eve's suite green.
+
+**E3. eve's `lease` client path.** Needs E2 and L8. Beside L9 and G1. Size: 300 (the adapter about 200, selection and refusals about 100), plus `lease.toml`.
+- Builds: the `lease` adapter (§5.4); its selection inside a lease with no `--instance`; the refusals of an agent caller outside a lease where `lease` is installed and of `--launchd` inside one; eve's `lease.toml` at the repo root, `converges = false`, without `--instance 1`.
+- Riskiest assumption: eve's services run as before when `lease` spawns them with an environment built from nothing plus what eve passes. Killed early by: spawning each of eve's nine services through `lease api spawn` with the env of its spawn spec and comparing health with `self`, before the adapter exists.
+- Check, on both machines under `lease`: the sandbox starts, sheds and resumes with its threads and sign-ins; a killed service degrades the lease and the next `get` restores it with its data; `restart web` keeps its port; the adapter holds no port probing, locking, spawning or cluster code (grep); the harness and the bench equal at base and candidate, since `self` is untouched. The open leg of P4, on OVH: three cold starts with a seed miss, the slowest times two under 600 s.
+
+### `Amoreg-AI/amoreg-gtm`
+
+**G1. gtm as a pure client, its mechanism deleted.** Needs L8. Beside L9 and E3. Size: 300 added; about 1.2k deleted, plus their tests (guess from file sizes).
+- Builds: gtm's `lease` adapter (`port`, `spawn`, `need` with the seed template), the refusal outside a lease, `lease.toml` as in `recipes/gtm.lease.toml`, and in the same commit the deletions of §5.4.
+- Riskiest assumption: gtm's `up`, rebuilt on idempotent `spawn` and `need`, still converges, and its app verbs need nothing the deleted mechanism held. Killed early by: the open leg of P3, run first: today's gtm inside a grant, one stack killed, `up` rerun, other pids and data checked; then the server stack alone ported to `spawn` and the same run repeated.
+- Check: gtm's suite green, `integration/sandbox` included (it uses `src/sandbox/`, which stays); under `lease` on both machines, five verifiers in one checkout get five sandboxes; a killed stack degrades the lease and the next `get` restores it with its data and the other stacks' pids; `workos` holds 5173 alone; a second lease hits the seed template. The open leg of P4: three cold `up --dev` starts with a template miss, the slowest times two under 600 s.
+
+### The machine
+
+**C1. Final cleanup.** Needs L9, E3 and G1. Size: one session on the Mac.
+- Builds: the checklist in `docs/final-cleanup.md`, ticked in `edoski/lease` as each item is done.
+- Riskiest assumption: nothing still depends on Colima, Lima or the Colima Docker context. Killed early by: `lease doctor --strays` plus a grep of every repo under `~/dev` and of `~/.claude/skills` for `colima`, `lima` and `docker context`, before anything is removed.
+- Check: the checklist's last item: no VM running, no leftover disks, and `lease` on Apple `container` working.
+
+Out of this plan: moving the logbook skill onto `lease` (`lease get <recipe> --for root`), a change to `~/.claude/skills/logbook` once L9 is live.
