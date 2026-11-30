@@ -16,3 +16,4 @@ Binding rulings from Edo (30 Nov 2026):
 - **Go,** one static binary, for macOS and Linux.
 - **System-agnostic core, native engines underneath.** Linux containers come from Apple `container` on macOS (one small VM per container, nothing idle) and from native Docker on Linux, behind one agent-facing kind. Measured basis: `docs/research/` (runtime measurements, 30 Nov).
 - **Postgres** comes only from each machine's packages, with pgvector: Homebrew 17 on the Mac, apt 17 on Linux.
+- **Repos are thin clients.** Project sandboxes (eve, gtm, …) use `lease`'s core primitives through a minimal, versioned interface. No project code ever enters `lease`.
