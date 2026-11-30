@@ -25,6 +25,10 @@ import (
 func TestMain(m *testing.M) {
 	conformance.Main()
 	helper()
+	if os.Getenv("LEASE_TESTD") != "" {
+		testd()
+		return
+	}
 	os.Exit(m.Run())
 }
 
