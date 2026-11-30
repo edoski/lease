@@ -19,8 +19,12 @@ var pure = []string{
 	"github.com/BurntSushi/toml",
 }
 
-// tomlPure is what the core may call in the toml package.
-var tomlPure = []string{"Decode", "Key"}
+// allowed is what the core may call in a pure package that also does I/O:
+// toml only decodes bytes, and fmt only formats.
+var allowed = map[string][]string{
+	"github.com/BurntSushi/toml": {"Decode", "Key"},
+	"fmt":                        {"Errorf", "Sprintf", "Sprint"},
+}
 
 // impurities lists every import and toml call in dir's non-test files that
 // is not pure.
@@ -40,19 +44,30 @@ func impurities(t *testing.T, dir string) []string {
 		if err != nil {
 			t.Fatal(err)
 		}
+		names := map[string]string{} // local name → import path, aliases included
 		for _, imp := range f.Imports {
 			p, _ := strconv.Unquote(imp.Path.Value)
 			if !slices.Contains(pure, p) {
 				bad = append(bad, filepath.Base(path)+" imports "+p)
 			}
+			name := p[strings.LastIndex(p, "/")+1:]
+			if imp.Name != nil {
+				name = imp.Name.Name
+			}
+			names[name] = p
 		}
 		ast.Inspect(f, func(n ast.Node) bool {
 			sel, ok := n.(*ast.SelectorExpr)
 			if !ok {
 				return true
 			}
-			if x, ok := sel.X.(*ast.Ident); ok && x.Name == "toml" && !slices.Contains(tomlPure, sel.Sel.Name) {
-				bad = append(bad, filepath.Base(path)+" calls toml."+sel.Sel.Name)
+			x, ok := sel.X.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			p, imported := names[x.Name]
+			if calls := allowed[p]; imported && calls != nil && !slices.Contains(calls, sel.Sel.Name) {
+				bad = append(bad, filepath.Base(path)+" calls "+p+"."+sel.Sel.Name)
 			}
 			return true
 		})
@@ -67,15 +82,16 @@ func TestCoreImportsNoIO(t *testing.T) {
 	}
 }
 
-// The check itself catches a file read and a clock.
+// The check itself catches a file read, a clock, an aliased toml file read
+// and a print.
 func TestPurityCheckCatchesIO(t *testing.T) {
 	dir := t.TempDir()
-	src := "package core\n\nimport (\n\t\"os\"\n\t\"time\"\n\t\"github.com/BurntSushi/toml\"\n)\n\nvar _ = os.Args\nvar _ = time.Now\nvar _ = toml.DecodeFile\n"
+	src := "package core\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"time\"\n\tt \"github.com/BurntSushi/toml\"\n)\n\nvar _ = os.Args\nvar _ = time.Now\nvar _ = t.DecodeFile\nvar _ = fmt.Println\n"
 	if err := os.WriteFile(filepath.Join(dir, "x.go"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	bad := impurities(t, dir)
-	for _, want := range []string{"imports os", "imports time", "calls toml.DecodeFile"} {
+	for _, want := range []string{"imports os", "imports time", "calls github.com/BurntSushi/toml.DecodeFile", "calls fmt.Println"} {
 		if !slices.ContainsFunc(bad, func(b string) bool { return strings.HasSuffix(b, want) }) {
 			t.Errorf("the check missed %q: %v", want, bad)
 		}
