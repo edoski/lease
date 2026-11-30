@@ -141,8 +141,18 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 		if strings.HasPrefix(now, "starting") {
 			delete(o.stopped, l.ID)
 		}
-		if stop, ok := in.(core.Stop); ok && stop.ID == l.ID && (strings.HasPrefix(now, "shedding") || now == "shed") {
+		if stop, ok := in.(core.Stop); ok && stop.ID == l.ID && live(prev) && (strings.HasPrefix(now, "shedding") || now == "shed") {
 			o.stopped[l.ID] = true
+			if before.holds[l.ID] > 0 {
+				s.violate("I4", "lease stop shed %s while it was held", l.ID)
+			}
+		}
+		if now == "shed" && o.idle(l.ID) {
+			for _, pid := range sortedPids(s.w.procs) {
+				if p := s.w.procs[pid]; p.lease == l.ID && !p.foreign {
+					s.violate("shed", "%s is shed, but pid %d of its step %s runs", l.ID, pid, p.step)
+				}
+			}
 		}
 		// I4: a shed starts only when nothing wants the lease, or by `lease stop`
 		shedding := strings.HasPrefix(now, "shedding") && !strings.HasSuffix(now, "-resume") || now == "shed"
@@ -162,6 +172,52 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 	o.quiet()
 	if e, ok := in.(core.End); ok {
 		o.ended(e.Call)
+	}
+}
+
+// idle: nothing of the lease is queued or in flight.
+func (o *oracle) idle(id core.LeaseID) bool {
+	for _, client := range []bool{false, true} {
+		if q := o.s.queues[core.Queue{Lease: id, Client: client}]; q != nil && (q.flight != nil || len(q.items) > 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// restarted checks I13: a restart touches nothing that is up. A lease
+// recorded ready with every process alive, and still wanted, stays ready, and
+// nothing is stopped, deleted or restarted on it.
+func (o *oracle) restarted(leases []core.Lease, obs core.Observed, effs []core.Effect) {
+	for _, l := range leases {
+		if _, ready := l.State.(core.Ready); !ready {
+			continue
+		}
+		alive := true
+		runs := slices.Clone(l.Runs)
+		for _, a := range l.Added {
+			runs = append(runs, a.Run)
+		}
+		for _, run := range runs {
+			if up, ok := run.(core.ProcUp); ok && !obs.Alive[up.H] {
+				alive = false
+			}
+		}
+		if x := o.s.st.Leases[l.ID]; !alive || x != nil && o.wantOf(x) < core.GradeRun {
+			continue // a process died, or its owner or holder ended while the daemon was down
+		}
+		if x := o.s.st.Leases[l.ID]; x == nil || kindOf(x.State) != "ready" {
+			o.s.violate("I13", "%s was ready with every process alive, and the restart left it %v", l.ID, x)
+		}
+		for _, e := range effs {
+			switch e := e.(type) {
+			case core.StartStep, core.StopStep, core.DeleteStep, core.RemoveLease:
+				if core.QueueOf(e).Lease == l.ID {
+					o.s.violate("I13", "the restart issued %T on ready %s", e, l.ID)
+				}
+			default:
+			}
+		}
 	}
 }
 
@@ -366,10 +422,7 @@ func (o *oracle) ended(id core.CallID) {
 // begin checks an effect as the executor starts it.
 func (o *oracle) begin(it item) {
 	s := o.s
-	if destructiveEffect(it.e) && s.durable < it.durable {
-		s.violate("I1", "%T ran before its record was on disk (%d of %d)", it.e, s.durable, it.durable)
-	}
-	id := core.LeaseOf(it.e)
+	id := core.QueueOf(it.e).Lease
 	l := s.st.Leases[id]
 	if l == nil {
 		return
@@ -418,15 +471,11 @@ func (o *oracle) othersLive(l *core.Lease) bool {
 	return !by.caller.IsZero() && by.caller != l.Owner && o.wantOfOwner(l.Owner) == core.GradeRun
 }
 
-func destructiveEffect(e core.Effect) bool {
-	switch e := e.(type) {
-	case core.StopStep, core.DeleteStep, core.RemoveLease, core.StopAdded:
-		return true
-	case core.StartStep:
-		_, obj := e.Step.(core.Object)
-		return e.Restart || e.Hook || e.Rerun || obj
-	default:
-		return false
+// onDisk checks I1 where the fake executor destroys or makes a driver
+// object: the record the effect was issued with is on disk.
+func (o *oracle) onDisk(it item, what string) {
+	if o.s.durable < it.durable {
+		o.s.violate("I1", "%s (%T) ran before its record was on disk (%d of %d)", what, it.e, o.s.durable, it.durable)
 	}
 }
 
@@ -554,7 +603,7 @@ func (o *oracle) afterRecover() {
 func (o *oracle) always() {
 	s := o.s
 	for id, f := range o.flights {
-		q := s.queues[id]
+		q := s.queues[core.Queue{Lease: id}]
 		if q == nil || q.flight == nil {
 			delete(o.flights, id)
 			continue

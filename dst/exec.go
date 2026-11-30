@@ -13,8 +13,9 @@ import (
 func (s *Sim) exec(it item) {
 	switch e := it.e.(type) {
 	case core.StartStep:
-		s.startStep(e)
+		s.startStep(it, e)
 	case core.StopStep:
+		s.o.onDisk(it, "a stop")
 		hook := core.Instant(0)
 		if h := hookOf(e.Step); len(h.Argv) > 0 {
 			hook = s.dur(1, int(h.Within)*100)
@@ -32,9 +33,10 @@ func (s *Sim) exec(it item) {
 			default:
 				s.w.kill(s.w.members(e.ID, e.Mark.Step), "stop")
 			}
-			s.finish(e.ID, core.Stopped{ID: e.ID, Index: e.Index})
+			s.finish(core.QueueOf(e), core.Stopped{ID: e.ID, Index: e.Index})
 		})
 	case core.DeleteStep:
+		s.o.onDisk(it, "a delete")
 		s.at(s.dur(1, 20), true, func() {
 			switch e.Step.(type) {
 			case core.Dir:
@@ -48,9 +50,10 @@ func (s *Sim) exec(it item) {
 			default:
 				s.w.kill(s.w.members(e.ID, e.Mark.Step), "delete")
 			}
-			s.finish(e.ID, core.Deleted{ID: e.ID, Index: e.Index})
+			s.finish(core.QueueOf(e), core.Deleted{ID: e.ID, Index: e.Index})
 		})
 	case core.RemoveLease:
+		s.o.onDisk(it, "the lease folder's removal")
 		s.at(s.dur(1, 20), true, func() {
 			s.w.kill(s.w.members(e.ID, ""), "delete")
 			for _, ref := range sortedKeys(s.w.objects) {
@@ -60,25 +63,26 @@ func (s *Sim) exec(it item) {
 				}
 			}
 			s.w.sweep(e.Key)
-			s.finish(e.ID, core.Deleted{ID: e.ID, Index: -1})
+			s.finish(core.QueueOf(e), core.Deleted{ID: e.ID, Index: -1})
 		})
 	case core.Lower:
-		s.at(s.dur(1, 5), true, func() { s.finish(e.ID, s.lower(e)) })
+		s.at(s.dur(1, 5), true, func() { s.finish(core.QueueOf(e), s.lower(e)) })
 	case core.CheckListeners:
 		s.at(s.dur(0, 2), true, func() {
 			var ls []core.Listener
 			for _, p := range e.Ports {
 				ls = append(ls, s.w.listenerOf(p))
 			}
-			s.finish(e.ID, core.Checked{ID: e.ID, Now: s.now, Listeners: ls, Load: core.LoadStamp{Load1Milli: 2000, Cores: 12}})
+			s.finish(core.QueueOf(e), core.Checked{ID: e.ID, Now: s.now, Listeners: ls, Load: core.LoadStamp{Load1Milli: 2000, Cores: 12}})
 		})
 	case core.StartAdded:
 		s.o.checkSpawn("I10", e.Proc.Exe, e.Mark, e.Key, e.Env)
 		s.at(s.dur(1, 30), true, func() {
 			p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: e.Name})
-			s.finish(e.ID, core.AddedUp{ID: e.ID, Name: e.Name, Run: core.ProcUp{H: s.w.handle(p), Since: s.now}})
+			s.finish(core.QueueOf(e), core.AddedUp{ID: e.ID, Name: e.Name, Run: core.ProcUp{H: s.w.handle(p), Since: s.now}})
 		})
 	case core.StopAdded:
+		s.o.onDisk(it, "an added proc's stop")
 		s.at(s.dur(1, 30), true, func() {
 			if up, ok := e.Run.(core.ProcUp); ok {
 				var ps []*wproc
@@ -89,7 +93,7 @@ func (s *Sim) exec(it item) {
 				}
 				s.w.kill(ps, "stop")
 			}
-			s.finish(e.ID, core.AddedStopped{ID: e.ID, Name: e.Name})
+			s.finish(core.QueueOf(e), core.AddedStopped{ID: e.ID, Name: e.Name})
 		})
 	case core.StartExec:
 		s.o.checkSpawn("", "/usr/bin/exec", e.Mark, e.Key, e.Env)
@@ -97,7 +101,7 @@ func (s *Sim) exec(it item) {
 			if c := s.calls[e.Call]; c != nil && c.proc.alive && len(s.w.members(e.ID, e.Mark.Step)) == 0 {
 				c.cmd = s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: e.Mark.Step})
 			}
-			s.finish(e.ID, core.ExecStarted{Call: e.Call})
+			s.finish(core.QueueOf(e), core.ExecStarted{Call: e.Call})
 		})
 	case core.StopCall:
 		s.at(s.dur(0, 5), true, func() {
@@ -114,7 +118,7 @@ func (s *Sim) exec(it item) {
 			}
 			s.w.kill(ps, "call")
 			if e.Exec != "" {
-				s.finish(e.Exec, core.CallStopped{Call: e.Call})
+				s.finish(core.QueueOf(e), core.CallStopped{Call: e.Call})
 				return
 			}
 			s.deliver(core.CallStopped{Call: e.Call})
@@ -155,9 +159,24 @@ func portArg(argv []core.Word) uint16 {
 	return 0
 }
 
+// killLeftovers stops what an earlier run of the step left. Over live
+// processes that is a destroy, so its record must be on disk (I1); a
+// launcher's must have had its hook, unless it converges (P3).
+func (s *Sim) killLeftovers(it item, e core.StartStep) {
+	ps := s.w.members(e.ID, e.Mark.Step)
+	if len(ps) == 0 {
+		return
+	}
+	s.o.onDisk(it, "a restart over live processes")
+	if j, ok := e.Step.(core.Job); ok && j.Leaves && !e.Hook {
+		s.violate("hook", "%s launcher %s killed for a restart without its stop hook", e.ID, j.Name)
+	}
+	s.w.kill(ps, "restart")
+}
+
 // startStep brings one step up, bounded by Within (I16). Within 0 is no
 // bound: what an executor given no bound would do.
-func (s *Sim) startStep(e core.StartStep) {
+func (s *Sim) startStep(it item, e core.StartStep) {
 	s.o.checkStart(e)
 	token := new(bool)
 	done := func(in core.Input) {
@@ -165,12 +184,15 @@ func (s *Sim) startStep(e core.StartStep) {
 			return
 		}
 		*token = true
-		s.finish(e.ID, in)
+		s.finish(core.QueueOf(e), in)
 	}
 	if e.Within > 0 {
 		s.at(core.Instant(e.Within)*sec+60*sec, true, func() {
 			if *token {
 				return
+			}
+			if _, waiting := s.launcherWaits[e.ID]; waiting {
+				s.violate("client", "%s step %s waited on its own spawn until its start bound", e.ID, e.Mark.Step)
 			}
 			s.w.kill(s.w.members(e.ID, e.Mark.Step), "start bound")
 			done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "not-ready", Line: fmt.Sprintf("not ready within %ds", e.Within)}})
@@ -191,6 +213,7 @@ func (s *Sim) startStep(e core.StartStep) {
 		})
 	case core.Object:
 		s.at(s.dur(1, 50), true, func() {
+			s.o.onDisk(it, "a new object")
 			h, ok := s.w.create(e.Mark, e.Key)
 			if !ok {
 				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "job", Line: "name taken"}})
@@ -203,7 +226,7 @@ func (s *Sim) startStep(e core.StartStep) {
 			if *token {
 				return
 			}
-			s.w.kill(s.w.members(e.ID, e.Mark.Step), "restart")
+			s.killLeftovers(it, e)
 			if s.w.toolGone[string(st.Exe)] {
 				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "toolchain", Line: string(st.Exe) + " is gone"}})
 				return
@@ -232,15 +255,19 @@ func (s *Sim) startStep(e core.StartStep) {
 				return
 			}
 			if !(st.Leaves && st.Converges && e.Restart) {
-				s.w.kill(s.w.members(e.ID, e.Mark.Step), "restart")
+				s.killLeftovers(it, e)
 			}
 			if s.w.toolGone[string(st.Exe)] {
 				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "toolchain", Line: string(st.Exe) + " is gone"}})
 				return
 			}
 			p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: st.Name})
-			s.at(s.dur(5, 1500), true, func() {
-				if *token {
+			// a launcher spawns through lease-client/1 and waits for the answer,
+			// as eve's and gtm's up do (§5.4)
+			ran, answered := false, !st.Leaves || s.rng.IntN(2) == 0
+			gen := s.gen
+			finish := func() {
+				if *token || !ran || !answered || s.gen != gen {
 					return
 				}
 				s.w.exit(p)
@@ -257,7 +284,23 @@ func (s *Sim) startStep(e core.StartStep) {
 					out["url"] = fmt.Sprintf("http://127.0.0.1:%d", port)
 				}
 				hash := core.Hash(fmt.Sprint(s.w.inputs[st.Name]))
-				done(core.Started{ID: e.ID, Index: e.Index, Run: core.JobDone{InputsHash: hash, Out: out, Live: st.Leaves}})
+				done(core.Started{ID: e.ID, Index: e.Index, Run: core.JobDone{InputsHash: hash, Out: out}})
+			}
+			if !answered {
+				s.launcherWaits[e.ID] = s.now
+				peer := core.LeaseMark{ID: e.ID, Step: st.Name}
+				s.requestFrom(p, "spawn", 100*sec, func(id core.ReqID) core.Input {
+					return core.Client{Req: id, Now: s.now, Peer: peer, PeerOK: true, Method: core.ClientSpawn{Proc: core.Proc{
+						Name: "svc-" + st.Name, Exe: "/usr/bin/svc", Argv: []core.Word{"/usr/bin/svc"}}}}
+				}, func(core.Reply) {
+					delete(s.launcherWaits, e.ID)
+					answered = true
+					finish()
+				})
+			}
+			s.at(s.dur(5, 1500), true, func() {
+				ran = true
+				finish()
 			})
 		})
 	case core.Port, core.Need:
@@ -285,6 +328,11 @@ func (s *Sim) watchExit(p *wproc) {
 		for i, st := range l.Plan.Steps {
 			if st.StepName() != step {
 				continue
+			}
+			switch st.(type) {
+			case core.Proc, core.Job:
+			default:
+				continue // a dir or port may share a proc's name
 			}
 			switch run := l.Runs[i].(type) {
 			case core.ProcUp:

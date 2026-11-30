@@ -77,7 +77,7 @@ type Sim struct {
 	gen    uint64
 	st     *core.State // nil while the daemon is down
 	w      *World
-	queues map[core.LeaseID]*queue
+	queues map[core.Queue]*queue
 
 	journal []rec
 	durable int
@@ -87,7 +87,9 @@ type Sim struct {
 	src    string // the run's lease.toml
 	events int
 
-	inReduce bool
+	inReduce      bool
+	launcherWaits map[core.LeaseID]core.Instant // a launcher's start waiting on its own spawn
+	lastRec       map[core.LeaseID]int          // the journal index of each lease's last record
 
 	owners  map[core.OwnerURI]*owner
 	reqs    map[core.ReqID]*req
@@ -114,10 +116,12 @@ type Config struct {
 func New(seed uint64, cfg Config) *Sim {
 	s := &Sim{
 		Seed: seed, rng: rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)), cfg: cfg,
-		queues: map[core.LeaseID]*queue{}, owners: map[core.OwnerURI]*owner{},
+		queues: map[core.Queue]*queue{}, owners: map[core.OwnerURI]*owner{},
 		reqs: map[core.ReqID]*req{}, calls: map[core.CallID]*cli{},
 	}
 	s.w = newWorld(s)
+	s.launcherWaits = map[core.LeaseID]core.Instant{}
+	s.lastRec = map[core.LeaseID]int{}
 	s.o = newOracle(s)
 	s.st = core.NewState()
 	s.gen = 1
@@ -222,6 +226,7 @@ func (s *Sim) run(effs []core.Effect, in core.Input) {
 			l := e.Lease
 			s.journal = append(s.journal, rec{lease: &l})
 			last[l.ID] = len(s.journal)
+			s.lastRec[l.ID] = len(s.journal)
 			if e.Sync {
 				s.durable = len(s.journal)
 			}
@@ -230,31 +235,29 @@ func (s *Sim) run(effs []core.Effect, in core.Input) {
 			s.journal = append(s.journal, rec{call: &c})
 		case core.Tombstone:
 			s.journal = append(s.journal, rec{tomb: e.Lease, ctomb: e.Call})
-			if e.Sync {
-				s.durable = len(s.journal)
-			}
 		case core.Reply:
 			s.replied(e)
 		case core.AskOwners:
 			s.ask(e)
 		default:
-			id := core.LeaseOf(e)
-			if id == "" {
+			qk := core.QueueOf(e)
+			if qk == (core.Queue{}) {
 				s.at(s.dur(1, 5), true, func() { s.exec(item{e: e}) })
 				continue
 			}
+			id := qk.Lease
 			kind := ""
 			if l := s.st.Leases[id]; l != nil {
 				kind = kindOf(l.State)
 			}
-			q := s.queues[id]
+			q := s.queues[qk]
 			if q == nil {
 				q = &queue{}
-				s.queues[id] = q
+				s.queues[qk] = q
 			}
 			it := item{e: e, durable: last[id], issuedIn: kind, issuedAt: s.now, uses: s.o.uses[id]}
 			q.items = append(q.items, it)
-			s.pump(id)
+			s.pump(qk)
 		}
 	}
 }
@@ -263,8 +266,8 @@ func (s *Sim) dur(lo, hi int) core.Instant {
 	return core.Instant(lo+s.rng.IntN(hi-lo+1)) * ms
 }
 
-// pump starts the head of a lease's queue once nothing of it is in flight.
-func (s *Sim) pump(id core.LeaseID) {
+// pump starts the head of a queue once nothing of it is in flight.
+func (s *Sim) pump(id core.Queue) {
 	q := s.queues[id]
 	if q == nil || q.flight != nil || len(q.items) == 0 {
 		return
@@ -275,7 +278,7 @@ func (s *Sim) pump(id core.LeaseID) {
 	s.at(s.dur(0, 3), true, func() { s.begin(id, it) })
 }
 
-func (s *Sim) begin(id core.LeaseID, it item) {
+func (s *Sim) begin(id core.Queue, it item) {
 	if core.Stale(s.st, it.e) {
 		s.logf("drop %T", it.e)
 		s.finish(id, core.Dropped{Effect: it.e})
@@ -288,8 +291,8 @@ func (s *Sim) begin(id core.LeaseID, it item) {
 	s.exec(it)
 }
 
-// finish completes the in-flight effect of a lease and starts the next.
-func (s *Sim) finish(id core.LeaseID, in core.Input) {
+// finish completes the in-flight effect of a queue and starts the next.
+func (s *Sim) finish(id core.Queue, in core.Input) {
 	if q := s.queues[id]; q != nil {
 		q.flight = nil
 	}
@@ -306,7 +309,8 @@ func (s *Sim) crash() {
 	s.logf("crash")
 	s.st = nil
 	s.gen++
-	s.queues = map[core.LeaseID]*queue{}
+	s.queues = map[core.Queue]*queue{}
+	s.launcherWaits = map[core.LeaseID]core.Instant{}
 	s.o.flights = map[core.LeaseID]flight{}
 	s.at(s.dur(5, 200), false, s.restart)
 }
@@ -333,6 +337,7 @@ func (s *Sim) restart() {
 	st, effs := core.Recover(leases, calls, obs)
 	s.st = st
 	s.logf("restart: %d leases, %d calls", len(leases), len(calls))
+	s.o.restarted(leases, obs, effs)
 	s.run(effs, nil)
 	s.o.afterRecover()
 	// CLIs that were waiting retry; calls re-attach.
@@ -448,7 +453,7 @@ func brief(in core.Input) string {
 	case core.StartFailed:
 		return fmt.Sprintf("%s #%d %v", in.ID, in.Index, in.Cause)
 	case core.Dropped:
-		return fmt.Sprintf("%T %s", in.Effect, core.LeaseOf(in.Effect))
+		return fmt.Sprintf("%T %s", in.Effect, core.QueueOf(in.Effect).Lease)
 	case core.Expired:
 		return fmt.Sprintf("req=%d", in.Req)
 	default:
