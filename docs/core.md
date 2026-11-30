@@ -38,7 +38,7 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 - A request from an owner voids an Ended read of it, stored or in a batch already in flight: a reopened owner's new lease would otherwise be shed before the batch its own request triggers (found by the teardown schedule, stage 12).
 - `Starting{len(Steps)}` is the listener check (I8) in flight; `Deleting{-1}` is the folder's removal in flight; `Shedding{len(Steps)}` is the added procs' stops in flight.
 - A shed and a failed start's cleanup walk the same way: the highest step that may still run stops next, added procs first. A step the core stopped is marked (`ExitInfo.ByLease`, a launcher back to `NotYet`), so the walk needs no cursor and also covers steps above one that was starting, as in an input rerun. `Shedding{Next}` names the stop in flight. `Failed` waits for its cleanup before a use or a shed goes on.
-- `Recover` records the step whose start was in flight as one that ran, so its leftovers are stopped, or restarted with the step's hook.
+- `Recover` records the step whose start was in flight as one that ran, so its leftovers are stopped, or restarted with the step's hook; a plain job's input rerun in flight keeps its old result, marked not current (found by L2's simulation).
 - An input rerun is a restart of the job (its hook or convergence included); when its result changes, every later step restarts. A rerun dropped as stale leaves the lease as it was.
 - `lease stop` is refused while anything holds the lease (§8, F12), like `lease rm`.
 - The design's "`Shed{b}`, the epoch moved → `Shed{0}`" needs no code: every epoch move in `Shed` is a use, which resumes the lease, or a hold dropped, which only lowers want.
