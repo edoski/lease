@@ -36,9 +36,9 @@ Any column missing or retyped, or another projection version, answers `unknown` 
 | | no row yet | active |
 | anything else, or T3's database missing | | unknown |
 
-A helper's `<agent-id>` is Claude Code's agent id: the hook input's `agent_id`, the Agent tool's returned id and the row's `nativeTaskRef.nativeId` are one value (measured on this thread's own helper). Archiving is not read (§5.3). Every answer read from the record carries `fresh: true`; an unknown one carries `fresh: false`.
+A helper's `<agent-id>` is Claude Code's agent id: the hook input's `agent_id`, the Agent tool's returned id and the row's `nativeTaskRef.nativeId` are one value (measured on this thread's own helper). §5.3 names the parent's `pendingBackgroundTasks` as the helper's record; T3's v2 projection has no such field any more, and its `orchestration_v2_projection_subagents` row is the durable record that replaced it, covered by the same `thread-projections` version (the only projection T3 versions). Archiving is not read (§5.3). Every answer read from the record carries `fresh: true`; an unknown one carries `fresh: false`.
 
-Both ended answers can come back: a settled thread can be reopened, and a resumed subagent runs again (one case in T3's history). The core's rule that a request from an owner voids an Ended read covers both (`docs/core.md`).
+Both ended answers can come back: a settled thread can be reopened, and a resumed subagent runs again (one case in T3's history). Either then reads active again, so the confirm that a delete needs never comes, and a lease shed meanwhile resumes at its next use; a request from the owner also voids an Ended read already held (`docs/core.md`).
 
 ## The protocol, as built
 
@@ -75,26 +75,26 @@ One JSON object per line each way. The §5.3 sketch plus a request `id`, echoed 
 ```
 
 - **Stamper.** A subagent's Bash command (the input has `agent_id`) that mentions `lease` as a word becomes `export LEASE_OWNER='t3:thread/<T3CODE_THREAD_ID>/agent/<agent_id>'; <command>`, through `updatedInput` with no permission decision, so the normal permission flow still runs. The export covers every command of a compound line; an explicit `LEASE_OWNER=` later in the command wins. The thread's own agent is not stamped: machine config names its owner.
-- **Kill guard.** Resolves the pids of `kill` (pids, `-<pgid>`, `-1`, `$(…)` and backticks), `pkill` (as `pgrep` with the same matching), `killall` (`pgrep -x`, or a pattern with `-m`/`-r`) and `… | xargs kill`. It runs a pipeline or substitution ahead of the agent only when every stage only reads (`lsof`, `pgrep`, `pidof`, `ps`, `grep`, `cut`, `head`, `tail`, `sort`, `uniq`, `tr`, and `awk` without `system`, pipes or redirects), bounded to 2 s. It denies with `lease: refused: this kill would hit pid <pid> of lease <id>, owned by <owner>; next: lease why <pid>, or leave it to its owner` only when a target belongs to another owner. A thread and its helpers count as one owner. Anything it cannot resolve passes.
-- Either hook prints nothing and exits 0 on any failure of its own.
+- **Kill guard.** Resolves the pids of `kill` (pids, `-<pgid>`, `-1`, `$(…)` and backticks), `pkill` (as `pgrep` with the same matching), `killall` (`pgrep -x`, or a pattern with `-m`/`-r`) and `… | xargs kill`; a signal 0 (`kill -0`, `kill -s 0`, `pkill -0`) sends nothing and passes. It runs a pipeline or substitution ahead of the agent only when every stage is a bare tool on `PATH` that only reads (`lsof`, `pgrep`, `pidof`, `ps`, `grep`, `cut`, `head`, `tail`, `tr`, and `awk` with no program file, `system`, `getline`, pipe or `@` directive), with no assignment prefix, no substitution or backtick, and no redirect to a file. The run is bounded to 2 s and killed as a process group. A heredoc ends what it reads: the body is data. It denies with `lease: refused: this kill would hit pid <pid> of lease <id>, owned by <owner>; next: lease why <pid>, or leave it to its owner` only when a target belongs to another owner. A thread and its helpers count as one owner. Anything it cannot resolve passes.
+- Either hook prints nothing and exits 0 on any failure of its own, a misconfigured hook name included, since exit 2 would block every Bash call.
 
 ## Measured (Mac, 30 Nov 2026)
 
 - The probe (`mcp:launch:6953beff…`, "lease L7 probe thread (throwaway, Mac)"), settled and reopened twice with `t3_thread_organize`, read through `lease-t3 phase`: active, ended, active. Settle writes `settledOverride: "settled"` and `settledAt`; reopen writes `"active"`, clears `settledAt`, sets `unsettledAt`. T3's MCP tools have no delete: T3 issues `thread.delete` only from its UI (and a project delete). Six past deletions show the record: the row stays with `deleted_at` set, since September, and reads ended. The probe's delete leg waits for a delete in T3's UI, then `lease-t3 phase t3:thread/mcp:launch:6953beff4a8fcc49c736bbfcc01f97967146c27971d6d2c69b673c4a7446838e` must print `ended	deleted thread …`.
 - A helper of this thread read `running` while it worked and `completed` after.
 - `lease-t3` serving the live database sent one `changed` for the settle and one for the reopen, nothing else in 40 s. Following T3's writes for 30 s cost 0.18 s of CPU, 15 MB resident.
-- `scripts/t3check`: 197,437 events over 9,923 threads, 20,438 thread snapshots replayed in order. Ended answers for open threads (judged by T3's own `settledAt` and `deletedAt`, which the classifier does not read): 0. Settle, reopen and delete events whose snapshot reads otherwise: 0. Runs, turns or messages in a thread while it read ended: 0. The live projection through the batch path: 9,922 threads, 1,000 active, 8,922 ended, 0 unknown, 0 ended for an open thread. T3 prunes its event log (settles of November have no `thread.settled` event left), so the event types alone cannot be the truth.
+- `scripts/t3check`: 200,230 events over 9,925 threads, 20,460 thread snapshots replayed in order. Ended answers for open threads (judged by T3's own `settledAt`, which the classifier does not read, and `deletedAt`): 0. Settle, reopen and delete events whose own snapshot reads otherwise: 0. Runs, turns or messages in a thread while it read ended: 0. Over 6,025 subagent updates, work in a helper's own thread while the helper read ended: 0 (its last assistant message, which lands under a second after its row ends, excepted); one helper resumed after ending. The live projection through the batch path: 9,924 threads, 1,002 active, 8,922 ended, 0 unknown, 0 ended for an open thread. T3 prunes its event log (settles of November have no `thread.settled` event left), so the event types alone cannot be the truth. Breaking the classifier on purpose (reopened reads not active, `running` read ended) fails the check.
 - Altered schemas on 314 real owners copied with their rows (214 read ended): six alterations, every answer unknown.
-- Batch read time on the live 25.3 GB database (WAL 0.1 GB), at load 24 to 32 on 12 cores, 300 batches each:
+- Batch read time on the live 25.3 GB database (WAL 0.1 GB), 300 batches each, at a 1-minute load of 8 on 12 cores (falling from 25):
 
 | owners | p50 | p99 | max |
 |---|---|---|---|
-| 1 | 0.06 ms | 0.84 ms | 2.00 ms |
-| 10 | 0.50 ms | 3.92 ms | 4.61 ms |
-| 50 | 2.72 ms | 8.03 ms | 10.19 ms |
-| 200 | 10.03 ms | 20.61 ms | 40.20 ms |
+| 1 | 0.07 ms | 0.16 ms | 0.47 ms |
+| 10 | 0.51 ms | 3.00 ms | 5.12 ms |
+| 50 | 2.43 ms | 7.88 ms | 9.78 ms |
+| 200 | 8.60 ms | 17.61 ms | 21.48 ms |
 
-About 50 µs per owner; batches never sit on a command's path (§5.3). The p99 tail is the machine's load (inferred: load 2.7 times the cores while measured).
+About 45 µs per owner; batches never sit on a command's path (§5.3). An earlier run at load 24 to 32 had a p99 of 3.9 ms at 10 owners and 40 ms max at 200: the tail follows the machine's load (inferred).
 
 ## On the OVH box (run by the L4 builder there)
 

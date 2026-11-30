@@ -81,6 +81,7 @@ type replayed struct {
 	workEx                     []string
 	helperEvents               int
 	helperResumed              []string
+	helperWorked               []string // work in a helper's own thread while the helper read ended
 }
 
 // lifecycleWant is the phase each lifecycle event's own snapshot must read.
@@ -99,6 +100,9 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 		CASE WHEN event_type LIKE 'thread.%' THEN json_extract(payload_json, '$.settledAt') IS NULL AND json_extract(payload_json, '$.deletedAt') IS NULL END,
 		CASE WHEN event_type = 'subagent.updated' THEN json_extract(payload_json, '$.nativeTaskRef.nativeId') END,
 		CASE WHEN event_type = 'subagent.updated' THEN json_extract(payload_json, '$.status') END,
+		CASE WHEN event_type = 'subagent.updated' THEN json_extract(payload_json, '$.childThreadId') END,
+		CASE WHEN event_type = 'turn-item.updated' THEN json_extract(payload_json, '$.type') END,
+		occurred_at,
 		CASE WHEN event_type = 'turn-item.updated' THEN json_extract(payload_json, '$.id') LIKE 'migration:%' END
 		FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' ORDER BY sequence`)
 	check(err)
@@ -106,12 +110,14 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 	rep := &replayed{byType: map[string]int{}, work: map[string]int{}}
 	answer := map[string]t3.Phase{}
 	helpers := map[[2]string]string{}
+	byChild := map[string]helperState{}
 	for rows.Next() {
 		var seq int64
 		var id, typ string
-		var title, kind, settled, agent, status sql.NullString
+		var title, kind, settled, agent, status, child, itemType sql.NullString
+		var at string
 		var deleted, open, migrated sql.NullBool
-		check(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &migrated))
+		check(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &child, &itemType, &at, &migrated))
 		rep.events++
 		rep.maxSeq = seq
 		if _, ok := answer[id]; !ok {
@@ -147,6 +153,22 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 				rep.helperResumed = append(rep.helperResumed, fmt.Sprintf("seq %d %s agent %s: %s, then running", seq, id, agent.String, prev))
 			}
 			helpers[k] = status.String
+			if child.Valid {
+				ended := false
+				if p, ok := helperPhase[status.String]; ok && p == t3.Ended {
+					ended = true
+				}
+				byChild[child.String] = helperState{ended: ended, at: at, agent: agent.String}
+			}
+		}
+		// A helper's own thread doing work while the helper reads ended. The
+		// helper's last assistant message lands just after its row ends, so
+		// that alone is no work.
+		if h, ok := byChild[id]; ok && h.ended && work[typ] && !migrated.Bool {
+			trailing := (typ == "message.updated" || itemType.String == "assistant_message") && seconds(h.at, at) < 5
+			if !trailing {
+				rep.helperWorked = append(rep.helperWorked, fmt.Sprintf("seq %d %s %s in %s, %.0fs after agent %s ended", seq, typ, itemType.String, id, seconds(h.at, at), h.agent))
+			}
 		}
 	}
 	check(rows.Err())
@@ -167,10 +189,14 @@ func (rep *replayed) print() bool {
 	fmt.Printf("- **Work (runs, turns, messages; migrated history excluded) in a thread while it read ended: %d**\n", total)
 	list(rep.workEx)
 	fmt.Printf("- Active answers for closed snapshots: %d (a lease kept longer, never one lost)\n", rep.activeClosed)
-	fmt.Printf("- helpers: %d subagent updates; an ended helper running again (a resumed subagent; the core's reopen rule covers it): %d\n", rep.helperEvents, len(rep.helperResumed))
+	fmt.Printf("- deletes are judged by the delete event's own snapshot; the snapshot's deletedAt is the field both sides read\n")
+	fmt.Printf("- helpers: %d subagent updates\n", rep.helperEvents)
+	fmt.Printf("  - **work in a helper's own thread while it read ended (its last message excepted): %d**\n", len(rep.helperWorked))
+	list(rep.helperWorked)
+	fmt.Printf("  - an ended helper running again, a resumed subagent (it reads active again, so a shed lease resumes at its next use; no delete): %d\n", len(rep.helperResumed))
 	list(rep.helperResumed)
 	fmt.Println()
-	return len(rep.endedOpen)+len(rep.lifecycleWrong)+total > 0
+	return len(rep.endedOpen)+len(rep.lifecycleWrong)+total+len(rep.helperWorked) > 0
 }
 
 func list(ss []string) {
@@ -314,6 +340,7 @@ func scratchCopy(ctx context.Context, live string, threads map[string]bool, stmt
 	defer conn.Close()
 	exec := func(q string, args ...any) {
 		if _, err := conn.ExecContext(ctx, q, args...); err != nil {
+			os.RemoveAll(dir) // it holds copies of real thread rows
 			fail("%s: %v", q, err)
 		}
 	}
@@ -322,6 +349,7 @@ func scratchCopy(ctx context.Context, live string, threads map[string]bool, stmt
 	for _, tbl := range tables {
 		var ddl string
 		if err := conn.QueryRowContext(ctx, "SELECT sql FROM live.sqlite_master WHERE type = 'table' AND name = ?", tbl).Scan(&ddl); err != nil {
+			os.RemoveAll(dir)
 			fail("%s: %v", tbl, err)
 		}
 		exec(ddl)
@@ -430,11 +458,28 @@ func execOut(name string, args ...string) (string, error) {
 	return string(b), err
 }
 
-func boolInt(b bool) int {
-	if b {
-		return 1
+type helperState struct {
+	ended     bool
+	at, agent string
+}
+
+// helperPhase is the classifier's reading of a subagent status.
+var helperPhase = func() map[string]t3.Phase {
+	m := map[string]t3.Phase{}
+	for _, st := range []string{"running", "completed", "failed", "cancelled", "interrupted", "queued"} {
+		p, _ := t3.Classify(t3.Owner{Thread: "t", Agent: "a"}, t3.Thread{Found: true}, t3.Helper{Found: true, Status: st})
+		m[st] = p
 	}
-	return 0
+	return m
+}()
+
+func seconds(from, to string) float64 {
+	a, err1 := time.Parse(time.RFC3339Nano, from)
+	b, err2 := time.Parse(time.RFC3339Nano, to)
+	if err1 != nil || err2 != nil {
+		return 0
+	}
+	return b.Sub(a).Seconds()
 }
 
 func first(ss []string, n int) []string { return ss[:min(n, len(ss))] }
