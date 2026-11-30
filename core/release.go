@@ -114,10 +114,10 @@ func (r *red) answers(in Answers) {
 		s.Answers[o] = a
 	}
 	for _, l := range sortedLeases(s) {
-		r.callAnswer(l.Owner, in.Batch)
+		r.answered(l.Owner, in)
 		for h := range l.Holds {
 			if ho, ok := h.(HeldByOwner); ok {
-				r.callAnswer(ho.URI, in.Batch)
+				r.answered(ho.URI, in)
 			}
 		}
 	}
@@ -150,12 +150,17 @@ func (r *red) answers(in Answers) {
 	}
 }
 
-// callAnswer records the core's own answer for a call owner.
-func (r *red) callAnswer(o OwnerURI, batch uint64) {
-	if o.scheme != "call" {
+// answered completes one owner's answer for a batch: the core answers for a
+// call owner itself, and an owner its source left out is unknown, since a
+// dead source keeps everything.
+func (r *red) answered(o OwnerURI, in Answers) {
+	if o.scheme == "call" {
+		r.s.Answers[o] = Answer{Phase: phaseOf(r.s, o), Known: true, Fresh: true, Batch: in.Batch}
 		return
 	}
-	r.s.Answers[o] = Answer{Phase: phaseOf(r.s, o), Known: true, Fresh: true, Batch: batch}
+	if _, ok := in.Got[o]; !ok { // guard:I4
+		r.s.Answers[o] = Answer{Batch: in.Batch, Why: "no answer from its source"}
+	}
 }
 
 // freshEnded: every owner reference of l was read Ended, fresh, in batch b.
