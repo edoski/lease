@@ -766,7 +766,7 @@ Concepts an implementer holds: **lease, owner, hold, call, phase, grade, step, m
 |---|---|---|
 | P1 on OVH: `ListenerOf` with `sock_diag` at OVH's real TCP row count | L4 | p50 above 2 ms: I8 runs at `Ready`, at resume and after `Degraded` only |
 | P4 on OVH: eve's cold start with a seed miss, three runs | E3 | The slowest run times two above 600 s: the default rises to it |
-| A genuine T3 restart on each machine, with leases running | L9 | A leased process killed, or a lease shed: `lease-t3` stays in shadow mode until the cause is fixed |
+| A genuine T3 restart on the OVH box, with leases running | L9 | A leased process killed, or a lease shed: `lease-t3` stays in shadow mode until the cause is fixed |
 | gtm by a run: its convergence and its cold start | G1 | A rerun that restarts or wipes kept stacks: gtm's recipe says `converges = false`. A cold start over 300 s: the default rises |
 
 **Risks.**
@@ -880,9 +880,10 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 | E2 eve's mechanism behind its seam | `Amoreg-AI/amoreg-eve` | E1 | every L unit |
 | E3 eve's `lease` client path | `Amoreg-AI/amoreg-eve` | E2, L8 | L9, G1 |
 | G1 gtm as a pure client, mechanism deleted | `Amoreg-AI/amoreg-gtm` | L8 | L9, E3 |
-| C1 final cleanup | the Mac; ticked in `edoski/lease` | L9, E3, G1 | nothing |
+| L10 the logbook on `lease` | `Amoreg-AI/logbook` | L9, E3, G1 | nothing |
+| C1 final cleanup | the Mac; ticked in `edoski/lease` | L10 | nothing |
 
-**Parallel lanes.** E1 and E2 run beside all of `lease` from the first day, since they change no behaviour. L3 and L4 run beside each other. L6 and L7 need only L1's types, so they run beside L2 to L5. E3, G1 and L9 run beside each other once L8 passes. The critical path is L1, L2, L3 or L4, L5, L8, then the slowest of L9, E3 and G1, then C1.
+**Parallel lanes.** E1 and E2 run beside all of `lease` from the first day, since they change no behaviour. L3 and L4 run beside each other. L6 and L7 need only L1's types, so they run beside L2 to L5. E3, G1 and L9 run beside each other once L8 passes. The critical path is L1, L2, L3 or L4, L5, L8, then the slowest of L9, E3 and G1, then L10, then C1.
 
 ### `edoski/lease`
 
@@ -929,12 +930,12 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 **L9. The skill, and grades acting.** Needs L8. Beside E3 and G1. Size: the 40-line skill.
 - Builds: the agent skill of §4, the kill guard and stamper enabled, and `lease-t3`'s answers switched from shadow to acting.
 - Riskiest assumption: shadow answers match real thread states under Edo's daily use. Killed early by: shadow mode running from the day L8 lands.
-- Check: a shadow window of seven days (guess) with zero Ended answers for open threads, and every settled thread's leases marked for delete; a genuine T3 restart on each machine with leases running, at a time Edo picks: no leased process killed, no lease shed. These close the last open leg of P5.
+- Check: a shadow window of seven days (guess) with zero Ended answers for open threads, and every settled thread's leases marked for delete; a genuine T3 restart on the OVH box with leases running, at a quiet time on the box (Edo, 30 Nov; the Mac relies on P5's emulation): no leased process killed, no lease shed. These close the last open leg of P5.
 
 ### `Amoreg-AI/amoreg-eve`
 
 **E1. Parity harness and fixer bench.** Needs nothing. Beside every `lease` unit. Size: 700 of scripts (guess).
-- Builds: lane D's harness (§4 there) as a rerunnable script, reusing `practice/soakDriver.ts`, `parityMasks.ts` and `parityText.ts`, and a base-against-candidate runner over `scripts/fixer/box/bench.sh` and `summarise.py`. Both run on OVH's native Docker, the Academy image sized to Railway's 24 GB and 8 vCPU. The two-path rule of §5.4 goes into `docs/operations/local-sandbox.md` and eve's PR rules.
+- Builds: lane D's harness (§4 there) as a rerunnable script, reusing `practice/soakDriver.ts`, `parityMasks.ts` and `parityText.ts`, and a base-against-candidate runner over `scripts/fixer/box/bench.sh` and `summarise.py`. Both run on OVH's native Docker, through a T3 thread on the box and only while the box is quiet (Edo, 30 Nov), the Academy image sized to Railway's 24 GB and 8 vCPU. The two-path rule of §5.4 goes into `docs/operations/local-sandbox.md` and eve's PR rules.
 - Riskiest assumption: pin against pin gives identical request outcomes, so the harness can see a change. Killed early by: running pin against pin, three runs, before any candidate exists.
 - Check: pin against pin, three runs: identical outcomes and lifecycle sequences, resource spread recorded; the bench at base against base, three runs: equal.
 
@@ -957,9 +958,14 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 
 ### The machine
 
-**C1. Final cleanup.** Needs L9, E3 and G1. Size: one session on the Mac.
+**C1. Final cleanup.** Needs L10. Size: one session on the Mac.
 - Builds: the checklist in `docs/final-cleanup.md`, ticked in `edoski/lease` as each item is done.
 - Riskiest assumption: nothing still depends on Colima, Lima or the Colima Docker context. Killed early by: `lease doctor --strays` plus a grep of every repo under `~/dev` and of `~/.claude/skills` for `colima`, `lima` and `docker context`, before anything is removed.
 - Check: the checklist's last item: no VM running, no leftover disks, and `lease` on Apple `container` working.
 
-Out of this plan: moving the logbook skill onto `lease` (`lease get <recipe> --for root`), a change to `~/.claude/skills/logbook` once L9 is live.
+### The logbook
+
+**L10. The logbook on `lease`.** Needs L9, E3 and G1. Size: 150 (guess). Added by Edo's ruling of 30 Nov, so the logbook and `lease` never both manage one sandbox.
+- Builds: the logbook's `env` start and release replaced by `lease get <recipe> --for root` and a release on settle; the settle scripts of the eve, gtm and academy T3 projects reduced to `prune-worktrees`, since `lease` deletes a settled thread's leases itself.
+- Riskiest assumption: nothing else in the logbook reads its own environment records. Killed early by: a grep of the logbook for its env store before the change.
+- Check: the logbook's tests green; a thread opened, its Logbook env started through `lease`, then settled: its lease is stopped then deleted by `lease`, and the logbook's own env store holds nothing.
