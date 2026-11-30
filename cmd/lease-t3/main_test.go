@@ -100,3 +100,14 @@ func TestStamperBinary(t *testing.T) {
 		t.Fatalf("stamped the thread's own agent: %v", h)
 	}
 }
+
+func TestInstallBinary(t *testing.T) {
+	bin, _ := build(t, 0)
+	cfg := filepath.Join(t.TempDir(), "config.toml")
+	for i, want := range []string{"added", "already has both lines"} {
+		out, err := exec.Command(bin, "install", "--config", cfg).CombinedOutput()
+		if err != nil || !strings.Contains(string(out), want) {
+			t.Fatalf("run %d: %v %s", i, err, out)
+		}
+	}
+}

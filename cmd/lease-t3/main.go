@@ -6,6 +6,7 @@
 //	lease-t3 [--db PATH] ancestors OWNER    print the owner's ancestors, parent first
 //	lease-t3 hook stamp                     Claude Code PreToolUse hook: the stamper
 //	lease-t3 hook kill-guard                Claude Code PreToolUse hook: the kill guard
+//	lease-t3 install --config PATH          add the two machine-config lines
 //
 // The database defaults to $T3CODE_HOME/userdata/statev2.sqlite (~/.t3).
 package main
@@ -29,7 +30,7 @@ import (
 func main() {
 	db := flag.String("db", t3.DefaultDB(), "T3's state database")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: lease-t3 [--db PATH] [phase OWNER… | ancestors OWNER | hook stamp | hook kill-guard]")
+		fmt.Fprintln(os.Stderr, "usage: lease-t3 [--db PATH] [phase OWNER… | ancestors OWNER | hook stamp | hook kill-guard | install --config PATH]")
 	}
 	flag.Parse()
 	args := flag.Args()
@@ -57,6 +58,20 @@ func main() {
 			usage()
 		}
 		hook(args[1])
+	case "install":
+		fs := flag.NewFlagSet("install", flag.ExitOnError)
+		config := fs.String("config", "", "machine config to edit")
+		fs.Parse(args[1:])
+		if *config == "" {
+			usage()
+		}
+		changed, err := t3.Install(*config)
+		check(err)
+		if changed {
+			fmt.Println("lease-t3: added the owner entry and drop_env to", *config)
+		} else {
+			fmt.Println("lease-t3:", *config, "already has both lines")
+		}
 	default:
 		usage()
 	}
