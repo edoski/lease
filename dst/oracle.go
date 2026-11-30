@@ -12,14 +12,16 @@ import (
 // world's truth and its own record of what happened. It reimplements the
 // rules it checks rather than calling the guards it tests.
 type oracle struct {
-	s        *Sim
-	deleting map[core.LeaseID]bool
-	stopped  map[core.LeaseID]bool // shed by `lease stop`, with no use since
-	uses     map[core.LeaseID]int
-	batches  map[uint64]core.AskOwners
-	truth    map[uint64]map[core.OwnerURI]bool
-	flights  map[core.LeaseID]flight
-	rerunBy  map[core.LeaseID]requester
+	s         *Sim
+	deleting  map[core.LeaseID]bool
+	stopped   map[core.LeaseID]bool // shed by `lease stop`, with no use since
+	uses      map[core.LeaseID]int
+	batches   map[uint64]core.AskOwners
+	truth     map[uint64]map[core.OwnerURI]bool
+	got       map[uint64]map[core.OwnerURI]core.Answer
+	lastAsked map[core.OwnerURI]uint64 // the last batch delivered that asked this owner
+	flights   map[core.LeaseID]flight
+	rerunBy   map[core.LeaseID]requester
 }
 
 type requester struct {
@@ -38,6 +40,7 @@ func newOracle(s *Sim) *oracle {
 	return &oracle{
 		s: s, deleting: map[core.LeaseID]bool{}, stopped: map[core.LeaseID]bool{}, uses: map[core.LeaseID]int{},
 		batches: map[uint64]core.AskOwners{}, truth: map[uint64]map[core.OwnerURI]bool{}, flights: map[core.LeaseID]flight{},
+		got: map[uint64]map[core.OwnerURI]core.Answer{}, lastAsked: map[core.OwnerURI]uint64{},
 		rerunBy: map[core.LeaseID]requester{},
 	}
 }
@@ -100,8 +103,8 @@ func (o *oracle) wantOfOwner(u core.OwnerURI) core.Grade {
 		return core.GradeDelete
 	}
 	a, ok := st.Answers[u]
-	if !ok || !a.Known || a.Phase == core.Active {
-		return core.GradeRun
+	if !ok || !a.Known || a.Phase == core.Active || a.Batch < o.lastAsked[u] {
+		return core.GradeRun // unknown, or an old read its source no longer gave
 	}
 	return core.GradeDelete
 }
@@ -259,6 +262,9 @@ func (o *oracle) committed(l *core.Lease, in core.Input, prev string, before sna
 			}
 			if active, read := o.truth[in.Batch][u]; !read || active {
 				s.violate("I5", "%s deleted while its owner %s was active when batch %d read it", l.ID, u, in.Batch)
+			}
+			if a := o.got[in.Batch][u]; !a.Known || !a.Fresh || a.Phase != core.Ended {
+				s.violate("I5", "%s deleted on %s's answer %+v in batch %d, not a fresh Ended read", l.ID, u, a, in.Batch)
 			}
 		}
 	default:
@@ -465,6 +471,10 @@ func (o *oracle) answered(a core.AskOwners, truth map[core.OwnerURI]bool, got ma
 		t[u] = active
 	}
 	o.truth[a.Batch] = t
+	o.got[a.Batch] = got
+	for _, u := range a.Owners {
+		o.lastAsked[u] = a.Batch
+	}
 }
 
 // reply checks I6 and I8 on what a CLI is told.

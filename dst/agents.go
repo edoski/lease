@@ -430,6 +430,10 @@ func (s *Sim) tick(left int) {
 
 func (s *Sim) act() {
 	if s.st == nil {
+		// the daemon is down; the world runs on and leased processes die
+		if s.cfg.Faults && s.rng.IntN(2) == 0 {
+			s.killLeased()
+		}
 		return
 	}
 	r := s.rng.IntN(100)
@@ -562,12 +566,30 @@ func (s *Sim) fault() {
 		s.w.toolGone["/usr/bin/server"] = !s.w.toolGone["/usr/bin/server"]
 	case 8:
 		if s.cfg.Crashes {
+			if s.rng.IntN(2) == 0 {
+				s.killLeased() // a process and the daemon die together
+			}
 			s.crash()
 		}
 	case 9: // an owner source misreads for a moment
 		s.misreadUntil = s.now + s.dur(1, 60)
 	case 10: // the source dies, or comes back
 		s.sourceDead = !s.sourceDead
+	}
+}
+
+// killLeased kills one process some lease made, behind the daemon's back.
+func (s *Sim) killLeased() {
+	var ps []*wproc
+	for _, pid := range sortedPids(s.w.procs) {
+		if p := s.w.procs[pid]; p.lease != "" && !p.foreign {
+			ps = append(ps, p)
+		}
+	}
+	if len(ps) > 0 {
+		p := ps[s.rng.IntN(len(ps))]
+		s.w.exit(p)
+		s.watchExit(p)
 	}
 }
 
