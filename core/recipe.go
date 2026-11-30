@@ -586,7 +586,7 @@ func (fz *freezer) probe(s string) (Probe, error) {
 		}
 		return ProbeCmd{Argv: argv}, nil
 	}
-	return nil, fmt.Errorf("ready %q: tcp:, http: or cmd:", s)
+	return nil, fmt.Errorf("ready %q is not tcp:<port>, http:<port>/<path> or cmd:<argv>", s)
 }
 
 // argv expands get-time templates; a word that is exactly ${args} becomes

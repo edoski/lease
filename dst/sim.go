@@ -101,7 +101,6 @@ type Sim struct {
 	misreadUntil core.Instant
 	sourceDead   bool
 	onReduce     func(in core.Input) // scripted schedules watch here
-	onBegin      func(it item)
 }
 
 // Config shapes one run.
@@ -286,9 +285,6 @@ func (s *Sim) begin(id core.LeaseID, it item) {
 		q.begun = true
 	}
 	s.o.begin(it)
-	if s.onBegin != nil {
-		s.onBegin(it)
-	}
 	s.exec(it)
 }
 

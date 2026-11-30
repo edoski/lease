@@ -24,7 +24,6 @@ type wproc struct {
 	call    core.CallID
 	ports   []uint16
 	leave   bool // a launcher's daemon
-	ready   bool // listens once started (a never-ready start never does)
 }
 
 type wfolder struct {

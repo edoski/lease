@@ -376,12 +376,12 @@ func (o *oracle) begin(it item) {
 	}
 	switch e := it.e.(type) {
 	case core.StopStep, core.StopAdded:
-		if o.uses[id] > o.usesAt(it) && strings.HasPrefix(it.issuedIn, "shedding") {
+		if o.uses[id] > it.uses && strings.HasPrefix(it.issuedIn, "shedding") {
 			s.violate("I4", "%T on %s ran after a use that came later than its decision", e, id)
 		}
 	case core.StartStep:
 		if e.Rerun {
-			if o.uses[id] > o.usesAt(it) {
+			if o.uses[id] > it.uses {
 				s.violate("I4", "%s reran %s under another user (asked by %v; uses %d→%d; owner %s; holds %s)", id, e.Step.StepName(), o.rerunBy[id], it.uses, o.uses[id], l.Owner, o.holds(l))
 			}
 		}
@@ -390,9 +390,6 @@ func (o *oracle) begin(it item) {
 	default:
 	}
 }
-
-// usesAt is the use count when it was issued.
-func (o *oracle) usesAt(it item) int { return it.uses }
 
 // othersLive: a live call or holder other than the one whose use asked for
 // the rerun uses l.
@@ -503,7 +500,7 @@ func (o *oracle) reply(rep core.Reply, r *req) {
 			}
 		}
 	}
-	for _, port := range o.servedPorts(l, rep.Exports) {
+	for _, port := range servedPorts(rep.Exports) {
 		pid, ok := s.w.listen[port]
 		if !ok {
 			s.violate("I8", "%s ready, but nothing serves port %d", l.ID, port)
@@ -515,7 +512,7 @@ func (o *oracle) reply(rep core.Reply, r *req) {
 	}
 }
 
-func (o *oracle) servedPorts(l *core.Lease, exports []core.EnvVar) []uint16 {
+func servedPorts(exports []core.EnvVar) []uint16 {
 	var ports []uint16
 	for _, e := range exports {
 		v := string(e.Value)

@@ -20,7 +20,7 @@ func (s *Sim) exec(it item) {
 			hook = s.dur(1, int(h.Within)*100)
 		}
 		s.at(hook+s.dur(1, 10), true, func() {
-			switch st := e.Step.(type) {
+			switch e.Step.(type) {
 			case core.Dir:
 				if d, ok := e.Run.(core.DirMade); ok {
 					s.w.rmdir(d, e.Key)
@@ -30,7 +30,6 @@ func (s *Sim) exec(it item) {
 					o.running = false
 				}
 			default:
-				_ = st
 				s.w.kill(s.w.members(e.ID, e.Mark.Step), "stop")
 			}
 			s.finish(e.ID, core.Stopped{ID: e.ID, Index: e.Index})
