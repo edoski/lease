@@ -1,0 +1,252 @@
+package core
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// TmpDir is a step's TMPDIR, its mark: <root>/<key>/tmp/<step>/.
+func TmpDir(root AbsPath, k Key, step string) AbsPath {
+	return AbsPath(fmt.Sprintf("%s/%s/tmp/%s/", root, k, step))
+}
+
+// CallTmpDir is a call's TMPDIR: <root>/c/<call>/.
+func CallTmpDir(root AbsPath, c CallID) AbsPath {
+	return AbsPath(fmt.Sprintf("%s/c/%s/", root, c))
+}
+
+// MarkLabel is the label a driver writes on an object at birth.
+func MarkLabel(m LeaseMark) string { return "lease.mark=" + string(m.ID) + "/" + m.Step }
+
+// stepEnv is what lease adds to a step's environment, built from nothing:
+// the frozen PATH, then the step's env, then TMPDIR, the mark, last (I2).
+// The executor inserts HOME, USER, LOGNAME, SHELL, LANG, LC_ALL and TZ after
+// PATH. A runtime reads the first TMPDIR, so the recipe's never comes first.
+func stepEnv(s *State, l *Lease, st Step) []EnvVar {
+	env := []EnvVar{{Key: "PATH", Value: Word(l.Plan.PATH)}}
+	var vars []EnvVar
+	switch st := st.(type) {
+	case Proc:
+		vars = st.Env
+	case Job:
+		vars = st.Env
+	default:
+	}
+	for _, v := range vars {
+		if v.Key == "TMPDIR" { // guard:I2
+			continue
+		}
+		if i := slices.IndexFunc(env, func(e EnvVar) bool { return e.Key == v.Key }); i >= 0 {
+			env[i] = v
+			continue
+		}
+		env = append(env, v)
+	}
+	return append(env, EnvVar{Key: "TMPDIR", Value: Word(TmpDir(l.Plan.Root, l.Key, st.StepName()))})
+}
+
+// expandStep expands a step's runtime templates: port, dir, out, need and
+// lease.id. Get-time templates were expanded at freeze.
+func expandStep(s *State, l *Lease, st Step) (Step, error) {
+	x := expander{s: s, l: l}
+	switch st := st.(type) {
+	case Proc:
+		st.Argv = x.words(st.Argv)
+		st.Env = x.env(st.Env)
+		st.Stop.Argv = x.words(st.Stop.Argv)
+		return st, x.err
+	case Job:
+		st.Argv = x.words(st.Argv)
+		st.Env = x.env(st.Env)
+		st.Stop.Argv = x.words(st.Stop.Argv)
+		st.Output.File = x.word(st.Output.File)
+		return st, x.err
+	case Dir, Port, Object, Need:
+		return st, nil
+	}
+	return st, nil
+}
+
+// expandExports is what get prints and run merges.
+func expandExports(s *State, l *Lease) ([]EnvVar, error) {
+	x := expander{s: s, l: l}
+	out := []EnvVar{{Key: "LEASE", Value: Word(l.ID)}}
+	for _, e := range l.Plan.Exports {
+		out = append(out, EnvVar{Key: e.Key, Value: x.word(e.Value)})
+	}
+	return out, x.err
+}
+
+type expander struct {
+	s     *State
+	l     *Lease
+	err   error
+	depth int
+}
+
+func (x *expander) words(ws []Word) []Word {
+	out := make([]Word, len(ws))
+	for i, w := range ws {
+		out[i] = x.word(w)
+	}
+	return out
+}
+
+func (x *expander) env(vs []EnvVar) []EnvVar {
+	out := make([]EnvVar, len(vs))
+	for i, v := range vs {
+		out[i] = EnvVar{Key: v.Key, Value: x.word(v.Value)}
+	}
+	return out
+}
+
+func (x *expander) word(w Word) Word {
+	s := string(w)
+	var b strings.Builder
+	for {
+		i := strings.Index(s, "${")
+		if i < 0 {
+			b.WriteString(s)
+			return Word(b.String())
+		}
+		j := strings.IndexByte(s[i:], '}')
+		if j < 0 {
+			b.WriteString(s)
+			return Word(b.String())
+		}
+		b.WriteString(s[:i])
+		v, err := x.lookup(s[i+2 : i+j])
+		if err != nil && x.err == nil {
+			x.err = err
+		}
+		b.WriteString(v)
+		s = s[i+j+1:]
+	}
+}
+
+func (x *expander) lookup(ref string) (string, error) {
+	l := x.l
+	head, rest, _ := strings.Cut(ref, ".")
+	switch head {
+	case "lease":
+		if rest == "id" {
+			return string(l.ID), nil
+		}
+	case "port":
+		for i, st := range l.Plan.Steps {
+			if p, ok := st.(Port); ok && p.Name == rest {
+				if c, ok := l.Runs[i].(PortClaimed); ok {
+					return strconv.Itoa(int(c.Port)), nil
+				}
+				return "", fmt.Errorf("port %s is not claimed", rest)
+			}
+		}
+		if a, ok := l.Added[rest]; ok {
+			if c, ok := a.Run.(PortClaimed); ok {
+				return strconv.Itoa(int(c.Port)), nil
+			}
+		}
+	case "dir":
+		for i, st := range l.Plan.Steps {
+			if d, ok := st.(Dir); ok && d.Name == rest {
+				if m, ok := l.Runs[i].(DirMade); ok {
+					return string(m.Path), nil
+				}
+				return "", fmt.Errorf("dir %s is not made", rest)
+			}
+		}
+	case "out":
+		for _, run := range l.Runs {
+			if j, ok := run.(JobDone); ok {
+				if v, ok := j.Out[rest]; ok {
+					return v, nil
+				}
+			}
+		}
+		return "", fmt.Errorf("no job output %s", rest)
+	case "need":
+		alias, key, _ := strings.Cut(rest, ".")
+		for i, st := range l.Plan.Steps {
+			if n, ok := st.(Need); ok && n.Name == alias {
+				h, ok := l.Runs[i].(NeedHeld)
+				c := x.s.Leases[h.ID]
+				if !ok || c == nil || x.depth > 8 {
+					return "", fmt.Errorf("need %s is not held", alias)
+				}
+				sub := expander{s: x.s, l: c, depth: x.depth + 1}
+				for _, e := range c.Plan.Exports {
+					if e.Key == key {
+						v := sub.word(e.Value)
+						return string(v), sub.err
+					}
+				}
+				return "", fmt.Errorf("need %s exports no %s", alias, key)
+			}
+		}
+	}
+	return "", fmt.Errorf("unknown template ${%s}", ref)
+}
+
+// checkedPorts: every probed port and every exported loopback URL's port (I8).
+func checkedPorts(s *State, l *Lease) []uint16 {
+	var ports []uint16
+	add := func(p uint16) {
+		if p != 0 && !slices.Contains(ports, p) {
+			ports = append(ports, p)
+		}
+	}
+	portOf := func(name string) uint16 {
+		for i, st := range l.Plan.Steps {
+			if p, ok := st.(Port); ok && p.Name == name {
+				if c, ok := l.Runs[i].(PortClaimed); ok {
+					return c.Port
+				}
+			}
+		}
+		return 0
+	}
+	for _, st := range l.Plan.Steps {
+		var pr Probe = ProbeNone{}
+		switch st := st.(type) {
+		case Proc:
+			pr = st.Ready
+		case Job:
+			pr = st.Ready
+		default:
+		}
+		switch pr := pr.(type) {
+		case ProbeTCP:
+			add(portOf(pr.Port))
+		case ProbeHTTP:
+			add(portOf(pr.Port))
+		case ProbeNone, ProbeCmd:
+		}
+	}
+	exports, _ := expandExports(s, l)
+	for _, e := range exports {
+		add(loopbackPort(string(e.Value)))
+	}
+	slices.Sort(ports)
+	return ports
+}
+
+// loopbackPort finds 127.0.0.1:<port> or localhost:<port> in a value.
+func loopbackPort(v string) uint16 {
+	for _, host := range []string{"127.0.0.1:", "localhost:"} {
+		i := strings.Index(v, host)
+		if i < 0 {
+			continue
+		}
+		digits := v[i+len(host):]
+		n := 0
+		for n < len(digits) && digits[n] >= '0' && digits[n] <= '9' {
+			n++
+		}
+		if p, err := strconv.Atoi(digits[:n]); err == nil && p > 0 && p < 65536 {
+			return uint16(p)
+		}
+	}
+	return 0
+}

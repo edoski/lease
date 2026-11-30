@@ -1,0 +1,514 @@
+// Package core is lease's pure reducer: leases, owners, holds, calls and
+// steps, with no I/O, no clock and no randomness. The daemon feeds it inputs
+// and executes the effects it returns (docs/design.md §2, §3).
+package core
+
+import (
+	"errors"
+	"strings"
+)
+
+// ---------- identities ----------
+
+// Key is 5 base32 characters, unique on the machine; it names the lease's
+// folder and its Linux slice.
+type Key string
+
+// LeaseID is "<name>-<key>"; only newLeaseID makes one.
+type LeaseID string
+
+// CallID is "<pid>@<startUs>" of a `lease run` or `lease exec` CLI.
+type CallID string
+
+// ReqID names one CLI request on one connection; replies carry it.
+type ReqID uint64
+
+func newLeaseID(name string, k Key) LeaseID { return LeaseID(name + "-" + string(k)) }
+
+// Mark is a path for processes and a label for objects, written at birth.
+//
+// go-sumtype:decl Mark
+type Mark interface{ mark() }
+
+// LeaseMark marks what a lease's step runs: TMPDIR=<root>/<key>/tmp/<step>/.
+type LeaseMark struct {
+	ID   LeaseID
+	Step string
+}
+
+// CallMark marks what a call's command runs: TMPDIR=<root>/c/<call>/.
+type CallMark struct{ ID CallID }
+
+func (LeaseMark) mark() {}
+func (CallMark) mark()  {}
+
+// OwnerURI is "<scheme>:<opaque>"; the core parses only the scheme.
+type OwnerURI struct{ scheme, opaque string }
+
+// ParseOwner rejects empty parts, whitespace and anything over 512 bytes.
+func ParseOwner(s string) (OwnerURI, error) {
+	if len(s) > 512 {
+		return OwnerURI{}, errors.New("owner longer than 512 bytes")
+	}
+	if strings.ContainsAny(s, " \t\r\n\v\f") {
+		return OwnerURI{}, errors.New("owner contains whitespace")
+	}
+	scheme, opaque, ok := strings.Cut(s, ":")
+	if !ok || scheme == "" || opaque == "" {
+		return OwnerURI{}, errors.New("owner is not <scheme>:<opaque>")
+	}
+	return OwnerURI{scheme, opaque}, nil
+}
+
+func (o OwnerURI) Scheme() string { return o.scheme }
+func (o OwnerURI) String() string { return o.scheme + ":" + o.opaque }
+func (o OwnerURI) IsZero() bool   { return o.scheme == "" }
+
+// CallOwner is the owner of a lease that lives for one command.
+func CallOwner(c CallID) OwnerURI { return OwnerURI{"call", string(c)} }
+
+// ---------- phases and grades ----------
+
+type Phase uint8
+
+const (
+	Ended Phase = iota
+	Active
+)
+
+// Answer is one owner source's reply about one owner.
+type Answer struct {
+	Phase Phase
+	Known bool   // false: unknown, which never becomes Ended
+	Fresh bool   // read from the platform's durable record for this request
+	Batch uint64 // the owner batch that carried it (§5.3)
+	Why   string // one line, shown by `lease why`
+}
+
+// Effective maps unknown to Active.
+func (a Answer) Effective() Phase {
+	if !a.Known { // guard:I4
+		return Active
+	}
+	return a.Phase
+}
+
+// Grade is ordered so that want = max.
+type Grade uint8
+
+const (
+	GradeDelete Grade = iota
+	GradeShed
+	GradeRun
+)
+
+// ---------- references ----------
+
+// go-sumtype:decl Holder
+type Holder interface{ holder() }
+
+// HeldByOwner: another owner ran `lease get <id>`.
+type HeldByOwner struct{ URI OwnerURI }
+
+// HeldByLease: a lease that needs this one.
+type HeldByLease struct{ ID LeaseID }
+
+// HeldByCall: a `lease run` or `lease exec` whose CLI is alive.
+type HeldByCall struct{ ID CallID }
+
+func (HeldByOwner) holder() {}
+func (HeldByLease) holder() {}
+func (HeldByCall) holder()  {}
+
+// ---------- the lease ----------
+
+type Instant int64 // microseconds, supplied by the daemon's clock
+type Seconds uint32
+
+type Lease struct {
+	ID      LeaseID
+	Name    string   // unique per owner among leases not committed to delete (I7)
+	Owner   OwnerURI // exactly one
+	Ident   string   // recipe or kind, parameters and passed flags: the lease's identity
+	Holds   map[Holder]struct{}
+	Plan    FrozenPlan       // immutable after creation
+	Runs    []StepRun        // Runs[i] is the live state of Plan.Steps[i]
+	Added   map[string]Added // what a sandbox added through lease-client/1, by name
+	State   LeaseState
+	Epoch   uint64 // bumped on any change to Owner or Holds and on every use (I4)
+	LastUse Instant
+	Key     Key
+}
+
+// Added is a Proc or Port a sandbox added through lease-client/1, journaled
+// like a step.
+type Added struct {
+	Step Step
+	Run  StepRun
+}
+
+// go-sumtype:decl LeaseState
+type LeaseState interface{ leaseState() }
+
+// Starting: Runs[:Next] are up. Next == len(Steps) means the listener check
+// (I8) is in flight.
+type Starting struct{ Next int }
+type Ready struct {
+	At   Instant
+	Load LoadStamp
+}
+
+// Degraded: a step or added proc died, or a probe or listener check failed.
+type Degraded struct {
+	Step  string
+	Cause Cause
+}
+
+// Failed: a start failed. While any step still runs, the cleanup's stop of
+// the highest one is in flight; a use or a shed waits for it to finish.
+type Failed struct {
+	Step  string
+	Cause Cause
+	Tail  []string
+}
+
+// Shedding: step Next's stop is in flight (or, entered from Starting{Next},
+// its start is). Resume: a user arrived; finish step Next, then start.
+type Shedding struct {
+	Next   int
+	Resume bool
+}
+
+// Shed: EndedSeen is 0, or the batch whose Ended read was journaled.
+type Shed struct{ EndedSeen uint64 }
+
+// Deleting: committed; no use can stop it now. Next == -1 means the lease
+// folder's removal is in flight.
+type Deleting struct{ Next int }
+
+func (Starting) leaseState() {}
+func (Ready) leaseState()    {}
+func (Degraded) leaseState() {}
+func (Failed) leaseState()   {}
+func (Shedding) leaseState() {}
+func (Shed) leaseState()     {}
+func (Deleting) leaseState() {}
+
+// Cause kinds: "exit", "probe", "oom", "job", "foreign", "toolchain",
+// "not-ready", "checkout-gone", "need", "mismatch".
+type Cause struct{ Kind, Line string }
+
+type LoadStamp struct {
+	Load1Milli int // 1-minute load average times 1000
+	Cores      int
+}
+
+// ---------- the frozen plan ----------
+
+type AbsPath string
+type RelPath string
+type Word string // may hold ${...} templates
+type Glob string
+type Hash string
+type Signal string
+type CloneMode string
+
+type EnvVar struct {
+	Key   string
+	Value Word
+}
+
+type Export struct {
+	Key   string
+	Value Word
+}
+
+type PlanSource struct {
+	Path     AbsPath // lease.toml
+	Blob     Hash    // sha256 of its bytes
+	Checkout AbsPath
+	Head     string
+}
+
+type FrozenPlan struct {
+	Source    PlanSource
+	Root      AbsPath           // the lease root at get; the lease folder is <Root>/<key>
+	Resolved  map[string]string // "major"="17", "pg"="17.11", "image"="…@sha256:…"
+	PATH      string            // the caller's PATH at get, given to every step (I10)
+	Steps     []Step            // topologically ordered
+	Exports   []Export          // printed by get, merged by run
+	SocketMax int               // longest socket tail any step declares (I11)
+}
+
+// go-sumtype:decl Step
+type Step interface {
+	step()
+	StepName() string
+}
+
+type DirClass uint8
+
+const (
+	Scratch DirClass = iota // removed at shed
+	Data                    // removed at delete
+)
+
+type Dir struct {
+	Name  string
+	Class DirClass
+}
+
+// Port: Fixed 0 takes one from the band; else an exclusive claim.
+type Port struct {
+	Name  string
+	Fixed uint16
+}
+
+type Proc struct {
+	Name        string
+	Exe         AbsPath // argv[0], resolved at get
+	Argv        []Word  // full argv; a word that is exactly ${args} was expanded at freeze
+	Cwd         RelPath
+	Env         []EnvVar
+	Ready       Probe
+	ReadyWithin Seconds // start to ready, else Failed{not-ready}; default 600, at most 3600 (I16)
+	Stop        Hook
+	StopSignal  Signal // TERM by default; INT for Postgres
+}
+
+type Job struct {
+	Name        string
+	Exe         AbsPath
+	Argv        []Word
+	Cwd         RelPath
+	Env         []EnvVar
+	Inputs      []Glob // rerun at use when their hash changed and nobody else uses the lease
+	Leaves      bool   // a launcher: what it starts stays in its unit
+	Converges   bool   // launchers only: false runs Stop before a rerun (P3)
+	Output      OutputSpec
+	Ready       Probe
+	ReadyWithin Seconds
+	Stop        Hook
+}
+
+// Hook runs before shed and restart only, bounded (at most 60 s); never at delete.
+type Hook struct {
+	Argv   []Word // Argv[0] resolved to an absolute path at freeze
+	Within Seconds
+}
+
+// Object is made and destroyed only by a compiled-in driver.
+type Object struct {
+	Name, Driver string
+	Spec         []byte
+}
+
+type Need struct {
+	Name string
+	Of   NeedTarget
+}
+
+func (Dir) step()    {}
+func (Port) step()   {}
+func (Proc) step()   {}
+func (Job) step()    {}
+func (Object) step() {}
+func (Need) step()   {}
+
+func (s Dir) StepName() string    { return s.Name }
+func (s Port) StepName() string   { return s.Name }
+func (s Proc) StepName() string   { return s.Name }
+func (s Job) StepName() string    { return s.Name }
+func (s Object) StepName() string { return s.Name }
+func (s Need) StepName() string   { return s.Name }
+
+// go-sumtype:decl NeedTarget
+type NeedTarget interface{ needTarget() }
+
+// NeedRecipe: another recipe of the same lease.toml.
+type NeedRecipe struct {
+	Recipe string
+	Params map[string]string
+}
+
+// NeedKind: a compiled-in kind; Params is canonical JSON of its table.
+type NeedKind struct {
+	Kind   string
+	Params []byte
+}
+
+func (NeedRecipe) needTarget() {}
+func (NeedKind) needTarget()   {}
+
+type OutputKind uint8
+
+const (
+	OutputNone OutputKind = iota
+	OutputJSON
+	OutputFile
+)
+
+type OutputSpec struct {
+	Kind OutputKind
+	File Word
+}
+
+// go-sumtype:decl Probe
+type Probe interface{ probe() }
+
+type ProbeNone struct{}
+type ProbeTCP struct{ Port string }
+type ProbeHTTP struct{ Port, Path string }
+type ProbeCmd struct{ Argv []Word }
+
+func (ProbeNone) probe() {}
+func (ProbeTCP) probe()  {}
+func (ProbeHTTP) probe() {}
+func (ProbeCmd) probe()  {}
+
+// ---------- live state of each step ----------
+
+// go-sumtype:decl StepRun
+type StepRun interface{ stepRun() }
+
+type NotYet struct{}
+type DirMade struct {
+	Path     AbsPath
+	Dev, Ino uint64
+}
+
+// PortClaimed lives in the reducer only; nothing is bound while the step is down.
+type PortClaimed struct{ Port uint16 }
+type ProcUp struct {
+	H     ProcHandle
+	Since Instant
+	SysV  []SysVID
+}
+type ProcDown struct {
+	Last ProcHandle
+	Exit ExitInfo
+	SysV []SysVID // ids still to reclaim after a KILL
+}
+type JobDone struct {
+	InputsHash Hash
+	Out        map[string]string
+	Live       bool // its result is current; for a launcher, its leaves are up
+}
+type ObjectUp struct {
+	H       DriverHandle
+	Running bool
+}
+type NeedHeld struct{ ID LeaseID }
+
+func (NotYet) stepRun()      {}
+func (DirMade) stepRun()     {}
+func (PortClaimed) stepRun() {}
+func (ProcUp) stepRun()      {}
+func (ProcDown) stepRun()    {}
+func (JobDone) stepRun()     {}
+func (ObjectUp) stepRun()    {}
+func (NeedHeld) stepRun()    {}
+
+// ProcHandle: Unit is a systemd scope, else "".
+type ProcHandle struct {
+	Pid     int
+	StartUs int64
+	Unit    string
+}
+type DriverHandle struct {
+	Driver  string
+	Version int
+	Ref     string
+}
+type SysVID struct {
+	Kind byte // 'm' segment or 's' semaphore set
+	Key  int64
+	ID   int64
+}
+type ExitInfo struct {
+	Code    int
+	Signal  Signal
+	OOM     bool
+	ByLease bool // the core stopped it, with its whole step: nothing is left
+}
+
+// ---------- calls, quiet, the whole state ----------
+
+type Call struct {
+	ID       CallID
+	CLI      ProcHandle // the call lives exactly as long as this process (I12)
+	Owner    OwnerURI
+	Admitted CallID  // the call whose TMPDIR the caller carried; "" if none (§4.4)
+	Exec     LeaseID // exec only: the lease whose unit runs the command
+	Uses     []LeaseID
+	Ports    []uint16
+	Quiet    QuietState
+}
+
+// go-sumtype:decl QuietState
+type QuietState interface{ quietState() }
+
+type NoQuiet struct{}
+type QuietWaiting struct{}
+type QuietHeld struct{ Since Instant }
+
+func (NoQuiet) quietState()      {}
+func (QuietWaiting) quietState() {}
+func (QuietHeld) quietState()    {}
+
+// Claim: exactly one of Lease or Call is set.
+type Claim struct {
+	Lease LeaseID
+	Call  CallID
+}
+
+// Wait is a request waiting on a lease: a get until ready, or a call's open.
+type Wait struct {
+	Req   ReqID
+	Call  CallID // set for an exec's open
+	Added string // set for a client's spawn
+	Warn  string // printed with the reply
+}
+
+type State struct {
+	Leases  map[LeaseID]*Lease
+	Calls   map[CallID]*Call
+	Answers map[OwnerURI]Answer
+	Ports   map[uint16]Claim
+	QuietQ  []CallID // FIFO; the head holds quiet once admitted
+	Batch   uint64   // the last owner batch sent (§5.3)
+
+	// Not journaled: they die with the daemon's connections and sources.
+	Waits      map[LeaseID][]Wait
+	CallWaits  map[CallID]ReqID    // an open waiting for quiet or its exec lease
+	now        Instant             // the latest clock reading an input carried
+	heard      map[OwnerURI]uint64 // the last batch sent before the owner's latest request
+	asking     bool                // a batch is in flight
+	askOutside bool                // that batch was triggered by an outside event
+	again      bool                // a trigger arrived while it was in flight
+	againOut   bool
+}
+
+func NewState() *State {
+	return &State{
+		Leases:    map[LeaseID]*Lease{},
+		Calls:     map[CallID]*Call{},
+		Answers:   map[OwnerURI]Answer{},
+		Ports:     map[uint16]Claim{},
+		Waits:     map[LeaseID][]Wait{},
+		CallWaits: map[CallID]ReqID{},
+		heard:     map[OwnerURI]uint64{},
+	}
+}
+
+// Layout is where lease's folders live; from the platform.
+type Layout struct {
+	Root        AbsPath // e.g. /Users/edo/.lease
+	SocketLimit int     // 100 on both platforms (I11)
+}
+
+// Band is the port band, below both platforms' ephemeral ranges.
+const (
+	BandLow  uint16 = 20000
+	BandHigh uint16 = 32767
+)

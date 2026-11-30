@@ -1,0 +1,310 @@
+package core
+
+import (
+	"fmt"
+	"sort"
+)
+
+// Teardown: shedding (hooks first, reversible) and deleting (committed).
+
+// shed moves a live lease toward Shed: added procs first, then each step in
+// reverse, hook first.
+func (r *red) shed(l *Lease) {
+	switch st := l.State.(type) {
+	case Starting:
+		n := len(l.Plan.Steps)
+		if st.Next == n {
+			r.shedNext(l)
+			return
+		}
+		inFlight := true
+		if _, isNeed := l.Plan.Steps[st.Next].(Need); isNeed {
+			_, held := l.Runs[st.Next].(NeedHeld)
+			inFlight = !held // only the lowering is in flight
+		}
+		if inFlight {
+			r.set(l, Shedding{Next: st.Next})
+			return
+		}
+		r.shedNext(l)
+	case Ready, Degraded:
+		r.shedNext(l)
+	case Failed:
+		if highestUp(l) >= 0 {
+			return // the cleanup finishes first; settle sheds after
+		}
+		r.finishShed(l)
+	case Shedding, Shed, Deleting:
+	}
+}
+
+func (r *red) stopOneAdded(l *Lease, name string) {
+	if a, ok := l.Added[name]; ok {
+		r.emit(l, StopAdded{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Name: name, Run: a.Run, Mark: LeaseMark{l.ID, name}, Hook: true})
+	}
+}
+
+// addedRunning lists the added procs that may still run, by name.
+func addedRunning(l *Lease) []string {
+	var names []string
+	for _, name := range sortedAdded(l) {
+		switch run := l.Added[name].Run.(type) {
+		case ProcUp:
+			names = append(names, name)
+		case ProcDown:
+			if !run.Exit.ByLease {
+				names = append(names, name)
+			}
+		default:
+		}
+	}
+	return names
+}
+
+func sortedAdded(l *Lease) []string {
+	names := make([]string, 0, len(l.Added))
+	for n := range l.Added {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// needsStop: step j may have something running that a shed or a failed
+// start's cleanup stops. A proc that died on its own may have left children;
+// one the core stopped has left nothing. A finished plain job leaves nothing. Index
+// len(Steps) stands for the added procs, which a launcher started and which
+// stop first.
+func needsStop(l *Lease, j int) bool {
+	if j == len(l.Plan.Steps) {
+		return len(addedRunning(l)) > 0
+	}
+	switch st := l.Plan.Steps[j].(type) {
+	case Proc:
+		switch run := l.Runs[j].(type) {
+		case ProcUp:
+			return true
+		case ProcDown:
+			return !run.Exit.ByLease
+		default:
+			return false
+		}
+	case Job:
+		run, ran := l.Runs[j].(JobDone)
+		return ran && (st.Leaves || !run.Live) // a plain job runs until its result is current
+	case Object:
+		o, ok := l.Runs[j].(ObjectUp)
+		return ok && o.Running
+	case Dir:
+		_, made := l.Runs[j].(DirMade)
+		return made && st.Class == Scratch
+	case Port, Need:
+		return false
+	}
+	return false
+}
+
+// shedNext stops the highest step that still runs, or ends the shed. A
+// stopped step no longer counts, so the shed walks down without a cursor and
+// also covers steps above one that was starting, as in an input rerun.
+func (r *red) shedNext(l *Lease) {
+	if j := highestUp(l); j >= 0 {
+		r.set(l, Shedding{Next: j})
+		r.stopStep(l, j)
+		return
+	}
+	r.finishShed(l)
+}
+
+func (r *red) stopStep(l *Lease, j int) {
+	if j == len(l.Plan.Steps) {
+		for _, name := range addedRunning(l) {
+			r.stopOneAdded(l, name)
+		}
+		return
+	}
+	st := l.Plan.Steps[j]
+	r.emit(l, StopStep{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Index: j, Step: st, Run: l.Runs[j], Mark: LeaseMark{l.ID, st.StepName()}})
+}
+
+func (r *red) stopped(l *Lease, j int) {
+	if j < 0 || j >= len(l.Runs) {
+		return
+	}
+	switch st := l.Plan.Steps[j].(type) {
+	case Proc:
+		switch run := l.Runs[j].(type) {
+		case ProcUp:
+			l.Runs[j] = ProcDown{Last: run.H, SysV: run.SysV, Exit: ExitInfo{ByLease: true}}
+		case ProcDown:
+			run.Exit.ByLease = true
+			l.Runs[j] = run
+		default:
+		}
+	case Job:
+		if run, ok := l.Runs[j].(JobDone); ok && (st.Leaves || !run.Live) {
+			l.Runs[j] = NotYet{} // stopped before its result was current, or a launcher whose hook ran
+		}
+	case Object:
+		if o, ok := l.Runs[j].(ObjectUp); ok {
+			l.Runs[j] = ObjectUp{H: o.H}
+		}
+	case Dir:
+		l.Runs[j] = NotYet{}
+	case Port, Need:
+	}
+	r.touch(l)
+	switch st := l.State.(type) {
+	case Shedding:
+		if st.Next != j {
+			return
+		}
+		if st.Resume {
+			r.next(l)
+			return
+		}
+		r.shedNext(l)
+	case Failed:
+		r.cleanupNext(l)
+	default:
+	}
+}
+
+// cleanupNext goes on with a failed start's cleanup; once nothing runs, a use
+// or a dependent that waited for it starts the lease.
+func (r *red) cleanupNext(l *Lease) {
+	r.cleanup(l)
+	if highestUp(l) < 0 && (len(r.s.Waits[l.ID]) > 0 || r.awaited(l)) {
+		r.next(l)
+	}
+}
+
+func (r *red) finishShed(l *Lease) {
+	var seen uint64
+	if want(r.s, l) == GradeDelete {
+		seen = r.endedBatch(l)
+	}
+	r.set(l, Shed{EndedSeen: seen})
+	r.answerWaits(l, StillWait, "shed")
+}
+
+// endedBatch is the batch of the Ended read that makes l's owner ended.
+func (r *red) endedBatch(l *Lease) uint64 {
+	if l.Owner.scheme == "call" {
+		return r.s.Batch
+	}
+	return r.s.Answers[l.Owner].Batch
+}
+
+func (r *red) dropped(e Effect) {
+	s := r.s
+	switch e := e.(type) {
+	case StopStep:
+		l := s.Leases[e.ID]
+		if l == nil {
+			return
+		}
+		switch st := l.State.(type) {
+		case Shedding:
+			if st.Next != e.Index {
+				return
+			}
+			if st.Resume {
+				r.next(l)
+				return
+			}
+			r.stopStep(l, e.Index)
+		case Failed:
+			r.cleanup(l)
+		default:
+		}
+	case StartStep:
+		l := s.Leases[e.ID]
+		if l == nil {
+			return
+		}
+		if st, ok := l.State.(Starting); ok && st.Next == e.Index {
+			r.next(l)
+		}
+	case StopAdded:
+		l := s.Leases[e.ID]
+		if l == nil {
+			return
+		}
+		switch st := l.State.(type) {
+		case Shedding:
+			if st.Next != len(l.Plan.Steps) {
+				return
+			}
+			if st.Resume {
+				r.next(l)
+				return
+			}
+			r.stopOneAdded(l, e.Name)
+		case Failed:
+			r.stopOneAdded(l, e.Name)
+		default:
+		}
+	default:
+	}
+}
+
+// ---------- deleting ----------
+
+// commitDelete is the only way into Deleting (I5): a confirmed second Ended
+// read, or `lease rm`. The (owner, name) pair is free from here (I7).
+func (r *red) commitDelete(l *Lease) {
+	r.set(l, Deleting{Next: len(l.Plan.Steps) - 1})
+	r.commit[l.ID] = true
+	r.answerWaits(l, Refused, fmt.Sprintf("gone: %s is being deleted", l.ID))
+	r.failDependents(l)
+	r.deleteNext(l, len(l.Plan.Steps)-1)
+}
+
+func (r *red) deleteNext(l *Lease, k int) {
+	for j := k; j >= 0; j-- {
+		switch st := l.Plan.Steps[j].(type) {
+		case Need:
+			if h, ok := l.Runs[j].(NeedHeld); ok {
+				if c := r.s.Leases[h.ID]; c != nil {
+					r.unhold(c, HeldByLease{l.ID})
+				}
+				l.Runs[j] = NotYet{}
+			}
+			continue
+		case Port:
+			continue // claims free when the delete ends
+		case Dir, Proc, Job, Object:
+			if _, notYet := l.Runs[j].(NotYet); notYet {
+				continue
+			}
+			r.set(l, Deleting{Next: j})
+			r.emit(l, DeleteStep{ID: l.ID, Key: l.Key, Index: j, Step: st, Run: l.Runs[j], Mark: LeaseMark{l.ID, st.StepName()}})
+			return
+		}
+	}
+	r.set(l, Deleting{Next: -1})
+	r.emit(l, RemoveLease{ID: l.ID, Key: l.Key})
+}
+
+func (r *red) deleted(l *Lease, j int) {
+	st, ok := l.State.(Deleting)
+	if !ok || st.Next != j {
+		return
+	}
+	if j >= 0 {
+		l.Runs[j] = NotYet{}
+		r.deleteNext(l, j-1)
+		return
+	}
+	s := r.s
+	for p, c := range s.Ports {
+		if c.Lease == l.ID {
+			delete(s.Ports, p)
+		}
+	}
+	delete(s.Leases, l.ID)
+	delete(s.Waits, l.ID)
+	r.removed = append(r.removed, l.ID)
+	r.trig = true
+}

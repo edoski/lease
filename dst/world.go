@@ -1,0 +1,311 @@
+package dst
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/edoski/lease/core"
+)
+
+// root is the fake machine's lease root.
+const root core.AbsPath = "/Users/edo/.lease"
+
+// wproc is one process of the fake machine. The truth fields say who made it,
+// for the oracle; the platform sees only pid, start, TMPDIR and ports.
+type wproc struct {
+	pid     int
+	start   int64
+	tmpdir  string // the first TMPDIR of its environment: what a runtime reads
+	alive   bool
+	foreign bool
+	lease   core.LeaseID // truth: the lease whose step spawned it
+	step    string
+	call    core.CallID
+	ports   []uint16
+	leave   bool // a launcher's daemon
+}
+
+type wfolder struct {
+	dev, ino uint64
+	foreign  bool // a symlink to a folder lease never made
+	key      core.Key
+}
+
+type wobj struct {
+	label   string
+	running bool
+	foreign bool
+	lease   core.LeaseID
+}
+
+// World is the fake machine under the platform interface.
+type World struct {
+	sim      *Sim
+	procs    map[int]*wproc // live processes by pid
+	clock    int64
+	inode    uint64
+	folders  map[string]*wfolder
+	objects  map[string]*wobj
+	listen   map[uint16]int    // port → pid
+	exes     map[string]bool   // absolute paths of installed programs
+	inputs   map[string]uint64 // a job's inputs content, by job name
+	toolGone map[string]bool
+}
+
+func newWorld(s *Sim) *World {
+	return &World{
+		sim: s, procs: map[int]*wproc{}, folders: map[string]*wfolder{}, objects: map[string]*wobj{},
+		listen: map[uint16]int{}, exes: map[string]bool{}, inputs: map[string]uint64{}, toolGone: map[string]bool{},
+	}
+}
+
+// spawn starts a process on the lowest free pid, so pids are reused often.
+func (w *World) spawn(p *wproc) *wproc {
+	pid := 100
+	for w.procs[pid] != nil {
+		pid++
+	}
+	w.clock++
+	p.pid, p.start, p.alive = pid, w.clock, true
+	w.procs[pid] = p
+	return p
+}
+
+func (w *World) handle(p *wproc) core.ProcHandle {
+	return core.ProcHandle{Pid: p.pid, StartUs: p.start}
+}
+
+// same is Platform.Same.
+func (w *World) same(h core.ProcHandle) bool {
+	p := w.procs[h.Pid]
+	return p != nil && h.Same(w.handle(p))
+}
+
+// bind makes p listen on port if it is free.
+func (w *World) bind(p *wproc, port uint16) bool {
+	if port == 0 {
+		return false
+	}
+	if _, taken := w.listen[port]; taken {
+		return false
+	}
+	w.listen[port] = p.pid
+	p.ports = append(p.ports, port)
+	return true
+}
+
+func (w *World) exit(p *wproc) {
+	if !p.alive {
+		return
+	}
+	p.alive = false
+	for _, port := range p.ports {
+		if w.listen[port] == p.pid {
+			delete(w.listen, port)
+		}
+	}
+	delete(w.procs, p.pid)
+}
+
+// memberOf is Platform.MemberOf: a stamp the daemon recorded, else a readable
+// TMPDIR under the lease root.
+func (w *World) memberOf(p *wproc) (core.Mark, bool) {
+	if st := w.sim.st; st != nil {
+		for _, l := range sortedLeases(st) {
+			for i, run := range l.Runs {
+				for _, h := range handlesOf(run) {
+					if h.Same(w.handle(p)) {
+						return core.LeaseMark{ID: l.ID, Step: l.Plan.Steps[i].StepName()}, true
+					}
+				}
+			}
+			for _, name := range sortedNames(l.Added) {
+				for _, h := range handlesOf(l.Added[name].Run) {
+					if h.Same(w.handle(p)) {
+						return core.LeaseMark{ID: l.ID, Step: name}, true
+					}
+				}
+			}
+		}
+	}
+	return w.markOfTmp(p.tmpdir)
+}
+
+func (w *World) markOfTmp(tmp string) (core.Mark, bool) {
+	rest, ok := strings.CutPrefix(tmp, string(root)+"/")
+	if !ok {
+		return nil, false
+	}
+	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
+	if len(parts) == 2 && parts[0] == "c" {
+		return core.CallMark{ID: core.CallID(parts[1])}, true
+	}
+	if len(parts) == 3 && parts[1] == "tmp" {
+		if id, ok := w.sim.leaseByKey(core.Key(parts[0])); ok {
+			return core.LeaseMark{ID: id, Step: parts[2]}, true
+		}
+	}
+	return nil, false
+}
+
+func handlesOf(run core.StepRun) []core.ProcHandle {
+	switch run := run.(type) {
+	case core.ProcUp:
+		return []core.ProcHandle{run.H}
+	case core.ProcDown:
+		return []core.ProcHandle{run.Last}
+	default:
+		return nil
+	}
+}
+
+// members is Platform.Members, narrowed to one step when step is set.
+func (w *World) members(id core.LeaseID, step string) []*wproc {
+	var out []*wproc
+	for _, pid := range sortedPids(w.procs) {
+		p := w.procs[pid]
+		m, ok := w.memberOf(p)
+		lm, isLease := m.(core.LeaseMark)
+		if ok && isLease && lm.ID == id && (step == "" || lm.Step == step) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// kill is Platform.Kill over a set of members. Killing anything the lease did
+// not make breaks I3.
+func (w *World) kill(ps []*wproc, why string) {
+	for _, p := range ps {
+		if p.foreign || p.call != "" && why != "call" {
+			w.sim.violate("I3", "%s killed pid %d, which no lease made (%s)", why, p.pid, p.describe())
+		}
+		w.exit(p)
+		w.sim.watchExit(p)
+	}
+}
+
+func (p *wproc) describe() string {
+	switch {
+	case p.foreign:
+		return "foreign"
+	case p.call != "":
+		return "call " + string(p.call)
+	default:
+		return fmt.Sprintf("%s/%s", p.lease, p.step)
+	}
+}
+
+func (w *World) mkdir(path string, key core.Key) core.DirMade {
+	w.inode++
+	w.folders[path] = &wfolder{dev: 1, ino: w.inode, key: key}
+	return core.DirMade{Path: core.AbsPath(path), Dev: 1, Ino: w.inode}
+}
+
+// rmdir removes one folder after rereading its identity (I3). Removing a
+// folder outside the lease's own breaks I14.
+func (w *World) rmdir(d core.DirMade, key core.Key) {
+	path := string(d.Path)
+	if !strings.HasPrefix(path, fmt.Sprintf("%s/%s/", root, key)) {
+		w.sim.violate("I14", "removed %s, outside the lease folder", path)
+	}
+	f := w.folders[path]
+	if f == nil {
+		return
+	}
+	if !d.Same(f.dev, f.ino) {
+		return // not the folder lease made: leave it
+	}
+	if f.foreign {
+		w.sim.violate("I3", "removed foreign folder behind %s", path)
+	}
+	delete(w.folders, path)
+}
+
+// sweep removes the lease folder without following links.
+func (w *World) sweep(key core.Key) {
+	prefix := fmt.Sprintf("%s/%s/", root, key)
+	for _, path := range sortedKeys(w.folders) {
+		if strings.HasPrefix(path+"/", prefix) || path+"/" == prefix {
+			delete(w.folders, path)
+		}
+	}
+}
+
+func objRef(m core.LeaseMark, key core.Key) string { return fmt.Sprintf("lease-%s-%s", key, m.Step) }
+
+func (w *World) create(m core.LeaseMark, key core.Key) (core.DriverHandle, bool) {
+	ref := objRef(m, key)
+	if o := w.objects[ref]; o != nil {
+		if o.foreign {
+			return core.DriverHandle{}, false
+		}
+		o.running = true
+		return core.DriverHandle{Driver: "fake", Version: 1, Ref: ref}, true
+	}
+	w.objects[ref] = &wobj{label: core.MarkLabel(m), running: true, lease: m.ID}
+	return core.DriverHandle{Driver: "fake", Version: 1, Ref: ref}, true
+}
+
+// destroy rereads the label, then removes (I3).
+func (w *World) destroy(h core.DriverHandle, m core.LeaseMark) {
+	o := w.objects[h.Ref]
+	if o == nil {
+		return
+	}
+	if !core.Labelled(m, o.label) {
+		return
+	}
+	if o.foreign {
+		w.sim.violate("I3", "destroyed look-alike object %s", h.Ref)
+	}
+	delete(w.objects, h.Ref)
+}
+
+func (w *World) listenerOf(port uint16) core.Listener {
+	pid, ok := w.listen[port]
+	if !ok {
+		return core.Listener{Port: port}
+	}
+	m, member := w.memberOf(w.procs[pid])
+	if !member {
+		return core.Listener{Port: port, Found: true}
+	}
+	return core.Listener{Port: port, Found: true, Owner: m}
+}
+
+// ---------- sorted views, for determinism ----------
+
+func sortedPids(m map[int]*wproc) []int {
+	ks := make([]int, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	slices.Sort(ks)
+	return ks
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	slices.Sort(ks)
+	return ks
+}
+
+func sortedNames(m map[string]core.Added) []string { return sortedKeys(m) }
+
+func sortedLeases(st *core.State) []*core.Lease {
+	ids := make([]core.LeaseID, 0, len(st.Leases))
+	for id := range st.Leases {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	out := make([]*core.Lease, len(ids))
+	for i, id := range ids {
+		out[i] = st.Leases[id]
+	}
+	return out
+}
