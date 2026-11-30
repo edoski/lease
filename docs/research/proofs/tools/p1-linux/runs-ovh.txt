@@ -1,0 +1,73 @@
+# P1 on OVH, 30 Nov 2026, at the box's own TCP rows (no noise process). Set 1: members launched from the tool shell (each member inherited one extra non-TCP socket: 101 read per call). Set 2: launched from a subshell (70, as in P1).
+
+=== set 1
+== before: 21:24:20
+ 21:24:20 up 4 days, 21:46,  1 user,  load average: 3.73, 3.71, 2.35
+Mem:              31          14           2           1          17          17
+Total: 513
+TCP:   945 (estab 78, closed 844, orphaned 0, timewait 0)
+
+Transport Total     IP        IPv6
+RAW	  0         0         0        
+UDP	  7         5         2        
+TCP	  101       90        11       
+INET	  108       95        13       
+FRAG	  0         0         0        
+
+/proc/net rows: tcp=90 tcp6=11
+real proc rep=1 members=31 ports=10 calls=1000 p50=4.070ms p99=5.354ms max=6.985ms errors=0 sockets_per_call=101 table_rows_per_call=101
+real diag rep=1 members=31 ports=10 calls=1000 p50=0.780ms p99=1.240ms max=3.010ms errors=0 sockets_per_call=101 table_rows_per_call=23
+real proc rep=2 members=31 ports=10 calls=1000 p50=4.150ms p99=6.092ms max=8.700ms errors=0 sockets_per_call=101 table_rows_per_call=101
+real diag rep=2 members=31 ports=10 calls=1000 p50=0.805ms p99=1.341ms max=3.995ms errors=0 sockets_per_call=101 table_rows_per_call=23
+real proc rep=3 members=31 ports=10 calls=1000 p50=4.061ms p99=5.791ms max=7.665ms errors=0 sockets_per_call=101 table_rows_per_call=102
+real diag rep=3 members=31 ports=10 calls=1000 p50=0.771ms p99=1.179ms max=1.433ms errors=0 sockets_per_call=101 table_rows_per_call=23
+real proc rep=4 members=31 ports=10 calls=1000 p50=3.929ms p99=5.244ms max=6.656ms errors=0 sockets_per_call=101 table_rows_per_call=103
+real diag rep=4 members=31 ports=10 calls=1000 p50=0.793ms p99=1.318ms max=1.949ms errors=0 sockets_per_call=101 table_rows_per_call=23
+real proc rep=5 members=31 ports=10 calls=1000 p50=4.124ms p99=5.826ms max=6.680ms errors=0 sockets_per_call=101 table_rows_per_call=103
+real diag rep=5 members=31 ports=10 calls=1000 p50=0.777ms p99=1.177ms max=1.606ms errors=0 sockets_per_call=101 table_rows_per_call=23
+== after: 21:24:45
+ 21:24:45 up 4 days, 21:47,  1 user,  load average: 4.26, 3.85, 2.44
+Mem:              31          15           1           1          16          16
+Total: 516
+TCP:   1050 (estab 79, closed 948, orphaned 0, timewait 1)
+
+Transport Total     IP        IPv6
+RAW	  0         0         0        
+UDP	  7         5         2        
+TCP	  102       91        11       
+INET	  109       96        13       
+FRAG	  0         0         0        
+
+/proc/net rows: tcp=92 tcp6=11
+
+== set 2 (members launched from a subshell; 70 sockets) before: 21:25:44
+ 21:25:44 up 4 days, 21:48,  1 user,  load average: 3.58, 3.72, 2.48
+Mem:              31          15           0           1          17          15
+TCP:   1187 (estab 75, closed 1090, orphaned 0, timewait 33)
+/proc/net rows: tcp=120 tcp6=10
+real proc rep=1 members=31 ports=10 calls=1000 p50=3.920ms p99=5.208ms max=6.669ms errors=0 sockets_per_call=70 table_rows_per_call=107
+real diag rep=1 members=31 ports=10 calls=1000 p50=0.763ms p99=1.068ms max=1.519ms errors=0 sockets_per_call=70 table_rows_per_call=22
+real proc rep=2 members=31 ports=10 calls=1000 p50=3.785ms p99=4.756ms max=5.509ms errors=0 sockets_per_call=70 table_rows_per_call=100
+real diag rep=2 members=31 ports=10 calls=1000 p50=0.753ms p99=1.002ms max=1.404ms errors=0 sockets_per_call=70 table_rows_per_call=22
+real proc rep=3 members=31 ports=10 calls=1000 p50=3.826ms p99=4.895ms max=5.357ms errors=0 sockets_per_call=70 table_rows_per_call=101
+real diag rep=3 members=31 ports=10 calls=1000 p50=0.764ms p99=1.142ms max=4.181ms errors=0 sockets_per_call=70 table_rows_per_call=22
+real proc rep=4 members=31 ports=10 calls=1000 p50=3.854ms p99=4.923ms max=5.804ms errors=0 sockets_per_call=70 table_rows_per_call=108
+real diag rep=4 members=31 ports=10 calls=1000 p50=0.781ms p99=1.180ms max=3.903ms errors=0 sockets_per_call=70 table_rows_per_call=22
+real proc rep=5 members=31 ports=10 calls=1000 p50=4.018ms p99=5.396ms max=7.259ms errors=0 sockets_per_call=70 table_rows_per_call=121
+real diag rep=5 members=31 ports=10 calls=1000 p50=0.743ms p99=1.045ms max=1.460ms errors=0 sockets_per_call=70 table_rows_per_call=22
+== after: 21:26:07
+ 21:26:07 up 4 days, 21:48,  0 users,  load average: 3.43, 3.68, 2.49
+Mem:              31          14           2           1          17          17
+TCP:   712 (estab 74, closed 616, orphaned 0, timewait 28)
+/proc/net rows: tcp=94 tcp6=30
+
+=== breakdown over set 2's members, 1,000 calls each, 3 passes (readlinks alone, one sock_diag LISTEN dump per family alone, /proc/net/tcp{,6} parse alone)
+readlinks_only p50=0.701ms p99=0.948ms
+diag_dump_only p50=0.050ms p99=0.120ms
+proc_tables_only p50=3.070ms p99=4.546ms
+readlinks_only p50=0.709ms p99=1.157ms
+diag_dump_only p50=0.053ms p99=0.110ms
+proc_tables_only p50=3.115ms p99=4.755ms
+readlinks_only p50=0.743ms p99=1.154ms
+diag_dump_only p50=0.058ms p99=0.195ms
+proc_tables_only p50=3.088ms p99=4.382ms

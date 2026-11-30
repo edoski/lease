@@ -1,0 +1,314 @@
+# E4 rerun on OVH, 30 Nov 2026. Data dir ~/.lx/e4/data on /dev/md3 (ext4, RAID0 over 2 NVMe). Built: CGO_ENABLED=0 go build (Go 1.26.11 linux/amd64).
+
+=== ext4 run 1 21:19:55
+before:
+uptime: 4.84, 2.40, 1.53
+free -g: total=31 used=10 free=2 avail=20
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.149ms p99=5.146ms max=7.471ms over20ms=0
+dir_sync p50=4.148ms p99=6.167ms max=8.558ms over20ms=0
+whole_replace p50=8.378ms p99=11.669ms max=13.737ms over20ms=0
+last_content_on_disk=true
+after:
+uptime: 4.71, 2.45, 1.56
+free -g: total=31 used=10 free=2 avail=20
+nvme sectors written during run (both drives): 179064 (87 MiB)
+=== ext4 run 2 21:20:03
+before:
+uptime: 4.71, 2.45, 1.56
+free -g: total=31 used=10 free=2 avail=20
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.170ms p99=13.095ms max=24.168ms over20ms=2
+dir_sync p50=4.162ms p99=13.099ms max=16.642ms over20ms=0
+whole_replace p50=8.413ms p99=22.830ms max=30.343ms over20ms=22
+last_content_on_disk=true
+after:
+uptime: 5.40, 2.67, 1.64
+free -g: total=31 used=10 free=3 avail=20
+nvme sectors written during run (both drives): 390008 (190 MiB)
+=== ext4 run 3 21:20:13
+before:
+uptime: 5.40, 2.67, 1.64
+free -g: total=31 used=10 free=3 avail=20
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.145ms p99=9.226ms max=10.646ms over20ms=0
+dir_sync p50=4.146ms p99=9.347ms max=11.590ms over20ms=0
+whole_replace p50=8.382ms p99=17.002ms max=21.515ms over20ms=2
+last_content_on_disk=true
+after:
+uptime: 5.45, 2.72, 1.66
+free -g: total=31 used=10 free=3 avail=20
+nvme sectors written during run (both drives): 384448 (187 MiB)
+=== ext4 run 4 21:20:22
+before:
+uptime: 5.45, 2.72, 1.66
+free -g: total=31 used=10 free=3 avail=20
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.207ms p99=9.419ms max=14.159ms over20ms=0
+dir_sync p50=4.186ms p99=9.489ms max=13.451ms over20ms=0
+whole_replace p50=8.828ms p99=18.101ms max=20.888ms over20ms=2
+last_content_on_disk=true
+after:
+uptime: 5.30, 2.78, 1.69
+free -g: total=31 used=11 free=1 avail=19
+nvme sectors written during run (both drives): 819896 (400 MiB)
+=== ext4 run 5 21:20:33
+before:
+uptime: 5.30, 2.78, 1.69
+free -g: total=31 used=11 free=1 avail=19
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=7.699ms p99=15.942ms max=26.617ms over20ms=1
+dir_sync p50=8.166ms p99=16.368ms max=33.317ms over20ms=3
+whole_replace p50=15.808ms p99=31.014ms max=45.728ms over20ms=209
+last_content_on_disk=true
+after:
+uptime: 7.13, 3.39, 1.92
+free -g: total=31 used=13 free=0 avail=17
+nvme sectors written during run (both drives): 649024 (316 MiB)
+=== ext4 run 6 21:20:49
+before:
+uptime: 7.13, 3.39, 1.92
+free -g: total=31 used=13 free=0 avail=17
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=7.271ms p99=10.246ms max=14.890ms over20ms=0
+dir_sync p50=8.183ms p99=10.450ms max=16.414ms over20ms=0
+whole_replace p50=15.509ms p99=19.817ms max=30.166ms over20ms=10
+last_content_on_disk=true
+after:
+uptime: 6.51, 3.44, 1.96
+free -g: total=31 used=14 free=0 avail=16
+nvme sectors written during run (both drives): 436136 (212 MiB)
+=== ext4 run 7 21:21:03
+before:
+uptime: 6.51, 3.44, 1.96
+free -g: total=31 used=14 free=0 avail=16
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.147ms p99=8.481ms max=12.528ms over20ms=0
+dir_sync p50=4.146ms p99=8.472ms max=11.442ms over20ms=0
+whole_replace p50=8.304ms p99=16.937ms max=17.769ms over20ms=0
+last_content_on_disk=true
+after:
+uptime: 6.55, 3.50, 1.98
+free -g: total=31 used=14 free=0 avail=17
+nvme sectors written during run (both drives): 452496 (220 MiB)
+=== ext4 run 8 21:21:12
+before:
+uptime: 6.55, 3.50, 1.98
+free -g: total=31 used=14 free=0 avail=17
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.148ms p99=5.930ms max=8.487ms over20ms=0
+dir_sync p50=4.136ms p99=5.581ms max=8.455ms over20ms=0
+whole_replace p50=7.499ms p99=11.205ms max=14.567ms over20ms=0
+last_content_on_disk=true
+after:
+uptime: 6.23, 3.53, 2.01
+free -g: total=31 used=14 free=0 avail=17
+nvme sectors written during run (both drives): 192232 (93 MiB)
+=== ext4 run 9 21:21:20
+before:
+uptime: 6.23, 3.53, 2.01
+free -g: total=31 used=14 free=0 avail=17
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.539ms p99=11.095ms max=23.986ms over20ms=2
+dir_sync p50=4.189ms p99=9.909ms max=24.613ms over20ms=1
+whole_replace p50=9.428ms p99=20.339ms max=30.793ms over20ms=11
+last_content_on_disk=true
+after:
+uptime: 5.73, 3.51, 2.02
+free -g: total=31 used=14 free=0 avail=17
+nvme sectors written during run (both drives): 423640 (206 MiB)
+=== ext4 run 10 21:21:30
+before:
+uptime: 5.73, 3.51, 2.02
+free -g: total=31 used=14 free=0 avail=17
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.137ms p99=7.581ms max=24.798ms over20ms=1
+dir_sync p50=4.141ms p99=7.897ms max=8.817ms over20ms=0
+whole_replace p50=8.031ms p99=14.978ms max=29.130ms over20ms=1
+last_content_on_disk=true
+after:
+uptime: 5.39, 3.51, 2.04
+free -g: total=31 used=14 free=0 avail=17
+nvme sectors written during run (both drives): 176896 (86 MiB)
+=== ext4-gated run 11 21:22:14 (gate: 1-min load < 6, waited 0s)
+before:
+uptime: 4.52, 3.50, 2.09
+free -g: total=31 used=14 free=2 avail=17
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.155ms p99=7.522ms max=10.422ms over20ms=0
+dir_sync p50=4.137ms p99=7.920ms max=9.420ms over20ms=0
+whole_replace p50=8.261ms p99=12.157ms max=19.079ms over20ms=0
+last_content_on_disk=true
+after:
+uptime: 4.48, 3.51, 2.10
+free -g: total=31 used=14 free=1 avail=17
+nvme sectors written during run (both drives): 200760 (98 MiB)
+=== ext4-gated run 12 21:22:22 (gate: 1-min load < 6, waited 0s)
+before:
+uptime: 4.48, 3.51, 2.10
+free -g: total=31 used=14 free=1 avail=17
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.148ms p99=5.537ms max=7.983ms over20ms=0
+dir_sync p50=4.135ms p99=6.113ms max=9.063ms over20ms=0
+whole_replace p50=8.343ms p99=11.424ms max=14.237ms over20ms=0
+last_content_on_disk=true
+after:
+uptime: 4.25, 3.49, 2.11
+free -g: total=31 used=14 free=1 avail=16
+nvme sectors written during run (both drives): 539800 (263 MiB)
+=== ext4-gated run 13 21:22:30 (gate: 1-min load < 6, waited 0s)
+before:
+uptime: 4.25, 3.49, 2.11
+free -g: total=31 used=14 free=1 avail=16
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.197ms p99=7.468ms max=25.278ms over20ms=1
+dir_sync p50=4.161ms p99=7.686ms max=24.454ms over20ms=1
+whole_replace p50=8.468ms p99=14.912ms max=31.981ms over20ms=4
+last_content_on_disk=true
+after:
+uptime: 4.14, 3.49, 2.12
+free -g: total=31 used=14 free=1 avail=16
+nvme sectors written during run (both drives): 217280 (106 MiB)
+=== ext4-gated run 14 21:22:40 (gate: 1-min load < 6, waited 0s)
+before:
+uptime: 4.14, 3.49, 2.12
+free -g: total=31 used=14 free=1 avail=16
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.144ms p99=5.143ms max=9.239ms over20ms=0
+dir_sync p50=4.128ms p99=4.698ms max=8.421ms over20ms=0
+whole_replace p50=8.298ms p99=9.430ms max=17.810ms over20ms=0
+last_content_on_disk=true
+after:
+uptime: 3.96, 3.48, 2.13
+free -g: total=31 used=14 free=1 avail=16
+nvme sectors written during run (both drives): 186864 (91 MiB)
+=== ext4-gated run 15 21:22:48 (gate: 1-min load < 6, waited 0s)
+before:
+uptime: 3.96, 3.48, 2.13
+free -g: total=31 used=14 free=1 avail=16
+dir=/home/edo/.lx/e4/data n=1000
+file_sync p50=4.135ms p99=4.529ms max=6.957ms over20ms=0
+dir_sync p50=4.113ms p99=4.371ms max=7.861ms over20ms=0
+whole_replace p50=8.265ms p99=8.907ms max=11.294ms over20ms=0
+last_content_on_disk=true
+after:
+uptime: 3.97, 3.49, 2.14
+free -g: total=31 used=13 free=2 avail=17
+nvme sectors written during run (both drives): 180528 (88 MiB)
+=== ext4-journal run 1 21:23:02 (gate: 1-min load < 6, waited 0s)
+before:
+uptime: 3.89, 3.48, 2.15
+free -g: total=31 used=13 free=2 avail=17
+dir=/home/edo/.lx/e4/data n=1000
+journal_append_sync p50=4.224ms p99=8.281ms max=25.266ms over20ms=1
+after:
+uptime: 4.62, 3.64, 2.21
+free -g: total=31 used=13 free=1 avail=17
+nvme sectors written during run (both drives): 241168 (117 MiB)
+=== ext4-journal run 2 21:23:08 (gate: 1-min load < 6, waited 0s)
+before:
+uptime: 4.62, 3.64, 2.21
+free -g: total=31 used=13 free=1 avail=17
+dir=/home/edo/.lx/e4/data n=1000
+journal_append_sync p50=4.193ms p99=5.324ms max=8.340ms over20ms=0
+after:
+uptime: 5.13, 3.76, 2.26
+free -g: total=31 used=14 free=1 avail=16
+nvme sectors written during run (both drives): 148064 (72 MiB)
+=== ext4-journal run 3 21:23:12 (gate: 1-min load < 6, waited 0s)
+before:
+uptime: 5.13, 3.76, 2.26
+free -g: total=31 used=14 free=1 avail=16
+dir=/home/edo/.lx/e4/data n=1000
+journal_append_sync p50=4.196ms p99=7.908ms max=12.258ms over20ms=0
+after:
+uptime: 5.04, 3.76, 2.27
+free -g: total=31 used=14 free=0 avail=16
+nvme sectors written during run (both drives): 273120 (133 MiB)
+=== tmpfs run 1 21:23:16
+before:
+uptime: 5.04, 3.76, 2.27
+free -g: total=31 used=14 free=0 avail=16
+dir=/dev/shm/lx-e4 n=1000
+file_sync p50=0.000ms p99=0.000ms max=0.012ms over20ms=0
+dir_sync p50=0.000ms p99=0.000ms max=0.008ms over20ms=0
+whole_replace p50=0.028ms p99=0.053ms max=0.079ms over20ms=0
+last_content_on_disk=true
+after:
+uptime: 5.04, 3.76, 2.27
+free -g: total=31 used=14 free=0 avail=16
+nvme sectors written during run (both drives): 496 (0 MiB)
+=== tmpfs run 2 21:23:16
+before:
+uptime: 5.04, 3.76, 2.27
+free -g: total=31 used=14 free=0 avail=16
+dir=/dev/shm/lx-e4 n=1000
+file_sync p50=0.000ms p99=0.000ms max=0.000ms over20ms=0
+dir_sync p50=0.000ms p99=0.000ms max=0.007ms over20ms=0
+whole_replace p50=0.027ms p99=0.052ms max=0.093ms over20ms=0
+last_content_on_disk=true
+after:
+uptime: 5.04, 3.76, 2.27
+free -g: total=31 used=14 free=0 avail=16
+nvme sectors written during run (both drives): 0 (0 MiB)
+=== tmpfs run 3 21:23:16
+before:
+uptime: 5.04, 3.76, 2.27
+free -g: total=31 used=14 free=0 avail=16
+dir=/dev/shm/lx-e4 n=1000
+file_sync p50=0.000ms p99=0.000ms max=0.005ms over20ms=0
+dir_sync p50=0.000ms p99=0.000ms max=0.015ms over20ms=0
+whole_replace p50=0.025ms p99=0.047ms max=0.066ms over20ms=0
+last_content_on_disk=true
+after:
+uptime: 5.04, 3.76, 2.27
+free -g: total=31 used=14 free=0 avail=16
+nvme sectors written during run (both drives): 0 (0 MiB)
+
+=== pg_test_fsync -s 3 -f ~/.lx/e4/pg/pg_test_fsync.out
+before:
+ 21:23:16 up 4 days, 21:45,  1 user,  load average: 5.04, 3.76, 2.27
+               total        used        free      shared  buff/cache   available
+Mem:              31          14           0           1          18          16
+Swap:              0           0           0
+3 seconds per test
+O_DIRECT supported on this platform for open_datasync and open_sync.
+
+Compare file sync methods using one 8kB write:
+(in "wal_sync_method" preference order, except fdatasync is Linux's default)
+        open_datasync                       268.180 ops/sec    3729 usecs/op
+        fdatasync                           769.448 ops/sec    1300 usecs/op
+        fsync                               237.702 ops/sec    4207 usecs/op
+        fsync_writethrough                              n/a
+        open_sync                           241.053 ops/sec    4148 usecs/op
+
+Compare file sync methods using two 8kB writes:
+(in "wal_sync_method" preference order, except fdatasync is Linux's default)
+        open_datasync                       129.733 ops/sec    7708 usecs/op
+        fdatasync                           766.096 ops/sec    1305 usecs/op
+        fsync                               203.168 ops/sec    4922 usecs/op
+        fsync_writethrough                              n/a
+        open_sync                            96.308 ops/sec   10383 usecs/op
+
+Compare open_sync with different write sizes:
+(This is designed to compare the cost of writing 16kB in different write
+open_sync sizes.)
+         1 * 16kB open_sync write           241.631 ops/sec    4139 usecs/op
+         2 *  8kB open_sync writes          119.126 ops/sec    8394 usecs/op
+         4 *  4kB open_sync writes           59.653 ops/sec   16764 usecs/op
+         8 *  2kB open_sync writes           26.529 ops/sec   37695 usecs/op
+        16 *  1kB open_sync writes           13.488 ops/sec   74138 usecs/op
+
+Test if fsync on non-write file descriptor is honored:
+(If the times are similar, fsync() can sync data written on a different
+descriptor.)
+        write, fsync, close                 238.805 ops/sec    4188 usecs/op
+        write, close, fsync                 238.922 ops/sec    4185 usecs/op
+
+Non-sync'ed 8kB writes:
+        write                           1013406.946 ops/sec       1 usecs/op
+after:
+ 21:24:04 up 4 days, 21:46,  0 users,  load average: 4.51, 3.85, 2.38
+               total        used        free      shared  buff/cache   available
+Mem:              31          14           1           1          17          17
+Swap:              0           0           0
