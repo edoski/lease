@@ -24,6 +24,13 @@ jobs:
         run: go test ./core/... ./journal/... ./world/... ./dst/... -count=1 -timeout 30m -v
       - name: lease-t3 (owner protocol, T3 reader, hooks, installer)
         run: go test ./owner/... ./t3/... ./cmd/... -count=1 -v
+      - name: the macOS platform vets and compiles (no cgo; its real-OS checks run on the Mac, docs/macos.md)
+        env:
+          GOOS: darwin
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./platform/...
+          go test -c -o /dev/null ./platform/darwin
       - name: Linux platform conformance, under a lingering systemd user manager
         run: |
           sudo loginctl enable-linger "$USER"
