@@ -566,10 +566,15 @@ func (s *Sim) fault() {
 		s.w.toolGone["/usr/bin/server"] = !s.w.toolGone["/usr/bin/server"]
 	case 8:
 		if s.cfg.Crashes {
-			if s.rng.IntN(2) == 0 {
+			switch s.rng.IntN(4) {
+			case 0:
+				s.crashMachine()
+			case 1:
 				s.killLeased() // a process and the daemon die together
+				s.crash()
+			default:
+				s.crash()
 			}
-			s.crash()
 		}
 	case 9: // an owner source misreads for a moment
 		s.misreadUntil = s.now + s.dur(1, 60)

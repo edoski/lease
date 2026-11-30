@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/journal"
+	"github.com/edoski/lease/world"
 )
 
 // root is the fake machine's lease root.
@@ -51,12 +53,14 @@ type World struct {
 	exes     map[string]bool   // absolute paths of installed programs
 	inputs   map[string]uint64 // a job's inputs content, by job name
 	toolGone map[string]bool
+	plans    map[string][]byte // each lease folder's plan.json, by key
 }
 
 func newWorld(s *Sim) *World {
 	return &World{
 		sim: s, procs: map[int]*wproc{}, folders: map[string]*wfolder{}, objects: map[string]*wobj{},
 		listen: map[uint16]int{}, exes: map[string]bool{}, inputs: map[string]uint64{}, toolGone: map[string]bool{},
+		plans: map[string][]byte{},
 	}
 }
 
@@ -223,8 +227,9 @@ func (w *World) rmdir(d core.DirMade, key core.Key) {
 	delete(w.folders, path)
 }
 
-// sweep removes the lease folder without following links.
+// sweep removes the lease folder, plan.json included, without following links.
 func (w *World) sweep(key core.Key) {
+	delete(w.plans, string(key))
 	prefix := fmt.Sprintf("%s/%s/", root, key)
 	for _, path := range sortedKeys(w.folders) {
 		if strings.HasPrefix(path+"/", prefix) || path+"/" == prefix {
@@ -273,6 +278,70 @@ func (w *World) listenerOf(port uint16) core.Listener {
 		return core.Listener{Port: port, Found: true}
 	}
 	return core.Listener{Port: port, Found: true, Owner: m}
+}
+
+// ---------- what the reconcile pass reads, and plan.json ----------
+
+// Same is Platform.Same.
+func (w *World) Same(h core.ProcHandle) bool { return w.same(h) }
+
+// WritePlan writes a lease folder's plan.json.
+func (w *World) WritePlan(l *core.Lease) error {
+	w.plans[string(l.Key)] = journal.EncodeLease(l)
+	return nil
+}
+
+func (w *World) ReadPlan(k core.Key) ([]byte, bool, error) {
+	b, ok := w.plans[string(k)]
+	return b, ok, nil
+}
+
+// Leftovers is a scan of the root: lease folders and plan.json files, the
+// marks of live processes and the labels of running objects.
+func (w *World) Leftovers() (world.Leftovers, error) {
+	out := world.Leftovers{Leases: map[core.Key][]string{}}
+	add := func(k core.Key, step string) {
+		if step != "" && !slices.Contains(out.Leases[k], step) {
+			out.Leases[k] = append(out.Leases[k], step)
+		} else if _, ok := out.Leases[k]; !ok {
+			out.Leases[k] = nil
+		}
+	}
+	for _, path := range sortedKeys(w.folders) {
+		if rest, ok := strings.CutPrefix(path, string(root)+"/"); ok {
+			add(core.Key(strings.SplitN(rest, "/", 2)[0]), "")
+		}
+	}
+	for _, k := range sortedKeys(w.plans) {
+		add(core.Key(k), "")
+	}
+	for _, pid := range sortedPids(w.procs) {
+		rest, ok := strings.CutPrefix(w.procs[pid].tmpdir, string(root)+"/")
+		if !ok {
+			continue
+		}
+		parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
+		switch {
+		case len(parts) == 2 && parts[0] == "c":
+			if !slices.Contains(out.Calls, core.CallID(parts[1])) {
+				out.Calls = append(out.Calls, core.CallID(parts[1]))
+			}
+		case len(parts) == 3 && parts[1] == "tmp":
+			add(core.Key(parts[0]), parts[2])
+		}
+	}
+	for _, ref := range sortedKeys(w.objects) {
+		o := w.objects[ref]
+		if o.foreign || !o.running {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(ref, "lease-"); ok {
+			if k, step, ok := strings.Cut(rest, "-"); ok {
+				add(core.Key(k), step)
+			}
+		}
+	}
+	return out, nil
 }
 
 // ---------- sorted views, for determinism ----------

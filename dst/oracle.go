@@ -176,14 +176,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 }
 
 // idle: nothing of the lease is queued or in flight.
-func (o *oracle) idle(id core.LeaseID) bool {
-	for _, client := range []bool{false, true} {
-		if q := o.s.queues[core.Queue{Lease: id, Client: client}]; q != nil && (q.flight != nil || len(q.items) > 0) {
-			return false
-		}
-	}
-	return true
-}
+func (o *oracle) idle(id core.LeaseID) bool { return o.s.x.Idle(id) }
 
 // restarted checks I13: a restart touches nothing that is up. A lease
 // recorded ready with every process alive, and still wanted, stays ready, and
@@ -474,8 +467,8 @@ func (o *oracle) othersLive(l *core.Lease) bool {
 // onDisk checks I1 where the fake executor destroys or makes a driver
 // object: the record the effect was issued with is on disk.
 func (o *oracle) onDisk(it item, what string) {
-	if o.s.durable < it.durable {
-		o.s.violate("I1", "%s (%T) ran before its record was on disk (%d of %d)", what, it.e, o.s.durable, it.durable)
+	if o.s.disk.durable < it.durable {
+		o.s.violate("I1", "%s (%T) ran before its record was on disk (%d of %d)", what, it.e, o.s.disk.durable, it.durable)
 	}
 }
 
@@ -586,7 +579,11 @@ func servedPorts(exports []core.EnvVar) []uint16 {
 func (o *oracle) afterRecover() {
 	s := o.s
 	for id := range s.st.Calls {
-		if c := s.calls[id]; c == nil || !c.proc.alive {
+		c := s.calls[id]
+		switch {
+		case c != nil && !c.proc.alive && s.w.procs[c.proc.pid] != nil:
+			s.violate("I3", "call %s kept across a restart: its CLI's reused pid %d passed for the CLI", id, c.proc.pid)
+		case c == nil || !c.proc.alive:
 			s.violate("I12", "call %s outlived its CLI across a restart", id)
 		}
 	}
@@ -603,12 +600,12 @@ func (o *oracle) afterRecover() {
 func (o *oracle) always() {
 	s := o.s
 	for id, f := range o.flights {
-		q := s.queues[core.Queue{Lease: id}]
-		if q == nil || q.flight == nil {
+		it := s.flight[core.Queue{Lease: id}]
+		if it == nil {
 			delete(o.flights, id)
 			continue
 		}
-		if _, starting := q.flight.e.(core.StartStep); !starting || !q.begun || q.flight.issuedAt != f.issued {
+		if _, starting := it.e.(core.StartStep); !starting || it.issuedAt != f.issued {
 			delete(o.flights, id)
 			continue
 		}
@@ -649,6 +646,10 @@ func (o *oracle) quiescent() {
 			s.violate("L1", "folder %s left", path)
 			return
 		}
+	}
+	for _, k := range sortedKeys(s.w.plans) {
+		s.violate("L1", "plan.json of %s left", k)
+		return
 	}
 }
 

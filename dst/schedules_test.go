@@ -44,3 +44,24 @@ func TestEndedMisreadCorrectsItself(t *testing.T) {
 		t.Fatalf("the misread never shed, or never journaled its Ended read: %v", reached)
 	}
 }
+
+// Fsyncs counted per verb over the real executor: a ready get pays none.
+func TestFsyncsPerVerb(t *testing.T) {
+	counts, err := FsyncsPerVerb(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range counts {
+		t.Logf("%-48s %d fsyncs (reply code %d)", c.Verb, c.Fsyncs, c.Reply)
+		switch c.Verb {
+		case "get, ready", "get <id> by another owner, ready":
+			if c.Fsyncs != 0 || c.Reply != core.OK {
+				t.Errorf("%s: %d fsyncs, reply %d; want 0 and OK", c.Verb, c.Fsyncs, c.Reply)
+			}
+		case "get, new lease with a container", "stop (shed)", "rm", "owner settles: shed, then delete on the confirm":
+			if c.Fsyncs == 0 {
+				t.Errorf("%s destroyed or made an object with no fsync", c.Verb)
+			}
+		}
+	}
+}
