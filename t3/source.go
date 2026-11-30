@@ -2,6 +2,7 @@ package t3
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ type Source struct {
 
 	mu     sync.Mutex
 	r      *Reader
+	file   os.FileInfo      // the file r has open
 	asked  map[string]Phase // the last request's owners and their answers
 	notify func([]string)
 }
@@ -28,16 +30,26 @@ func NewSource(path string) *Source { return &Source{Path: path} }
 
 func (s *Source) Schemes() []string { return []string{Scheme} }
 
+// reader keeps one reader open while T3's database stays the same file, and
+// reopens it when T3 replaces the file, so no answer comes from a file T3 no
+// longer writes.
 func (s *Source) reader() (*Reader, error) {
-	if s.r != nil {
-		return s.r, nil
+	fi, err := os.Stat(s.Path)
+	if s.r != nil && (err != nil || !os.SameFile(fi, s.file)) {
+		s.r.Close()
+		s.r = nil
 	}
-	r, err := Open(s.Path)
 	if err != nil {
 		return nil, unreachable(err)
 	}
-	s.r = r
-	return r, nil
+	if s.r == nil {
+		r, err := Open(s.Path)
+		if err != nil {
+			return nil, unreachable(err)
+		}
+		s.r, s.file = r, fi
+	}
+	return s.r, nil
 }
 
 func (s *Source) read(owners []string) []Result {
@@ -126,16 +138,22 @@ func (s *Source) Watch(ctx context.Context, conn *owner.Conn) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case err := <-w.Errors:
-			return err
-		case ev := <-w.Events:
+		case _, ok := <-w.Errors:
+			if !ok {
+				return nil
+			}
+			// an overflow may have dropped a write: recheck, keep watching
+		case ev, ok := <-w.Events:
+			if !ok {
+				return nil
+			}
 			if !strings.HasPrefix(filepath.Base(ev.Name), base) || !ev.Has(fsnotify.Write|fsnotify.Create) {
 				continue
 			}
-			select {
-			case kick <- struct{}{}:
-			default:
-			}
+		}
+		select {
+		case kick <- struct{}{}:
+		default:
 		}
 	}
 }

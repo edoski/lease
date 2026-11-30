@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -63,5 +64,26 @@ func TestWatchSendsChanged(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no changed hint within 5 s of the settle")
+	}
+}
+
+// When T3 replaces its database file, answers come from the new file.
+func TestSourceFollowsAReplacedFile(t *testing.T) {
+	f := newFixture(t)
+	f.thread("a", "A", nil, false, "")
+	src := NewSource(f.path)
+	if got := src.Phase(phaseParams("t3:thread/a"))[0].Phase; got != "active" {
+		t.Fatalf("before: %s", got)
+	}
+	g := newFixture(t)
+	g.thread("a", "A", "settled", false, "")
+	g.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+	if err := os.Rename(g.path, f.path); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(f.path + "-wal")
+	os.Remove(f.path + "-shm")
+	if got := src.Phase(phaseParams("t3:thread/a"))[0].Phase; got != "ended" {
+		t.Fatalf("after the replace: %s, want ended from the new file", got)
 	}
 }

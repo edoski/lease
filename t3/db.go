@@ -274,11 +274,11 @@ func (r *Reader) Ancestors(ctx context.Context, owner string) ([]string, error) 
 	for id := o.Thread; len(seen) <= 64; {
 		var parent sql.NullString
 		err := tx.QueryRowContext(ctx, `SELECT json_extract(payload_json, '$.lineage.parentThreadId') FROM `+threadsTable+` WHERE thread_id = ?`, id).Scan(&parent)
-		if errors.Is(err, sql.ErrNoRows) || !parent.Valid || parent.String == "" || seen[parent.String] {
-			break
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, unreachable(err)
+		}
+		if err != nil || !parent.Valid || parent.String == "" || seen[parent.String] {
+			break
 		}
 		id = parent.String
 		seen[id] = true
