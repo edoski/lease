@@ -103,3 +103,5 @@ T3 runs there under `/home/edo/.t3`. From a checkout of this repo at the merged 
 1. `go run ./scripts/t3check` (its database defaults to `~/.t3/userdata/statev2.sqlite`; pass `--db` if T3CODE_HOME differs). It must print `PASSED`, and the box's batch times go in its report.
 2. The probe: launch one idle throwaway thread on the box (`t3_thread_launch`, no message), then `go run ./cmd/lease-t3 phase t3:thread/<id>` after each of: launch, `t3_thread_organize settle`, `unsettle`, and a delete from T3's UI. It must read active, ended, active, ended. If the box's T3 is at another projection version, every answer reads unknown and the pin needs a bump here first.
 3. `go test ./owner/ ./t3/ ./cmd/lease-t3/` on the box.
+
+**Delete leg, Mac (30 Nov 2026):** Edo deleted the probe thread `mcp:launch:6953beff…` in T3's UI; `lease-t3 phase` then printed `ended  deleted thread "lease L7 probe thread (throwaway, Mac)"`. The Mac leg reads active, ended, active, ended.
