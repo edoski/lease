@@ -1,0 +1,82 @@
+// Command lease-t3 is lease's owner source for T3 Code (docs/design.md §5.3),
+// its own binary outside the core.
+//
+//	lease-t3 [--db PATH]                    serve lease-owner/1 on stdin and stdout (the daemon runs this)
+//	lease-t3 [--db PATH] phase OWNER…       print each owner's phase and why, one line each
+//	lease-t3 [--db PATH] ancestors OWNER    print the owner's ancestors, parent first
+//
+// The database defaults to $T3CODE_HOME/userdata/statev2.sqlite (~/.t3).
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/edoski/lease/owner"
+	"github.com/edoski/lease/t3"
+)
+
+func main() {
+	db := flag.String("db", t3.DefaultDB(), "T3's state database")
+	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: lease-t3 [--db PATH] [phase OWNER… | ancestors OWNER]")
+	}
+	flag.Parse()
+	args := flag.Args()
+	if len(args) == 0 {
+		serve(*db)
+		return
+	}
+	switch args[0] {
+	case "phase":
+		r := open(*db)
+		for _, res := range r.Phases(context.Background(), args[1:]) {
+			fmt.Printf("%s\t%s\t%s\n", res.Owner, res.Phase, res.Why)
+		}
+	case "ancestors":
+		if len(args) != 2 {
+			usage()
+		}
+		anc, err := open(*db).Ancestors(context.Background(), args[1])
+		check(err)
+		for _, a := range anc {
+			fmt.Println(a)
+		}
+	default:
+		usage()
+	}
+}
+
+func serve(db string) {
+	src := t3.NewSource(db)
+	conn := owner.NewConn(os.Stdout)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		if err := src.Watch(ctx, conn); err != nil {
+			fmt.Fprintln(os.Stderr, "lease-t3: no changed hints:", err)
+		}
+	}()
+	check(conn.Serve(os.Stdin, src))
+}
+
+func open(db string) *t3.Reader {
+	r, err := t3.Open(db)
+	check(err)
+	return r
+}
+
+func check(err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", filepath.Base(os.Args[0]), err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	flag.Usage()
+	os.Exit(2)
+}
