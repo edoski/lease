@@ -19,7 +19,7 @@ description: Get ports, Postgres, containers and dev sandboxes on this machine t
 - `lease ls` lists your leases; `lease why <lease|pid|port|path>` says who owns something and why it is in its state.
 - `lease logs <lease> [step]` reads a failed step's output; `lease stop <lease>` sheds it (the next use resumes it); `lease rm <lease>` deletes it.
 
-**Recipes** are each repo's `lease.toml`, read from your checkout's root:
+**Recipes** are each repo's `lease.toml`, read from your checkout's root. A checkout with no `lease.toml` answers `no-recipe`: use that repo's own tooling, as its `next` says.
 
 | Repo | Recipe | Use |
 |---|---|---|
@@ -30,9 +30,9 @@ description: Get ports, Postgres, containers and dev sandboxes on this machine t
 | gtm | `workos` | WorkOS sign-in on port 5173, one per machine |
 | gtm | `gate-db` | `lease run gate-db -- pnpm verify` |
 
-Without a recipe, ask for a kind: `lease get pg major=17 extensions=vector` (a bare kind's exports, such as `url.postgres`, are read with `printenv url.postgres`), or `lease get container image=redis:7`. You get exactly what you ask for or a refusal, never a substitute.
+Without a recipe, ask for a kind: `lease get pg major=17 extensions=vector` prints `url.postgres=…`, and `lease run pg major=17 -- sh -c 'psql "$(printenv url.postgres)"'` gets it in the command's environment. Containers are `lease get container image=redis:7`. You get exactly what you ask for or a refusal, never a substitute.
 
-**Errors** are one line, `lease: <code>: <cause>; next: <command>`: run the `next`. Exit 3 means still starting: rerun the same command. Exit 5 means something outside lease answers on its port: `lease why <port>`.
+**Errors** are one line, `lease: <code>: <cause>; next: <command>`: run the `next`. Exit 3 means still waiting (starting, shedding, or behind a quiet run): rerun the same command. Exit 5 means something outside lease answers on its port: `lease why <port>`.
 
 **Timing work** (benchmarks, renders, perf runs): `lease run --quiet -- <cmd>` waits until no other lease work runs and keeps new lease work waiting until it ends. It can wait minutes: use `run_in_background` and `--max 3600`.
 
