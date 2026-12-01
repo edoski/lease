@@ -199,6 +199,7 @@ func (o *owners) ask(a core.AskOwners) {
 			}
 		}
 	}
+	o.d.batches++ // the idle exit waits for it; each source's answer is bounded
 	go func() {
 		got := map[core.OwnerURI]core.Answer{}
 		byScheme := map[string][]string{}
@@ -227,7 +228,10 @@ func (o *owners) ask(a core.AskOwners) {
 				got[ow] = an
 			}
 		}
-		o.d.post(func() { o.d.deliver(core.Answers{Batch: a.Batch, Got: got}) })
+		o.d.post(func() {
+			o.d.batches--
+			o.d.deliver(core.Answers{Batch: a.Batch, Got: got})
+		})
 	}()
 }
 

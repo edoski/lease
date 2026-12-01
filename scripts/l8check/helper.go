@@ -61,7 +61,8 @@ func helper(args []string) {
 		time.Sleep(time.Hour)
 	case "sleep": // sleep <token>
 		time.Sleep(time.Hour)
-	case "fetch": // fetch <url|-> <out> <ms> <token>: wait, fetch, record ok
+	case "fetch": // fetch <url|-> <out> <ms> <token>: record the start, wait, fetch, record ok
+		appendLine(arg(1), "started")
 		ms, _ := strconv.Atoi(arg(2))
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 		if arg(0) != "-" {
@@ -75,7 +76,7 @@ func helper(args []string) {
 				os.Exit(1)
 			}
 		}
-		os.WriteFile(arg(1), []byte("ok\n"), 0o600)
+		appendLine(arg(1), "ok")
 	case "apispawn": // apispawn <lease> <root> <out> <token>: spawn envdump through lease-client/1
 		self, _ := os.Executable()
 		body, _ := json.Marshal(map[string]any{"name": "dumper", "argv": []string{self, "helper", "envdump", arg(2), arg(3)}})
@@ -89,4 +90,13 @@ func helper(args []string) {
 	default:
 		os.Exit(2)
 	}
+}
+
+func appendLine(path, line string) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		os.Exit(1)
+	}
+	fmt.Fprintln(f, line)
+	f.Close()
 }

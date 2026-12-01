@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -354,8 +355,14 @@ func why(args []string) int {
 	if len(args) != 1 {
 		fail(wire.ExitRefused, "refused: bad params; next: lease why <lease|pid|port|path>", nil)
 	}
+	what := args[0]
+	if strings.ContainsAny(what, "/.~") {
+		if abs, err := filepath.Abs(what); err == nil {
+			what = abs // the daemon's own working directory is not the caller's
+		}
+	}
 	c := newClient()
-	rep := c.do(&wire.Request{Op: wire.OpWhy, Owner: c.owner(), What: args[0]}, nil, nil)
+	rep := c.do(&wire.Request{Op: wire.OpWhy, Owner: c.owner(), What: what}, nil, nil)
 	fmt.Print(rep.Text)
 	return rep.Code
 }

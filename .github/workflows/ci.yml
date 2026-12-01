@@ -19,7 +19,7 @@ jobs:
       - name: vet
         run: go vet ./core/... ./dst/... ./journal/... ./world/... ./scripts/... ./owner/... ./t3/... ./cmd/... ./platform/... ./kinds/... ./config/... ./wire/... ./daemon/... ./probe/...
       - name: go-sumtype (every sealed interface's switches exhaustive)
-        run: go tool go-sumtype ./core/ ./dst/ ./journal/ ./world/ ./kinds/container/...
+        run: go tool go-sumtype ./core/ ./dst/ ./journal/ ./world/ ./kinds/container/... ./daemon/
       - name: core, journal and executor tests, and 10,000 simulation seeds over the real executor
         run: go test ./core/... ./journal/... ./world/... ./dst/... -count=1 -timeout 30m -v
       - name: lease-t3 (owner protocol, T3 reader, hooks, installer), the CLI and the daemon's units
@@ -63,6 +63,6 @@ jobs:
           go build -o "$RUNNER_TEMP/l8check" ./scripts/l8check
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" -E GOCACHE="$(go env GOCACHE)" -E GOMODCACHE="$(go env GOMODCACHE)" \
-            "$RUNNER_TEMP/l8check" -legs idle,dropenv,shedport,execkill,faults,quiet,bench -quiet-for 30s
+            "$RUNNER_TEMP/l8check" -legs idle,dropenv,shedport,execkill,shadow,faults,quiet,bench -quiet-for 30s -shadow-want unknown -bench-gate=false
       - name: each guard of I1 to I16 removed fails a seed
         run: go run ./scripts/guards

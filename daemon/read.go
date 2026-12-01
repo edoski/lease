@@ -19,25 +19,56 @@ import (
 
 // read serves the verbs that only read: ls, why, logs, owns, and the
 // daemon's own state for the test suite. None of them enters the core.
+// They read a copy of the state off the loop, since they may walk folders
+// and start ps or lsof, and a ready get must never wait behind them.
 func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
-	st := d.exe.State()
-	var text string
-	code := wire.ExitOK
-	switch r.Op {
-	case wire.OpLs:
-		text = d.ls(st, r)
-	case wire.OpWhy:
-		text, code = d.why(st, r.What)
-	case wire.OpLogs:
-		text, code = d.logs(st, r)
-	case wire.OpOwns:
-		text = d.owns(st, r.Pids)
-	case wire.OpState:
-		b, _ := json.Marshal(d.snapshot(st))
+	if r.Op == wire.OpLs || r.Op == wire.OpWhy || r.Op == wire.OpLogs {
+		d.deliver(core.Hint{}) // a CLI connection asks the owners again (§5.3)
+	}
+	if r.Op == wire.OpState {
+		b, _ := json.Marshal(d.snapshot(d.exe.State()))
 		c.Write(wire.Reply{ID: r.ID, Code: wire.ExitOK, Body: b})
 		return
 	}
-	c.Write(wire.Reply{ID: r.ID, Code: code, Text: text})
+	st := copyState(d.exe.State())
+	d.lowering++ // the idle exit waits for the reply
+	go func() {
+		var text string
+		code := wire.ExitOK
+		switch r.Op {
+		case wire.OpLs:
+			text = d.ls(st, r)
+		case wire.OpWhy:
+			text, code = d.why(st, r.What)
+		case wire.OpLogs:
+			text, code = d.logs(st, r)
+		case wire.OpOwns:
+			text = d.owns(st, r.Pids)
+		}
+		c.Write(wire.Reply{ID: r.ID, Code: code, Text: text})
+		d.post(func() { d.lowering--; d.maybeIdle() })
+	}()
+}
+
+// copyState is a deep copy of what the read verbs use.
+func copyState(s *core.State) *core.State {
+	out := core.NewState()
+	for id, l := range s.Leases {
+		c := l.Clone()
+		out.Leases[id] = &c
+	}
+	for id, c := range s.Calls {
+		x := c.Clone()
+		out.Calls[id] = &x
+	}
+	for o, a := range s.Answers {
+		out.Answers[o] = a
+	}
+	for p, c := range s.Ports {
+		out.Ports[p] = c
+	}
+	out.QuietQ = slices.Clone(s.QuietQ)
+	return out
 }
 
 func ago(t core.Instant) string {
@@ -277,7 +308,7 @@ func runText(r core.StepRun) string {
 
 // logs prints a lease's step logs, the last Tail lines of each.
 func (d *Daemon) logs(st *core.State, r *wire.Request) (string, int) {
-	l := d.leaseOf(r.Target, ownerOrZero(r.Owner))
+	l := leaseIn(st, r.Target, ownerOrZero(r.Owner))
 	if l == nil {
 		return "lease: gone: no lease " + r.Target + "; next: lease ls\n", wire.ExitRefused
 	}
@@ -292,7 +323,9 @@ func (d *Daemon) logs(st *core.State, r *wire.Request) (string, int) {
 	} else {
 		ents, _ := os.ReadDir(dir)
 		for _, e := range ents {
-			names = append(names, strings.TrimSuffix(e.Name(), ".log"))
+			if n, ok := strings.CutSuffix(e.Name(), ".log"); ok {
+				names = append(names, n)
+			}
 		}
 	}
 	var b strings.Builder

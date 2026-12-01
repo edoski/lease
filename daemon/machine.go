@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -78,13 +77,14 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 		}
 		go func() { d.startExec(e, cc, fds); finish(core.ExecStarted{Call: e.Call}) }()
 	case core.StopCall:
+		d.stopping[e.Call] = true
 		go func() {
 			stopped := d.stopCall(e)
 			d.post(func() { d.stoppedOf[e.Call] = stopped })
 			finish(core.CallStopped{Call: e.Call})
 		}()
-	default:
-		d.logf("machine: unexpected %T", e)
+	case core.JournalLease, core.JournalCall, core.Tombstone, core.AskOwners, core.Reply:
+		panic(fmt.Sprintf("daemon: the executor ran %T as an effect", e)) // the executor writes, replies and asks these itself
 	}
 }
 
@@ -459,53 +459,30 @@ func (d *Daemon) startJob(ctx context.Context, e core.StartStep, st core.Job) co
 }
 
 // runJob runs a job to its end and reads its output; a launcher's leaves
-// stay in its unit.
+// stay in its unit. A JSON job's stdout is a file in the lease's folder,
+// read when the job exits: a pipe would be inherited by the leaves, and
+// with the daemon gone their next write to it would kill them (EPIPE).
 func (d *Daemon) runJob(ctx context.Context, e core.StartStep, st core.Job, cwd string) (map[string]string, error) {
 	var stdout *os.File
-	var outR *os.File
+	outPath := filepath.Join(d.leaseDir(e.Key), ".logs", st.Name+".out")
 	if st.Output.Kind == core.OutputJSON {
-		r, w, err := os.Pipe()
+		os.MkdirAll(filepath.Dir(outPath), 0o700)
+		f, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
 			return nil, err
 		}
-		stdout, outR = w, r
+		defer f.Close()
+		stdout = f
 	}
-	h, exit, err := d.spawn(e.Key, st.Name, st.Exe, st.Argv, e.Env, cwd, stdout)
-	if stdout != nil {
-		stdout.Close()
-	}
+	_, exit, err := d.spawn(e.Key, st.Name, st.Exe, st.Argv, e.Env, cwd, stdout)
 	if err != nil {
-		if outR != nil {
-			outR.Close()
-		}
 		return nil, err
 	}
-	var buf bytes.Buffer
-	copied := make(chan struct{})
-	if outR != nil {
-		logf, _ := d.openLog(e.Key, st.Name)
-		go func() {
-			defer close(copied)
-			defer outR.Close()
-			w := io.Writer(&limited{w: &buf, n: 8 << 20})
-			if logf != nil {
-				defer logf.Close()
-				w = io.MultiWriter(w, logf)
-			}
-			io.Copy(w, outR)
-		}()
-	} else {
-		close(copied)
-	}
+	var printed []byte
 	select {
 	case x := <-exit:
-		if !st.Leaves {
-			<-copied
-		} else {
-			select { // a launcher's leaves may hold the pipe; its output is written by its exit
-			case <-copied:
-			case <-time.After(2 * time.Second):
-			}
+		if stdout != nil {
+			printed, _ = os.ReadFile(outPath) // at the exit: what the job printed, before any leaf writes
 		}
 		if x.Code != 0 || x.Signal != "" {
 			return nil, &causeErr{core.Cause{Kind: "job", Line: fmt.Sprintf("%s exited %d%s", st.Name, x.Code, sigText(x.Signal))}}
@@ -514,13 +491,12 @@ func (d *Daemon) runJob(ctx context.Context, e core.StartStep, st core.Job, cwd 
 		d.p.Kill(e.Key, st.Name, "KILL", 0)
 		return nil, &causeErr{core.Cause{Kind: "not-ready", Line: fmt.Sprintf("job %s not done within %ds", st.Name, e.Within)}}
 	}
-	_ = h
 	if err := d.ready(ctx, e.ID, e.Key, st.Name, st.Ready, e.Env, nil); err != nil {
 		return nil, err
 	}
 	switch st.Output.Kind {
 	case core.OutputJSON:
-		return flatten(lastJSON(buf.Bytes()))
+		return flatten(lastJSON(printed))
 	case core.OutputFile:
 		b, err := os.ReadFile(string(st.Output.File))
 		if err != nil {
@@ -537,20 +513,6 @@ func sigText(s core.Signal) string {
 		return ""
 	}
 	return " (" + string(s) + ")"
-}
-
-type limited struct {
-	w io.Writer
-	n int
-}
-
-func (l *limited) Write(p []byte) (int, error) {
-	if l.n > 0 {
-		k := min(len(p), l.n)
-		l.w.Write(p[:k])
-		l.n -= k
-	}
-	return len(p), nil
 }
 
 // lastJSON is the JSON document a job printed: its whole stdout, or failing
@@ -809,11 +771,40 @@ func (d *Daemon) startExec(e core.StartExec, cc *callConn, fds []int) {
 		d.post(func() { d.execDone(e.Call, code) })
 		return
 	}
+	dir := string(core.TmpDir(d.root, e.Key, e.Mark.Step))
+	if g := readPgid(dir); g.id > 0 {
+		// started before a restart: the wrap, its recorded root, still runs
+		h := core.ProcHandle{Pid: g.id, StartUs: g.start}
+		if !d.p.Same(h) {
+			code, ok := readExit(status)
+			if !ok {
+				code = wireRunFailed // the wrap died without recording its command's end
+			}
+			d.post(func() { d.execDone(e.Call, code) })
+			return
+		}
+		exit := d.p.Watch(h)
+		d.post(func() { d.execRoots[e.Call] = []core.ProcHandle{h} })
+		go func() {
+			<-exit
+			code, ok := readExit(status)
+			if !ok {
+				code = wireRunFailed
+			}
+			d.post(func() { d.execExited(e.Call, h, code) })
+		}()
+		return
+	}
 	if ms := d.stepMembers(e.Key, e.Mark.Step); len(ms) > 0 {
+		// a crash fell between the wrap's spawn and its record: the command
+		// runs, so it is never started twice; its members end the exec
 		for _, h := range ms {
 			go func() {
 				<-d.p.Watch(h)
-				code, _ := readExit(status)
+				code, ok := readExit(status)
+				if !ok {
+					code = wireRunFailed
+				}
 				d.post(func() { d.execExited(e.Call, h, code) })
 			}()
 		}
@@ -837,14 +828,17 @@ func (d *Daemon) startExec(e core.StartExec, cc *callConn, fds []int) {
 		d.post(func() { d.execDone(e.Call, wireRunFailed) })
 		return
 	}
-	writePgid(string(core.TmpDir(d.root, e.Key, e.Mark.Step)), h.Pid) // the wrap leads its own session
+	writePgid(string(core.TmpDir(d.root, e.Key, e.Mark.Step)), group{id: h.Pid, start: h.StartUs}) // the wrap leads its own session
 	exit := d.p.Watch(h)
 	d.post(func() { d.execRoots[e.Call] = []core.ProcHandle{h} })
 	go func() {
 		x := <-exit
 		code, ok := readExit(status)
 		if !ok {
-			code = x.Code
+			code = x.Code // a wrap that could not start its command exits 127
+			if x.Signal != "" || x.Code < 0 {
+				code = wireRunFailed // it died without recording its command's end
+			}
 		}
 		d.post(func() { d.execExited(e.Call, h, code) })
 	}()

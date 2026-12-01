@@ -69,12 +69,14 @@ func setupContainer() int {
 			fail(4, "start-failed: brew install container: "+err.Error(), nil)
 		}
 	}
+	_, wasUp := output("container", "system", "status")
 	if err := runShown("container", "system", "start", "--enable-kernel-install"); err != nil {
 		fail(4, "start-failed: container system start: "+err.Error(), nil)
 	}
-	out, _ := output("container", "ls", "--quiet")
-	if len(out) == 0 {
-		runShown("container", "system", "stop") // nothing runs: nothing idles
+	if wasUp != nil { // setup started it: stop it again, unless a container runs
+		if out, err := output("container", "ls", "--quiet"); err == nil && out == "" {
+			runShown("container", "system", "stop")
+		}
 	}
 	fmt.Println("CONTAINER=ready")
 	return 0

@@ -12,7 +12,10 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/wire"
 )
@@ -247,8 +250,11 @@ func runChild(argv []string, env []string, tmp string) int {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	// its own group, which the daemon stops at the call's end: on macOS a
 	// leftover whose env is hidden and whose parent exited carries no
-	// readable mark, but keeps its group
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// readable mark, but keeps its group. Not on a terminal, where a
+	// background group reading or setting it would stop (SIGTTIN); there the
+	// mark alone names the call's processes.
+	setpgid := !isTerminal(0)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: setpgid}
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(sigs)
@@ -256,22 +262,32 @@ func runChild(argv []string, env []string, tmp string) int {
 		fmt.Fprintf(os.Stderr, "lease: refused: %v\n", err)
 		return 126
 	}
-	writePgid(tmp, cmd.Process.Pid)
+	if setpgid {
+		if h, ok := daemon.HandleOf(cmd.Process.Pid); ok {
+			writePgid(tmp, h.Pid, h.StartUs)
+		}
+	}
 	go func() {
 		for s := range sigs {
-			syscall.Kill(-cmd.Process.Pid, s.(syscall.Signal))
+			if setpgid {
+				syscall.Kill(-cmd.Process.Pid, s.(syscall.Signal))
+			} else {
+				cmd.Process.Signal(s)
+			}
 		}
 	}()
 	err = cmd.Wait()
 	return exitCode(cmd.ProcessState, err)
 }
 
-func writePgid(dir string, pgid int) {
+// writePgid records the command's group and its leader's start time, which
+// the daemon checks before it signals the group (I3).
+func writePgid(dir string, pgid int, start int64) {
 	if dir == "" {
 		return
 	}
 	tmp := filepath.Join(dir, ".pgid.tmp")
-	if os.WriteFile(tmp, []byte(strconv.Itoa(pgid)), 0o600) == nil {
+	if os.WriteFile(tmp, []byte(strconv.Itoa(pgid)+" "+strconv.FormatInt(start, 10)), 0o600) == nil {
 		os.Rename(tmp, filepath.Join(dir, ".pgid"))
 	}
 }
@@ -384,4 +400,10 @@ func writeStatus(path string, code int) {
 	if os.WriteFile(tmp, []byte(strconv.Itoa(code)+"\n"), 0o600) == nil {
 		os.Rename(tmp, path)
 	}
+}
+
+// isTerminal reports whether fd is a terminal.
+func isTerminal(fd int) bool {
+	_, err := unix.IoctlGetTermios(fd, ioctlGetTermios)
+	return err == nil
 }

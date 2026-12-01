@@ -78,7 +78,10 @@ func (d *Daemon) arm(id core.ReqID, p *pending, max float64) {
 
 // leaseOf resolves a target to a live lease: its id, or the owner's name.
 func (d *Daemon) leaseOf(target string, owner core.OwnerURI) *core.Lease {
-	st := d.exe.State()
+	return leaseIn(d.exe.State(), target, owner)
+}
+
+func leaseIn(st *core.State, target string, owner core.OwnerURI) *core.Lease {
 	if l := st.Leases[core.LeaseID(target)]; l != nil {
 		return l
 	}
@@ -255,8 +258,16 @@ func (d *Daemon) stopOrRmAs(c *wire.Conn, r *wire.Request, l *core.Lease, caller
 		return
 	}
 	if r.Op == wire.OpRm {
-		p.freed = duBytes(d.leaseDir(l.Key))
-		d.deliver(core.Rm{Req: id, Caller: caller, ID: l.ID})
+		d.lowering++
+		lid, dir := l.ID, d.leaseDir(l.Key)
+		go func() {
+			freed := duBytes(dir) // a folder walk, off the loop
+			d.post(func() {
+				d.lowering--
+				p.freed = freed
+				d.deliver(core.Rm{Req: id, Caller: caller, ID: lid})
+			})
+		}()
 		return
 	}
 	d.deliver(core.Stop{Req: id, Caller: caller, ID: l.ID})
@@ -290,7 +301,7 @@ func (d *Daemon) open(c *wire.Conn, pid int, r *wire.Request, fds []int) {
 		}
 		call.Exec = l.ID
 		cwd := ""
-		if r.Ctx != nil && l.Plan.Source.Checkout != "" && strings.HasPrefix(r.Ctx.Cwd, string(l.Plan.Source.Checkout)) {
+		if r.Ctx != nil && l.Plan.Source.Checkout != "" && (r.Ctx.Cwd == string(l.Plan.Source.Checkout) || strings.HasPrefix(r.Ctx.Cwd, string(l.Plan.Source.Checkout)+"/")) {
 			cwd = r.Ctx.Cwd
 		}
 		if old := d.calls[id]; old != nil {
@@ -309,9 +320,7 @@ func (d *Daemon) open(c *wire.Conn, pid int, r *wire.Request, fds []int) {
 	known := d.exe.State().Calls[id] != nil
 	rid, p := d.newReq(c, r)
 	p.call = id
-	if r.Max > 0 {
-		d.arm(rid, p, r.Max)
-	}
+	d.arm(rid, p, r.Max) // a call waiting on quiet or its exec's lease answers "waiting" at --max (I12)
 	if len(r.Ports) > 0 {
 		d.probeBusy(len(r.Ports) + 8)
 	}
@@ -342,18 +351,11 @@ func (d *Daemon) end(c *wire.Conn, pid int, r *wire.Request) {
 		d.deliver(core.Hint{}) // a CLI connection: an outside event (§5.3)
 		return
 	}
-	if _, stopping := d.stoppedOf[id]; stopping || d.calls[id] != nil {
+	if d.stopping[id] {
 		return // its StopCall is in flight; Executed answers
 	}
-	if !d.callRecorded(id) {
-		delete(d.ends, id)
-		c.Write(wire.Reply{ID: r.ID, Code: wire.ExitOK})
-	}
-}
-
-// callRecorded: the call's record is still in the journal, its stop in flight.
-func (d *Daemon) callRecorded(id core.CallID) bool {
-	return d.inflight > 0 && dirExists(string(core.CallTmpDir(d.root, id)))
+	delete(d.ends, id)
+	c.Write(wire.Reply{ID: r.ID, Code: wire.ExitOK})
 }
 
 // execExited: an exec's command ended; its CLI gets the code.

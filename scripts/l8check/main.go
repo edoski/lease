@@ -54,10 +54,12 @@ var (
 	quietDur  = flag.Duration("quiet-for", 4*time.Minute, "the quiet call's length (Daedalus: 4 minutes)")
 	benchN    = flag.Int("bench-n", 300, "ready gets per bench run")
 	benchRuns = flag.Int("bench-runs", 3, "bench runs")
+	benchGate = flag.Bool("bench-gate", true, "fail the bench leg over p50 10 ms or p99 20 ms; false only reports (a shared CI runner)")
 	faultFrom = flag.Int("fault-from", 1, "first fault point to kill at")
 	faultTo   = flag.Int("fault-to", 0, "last fault point to kill at; 0 is every point the scenario passes")
 	keep      = flag.Bool("keep", false, "leave the install and root in place at the end")
 	// the L7 probe thread on the Mac, deleted in T3's UI: lease-t3 reads it ended
+	shadowWant  = flag.String("shadow-want", "ended", "the phase lease-t3 must answer for -shadow-owner; \"\" for any")
 	shadowOwner = flag.String("shadow-owner", "t3:thread/mcp:launch:6953beff4a8fcc49c736bbfcc01f97967146c27971d6d2c69b673c4a7446838e", "a T3 owner for the shadow leg; a settled or deleted thread shows an ended answer")
 )
 
@@ -517,6 +519,10 @@ func (t *h) scenario(dir string) error {
 		return fmt.Errorf("get web: %v: %s", err, out)
 	}
 	web := kv(out, "LEASE")
+	srv := t.srvPid(web)
+	if srv == 0 {
+		return fmt.Errorf("%s has no server up", web)
+	}
 	a := exec.Command(t.bin, "run", web, "--", "/bin/sh", "-c", t.self+" helper fetch \"$WEB\" "+filepath.Join(dir, "run.out")+" 2500 "+t.token)
 	b := exec.Command(t.bin, "exec", web, "--", "/bin/sh", "-c", t.self+" helper fetch - "+filepath.Join(dir, "exec.out")+" 2500 "+t.token)
 	var aout, bout bytes.Buffer
@@ -564,9 +570,13 @@ func (t *h) scenario(dir string) error {
 		return fmt.Errorf("lease exec: %v: %s", errB, bout.String())
 	}
 	for _, f := range []string{"run.out", "exec.out"} {
-		if b, err := os.ReadFile(filepath.Join(dir, f)); err != nil || !strings.HasPrefix(string(b), "ok") {
-			return fmt.Errorf("%s: %q %v: the command did not run to its end", f, b, err)
+		b, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil || string(b) != "started\nok\n" {
+			return fmt.Errorf("%s: %q %v: each command must start once and run to its end", f, b, err)
 		}
+	}
+	if pid := t.srvPid(web); pid != srv {
+		return fmt.Errorf("the server of %s was pid %d and is %d: it was restarted, not adopted", web, srv, pid)
 	}
 	t1 := time.Now()
 	if out, err := t.lease("rm", web); err != nil {
@@ -594,6 +604,22 @@ func waitFor(c *exec.Cmd, d time.Duration) error {
 		}
 		return fmt.Errorf("%s did not end within %v", strings.Join(c.Args, " "), d)
 	}
+}
+
+// srvPid is the pid the daemon holds for a web lease's server.
+func (t *h) srvPid(id string) int {
+	s, err := t.state()
+	if err != nil {
+		return 0
+	}
+	for _, l := range s.Leases {
+		if l.ID == id {
+			var pid int
+			fmt.Sscanf(l.Runs["srv"], "up, pid %d", &pid)
+			return pid
+		}
+	}
+	return 0
 }
 
 func legFaults(t *h) error {
@@ -651,6 +677,9 @@ func legFaults(t *h) error {
 			return fmt.Errorf("killed at point %d: helpers left: %s", k, psOf(left))
 		}
 	}
+	if runs := to - *faultFrom + 1; killed < runs-2 {
+		return fmt.Errorf("the daemon was killed and relaunched in only %d of %d runs: fault injection did not fire", killed, runs)
+	}
 	fmt.Printf("  %d runs, the daemon killed and relaunched in %d; points by kind: %v; every CLI succeeded, every command ran to its end, nothing left\n", to-*faultFrom+1, killed, kinds)
 	return nil
 }
@@ -681,6 +710,9 @@ func legShadow(t *h) error {
 				line = m
 			}
 		}
+	}
+	if *shadowWant != "" && line["phase"] != *shadowWant {
+		return fmt.Errorf("lease-t3 answered %v (%v) for %s, want %s", line["phase"], line["why"], *shadowOwner, *shadowWant)
 	}
 	s, err := t.state()
 	if err != nil {
@@ -741,6 +773,10 @@ func legQuiet(t *h) error {
 	if err := o.Run(); err != nil {
 		return err
 	}
+	oTook := time.Since(oStart)
+	if oTook > 5*time.Second {
+		return fmt.Errorf("a render outside lease took %v: it was held off", oTook)
+	}
 	if err := q.Wait(); err != nil {
 		return fmt.Errorf("the quiet call: %v: %s", err, qout.String())
 	}
@@ -774,8 +810,8 @@ func legQuiet(t *h) error {
 	if ff != "" {
 		extra = append(extra, "ffmpeg")
 	}
-	fmt.Printf("  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run started %ds after it ended; the outside render started in %v; %s",
-		*quietDur, extra, qd.Round(time.Second), rsec-qEnd, time.Since(oStart).Round(time.Millisecond), lastLine(qout.String()))
+	fmt.Printf("  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run started %ds after it ended; the outside render ran in %v; %s",
+		*quietDur, extra, qd.Round(time.Second), rsec-qEnd, oTook.Round(time.Millisecond), lastLine(qout.String()))
 	return nil
 }
 
@@ -828,7 +864,7 @@ func legBench(t *h) error {
 		fmt.Printf("  %s run %d: n=%d p50=%.2fms p99=%.2fms max=%.2fms load %s→%s/%d %s\n", target, r, *benchN,
 			ms(p(0.5)), ms(p(0.99)), ms(ds[len(ds)-1]), load0, loadavg(), runtime.NumCPU(), v)
 	}
-	if over {
+	if over && *benchGate {
 		return errors.New("over the ready get's bound")
 	}
 	return nil
@@ -894,14 +930,31 @@ func legEve(t *h) error {
 		return fmt.Errorf("resume: %v: %s", err, out)
 	}
 	fmt.Printf("  shed, then resumed in %v on the same ports\n", time.Since(t0).Round(100*time.Millisecond))
-	// degrade: kill the web server eve's up left; the next get reports it,
-	// and the one after recovers by stop then up, keeping eve's data
-	pid := listener(web)
-	if pid == 0 {
-		return fmt.Errorf("nothing serves %s", web)
+	// degrade: kill eve's server, which eve's up started and nothing of
+	// eve's restarts (its web dev server may restart itself); the next get
+	// reports it, and the one after recovers by stop then up, keeping data
+	pids := listeners(server)
+	if len(pids) == 0 {
+		return fmt.Errorf("nothing serves %s", server)
 	}
-	syscall.Kill(pid, syscall.SIGTERM)
-	for deadline := time.Now().Add(10 * time.Second); refused(web) != nil && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+	for _, pid := range pids {
+		syscall.Kill(pid, syscall.SIGTERM)
+	}
+	down := time.Time{}
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if refused(server) != nil {
+			down = time.Time{}
+			continue
+		}
+		if down.IsZero() {
+			down = time.Now()
+		}
+		if time.Since(down) > time.Second {
+			break // refused for a second: the service is down, not restarting
+		}
+	}
+	if down.IsZero() || time.Since(down) < time.Second {
+		return fmt.Errorf("%s came back after its kill: eve restarts it, so it cannot degrade the lease", server)
 	}
 	out, err = t.leaseIn(*eveDir, "get", "sandbox")
 	if code := exitOf(err); code != 5 {
@@ -982,18 +1035,17 @@ func refused(url string) error {
 	return err
 }
 
-// listener is the pid listening on url's port, by the OS's own tool.
-func listener(url string) int {
+// listeners are the pids listening on url's port, by the OS's own tool.
+func listeners(url string) []int {
 	addr := strings.TrimPrefix(url, "http://")
 	_, port, _ := net.SplitHostPort(strings.SplitN(addr, "/", 2)[0])
-	out, err := exec.Command("lsof", "-nP", "-t", "-iTCP:"+port, "-sTCP:LISTEN").Output()
-	if err != nil {
-		return 0
-	}
+	out, _ := exec.Command("lsof", "-nP", "-t", "-iTCP:"+port, "-sTCP:LISTEN").Output()
+	var pids []int
 	sc := bufio.NewScanner(bytes.NewReader(out))
-	if sc.Scan() {
-		n, _ := strconv.Atoi(strings.TrimSpace(sc.Text()))
-		return n
+	for sc.Scan() {
+		if n, err := strconv.Atoi(strings.TrimSpace(sc.Text())); err == nil {
+			pids = append(pids, n)
+		}
 	}
-	return 0
+	return pids
 }

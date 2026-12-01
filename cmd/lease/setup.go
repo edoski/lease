@@ -145,18 +145,26 @@ func writeConfig(root core.AbsPath, self string) error {
 		i += len("[owner]\n")
 		text = text[:i] + line + "\n" + text[i:]
 	}
-	if _, err := config.Load(root); err != nil {
+	return replaceConfig(root, text)
+}
+
+// replaceConfig writes text as the machine config only if it parses as one.
+func replaceConfig(root core.AbsPath, text string) error {
+	check := filepath.Join(string(root), ".config-check")
+	os.MkdirAll(check, 0o700)
+	defer os.RemoveAll(check)
+	if err := os.WriteFile(config.Path(core.AbsPath(check)), []byte(text), 0o600); err != nil {
 		return err
 	}
+	if _, err := config.Load(core.AbsPath(check)); err != nil {
+		return fmt.Errorf("the edited config would not parse, so it is left as it was: %v", err)
+	}
+	path := config.Path(root)
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(text), 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	_, err = config.Load(root)
-	return err
+	return os.Rename(tmp, path)
 }
 
 // setConfigLine adds "<key> = <value>" under [table], once.
@@ -178,15 +186,7 @@ func setConfigLine(root core.AbsPath, table, key, value string) error {
 		}
 		text += "\n" + header + entry
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(text), 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	_, err := config.Load(root)
-	return err
+	return replaceConfig(root, text)
 }
 
 func runShown(name string, args ...string) error {

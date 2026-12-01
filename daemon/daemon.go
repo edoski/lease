@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -48,12 +49,14 @@ type Daemon struct {
 	pend      map[core.ReqID]*pending
 	conns     int
 	inflight  int // effects running that no queue tracks
+	batches   int // owner batches asked and not yet answered
 	lowering  int // gets being frozen or lowered off the loop
 	calls     map[core.CallID]*callConn
 	ends      map[core.CallID][]*pending
 	stoppedOf map[core.CallID][]string
 	execRoots map[core.CallID][]core.ProcHandle
-	until     []*pending // stop and rm, answered once done
+	stopping  map[core.CallID]bool // StopCall in flight
+	until     []*pending           // stop and rm, answered once done
 	owners    *owners
 	recipes   map[core.Hash]*core.RecipeFile
 	members   map[core.Key][]core.ProcHandle // the last scan's members, for I8
@@ -126,8 +129,8 @@ func Main(opt Options) error {
 		pend: map[core.ReqID]*pending{}, calls: map[core.CallID]*callConn{},
 		ends: map[core.CallID][]*pending{}, stoppedOf: map[core.CallID][]string{},
 		execRoots: map[core.CallID][]core.ProcHandle{}, recipes: map[core.Hash]*core.RecipeFile{},
-		members: map[core.Key][]core.ProcHandle{},
-		ids:     map[core.Key]core.LeaseID{}, objPorts: map[uint16]core.LeaseMark{},
+		members: map[core.Key][]core.ProcHandle{}, stopping: map[core.CallID]bool{},
+		ids: map[core.Key]core.LeaseID{}, objPorts: map[uint16]core.LeaseMark{},
 		inputs: newInputCache(), fault: newFaults(),
 	}
 	if d.errw == nil {
@@ -315,6 +318,7 @@ func (d *Daemon) Executed(in core.Input, effs []core.Effect) {
 		delete(d.stoppedOf, cs.Call)
 		delete(d.calls, cs.Call)
 		delete(d.execRoots, cs.Call)
+		delete(d.stopping, cs.Call)
 		for _, p := range d.ends[cs.Call] {
 			p.conn.Write(wire.Reply{ID: p.req.ID, Code: wire.ExitOK, Stopped: stopped, Load: loadText(d.p.Load())})
 		}
@@ -332,10 +336,12 @@ func (d *Daemon) afterReduce() {
 	for _, p := range d.until {
 		l := st.Leases[p.lease]
 		done := l == nil
+		resumed := false
 		if p.until == "shed" && l != nil {
+			_, shedding := l.State.(core.Shedding)
 			_, shed := l.State.(core.Shed)
-			_, deleting := l.State.(core.Deleting)
-			done = shed || deleting
+			resumed = !shedding && !shed
+			done = !shedding // shed, deleting, or a use resumed it meanwhile
 		}
 		if !done {
 			keep = append(keep, p)
@@ -346,6 +352,9 @@ func (d *Daemon) afterReduce() {
 			r.Text = fmt.Sprintf("REMOVED=%s FREED=%d", p.lease, p.freed)
 		} else {
 			r.Text = "SHED=" + string(p.lease)
+			if resumed {
+				r.Text += "\nWARN=" + string(p.lease) + " was used while it shed, and resumed"
+			}
 		}
 		p.conn.Write(r)
 	}
@@ -358,7 +367,7 @@ func (d *Daemon) afterReduce() {
 // idle: no connection, no call, no effect in flight, and no lease with a
 // live process or object or anything queued.
 func (d *Daemon) idle() bool {
-	if d.conns > 0 || d.inflight > 0 || d.lowering > 0 || len(d.until) > 0 {
+	if d.conns > 0 || d.inflight > 0 || d.lowering > 0 || d.batches > 0 || len(d.until) > 0 {
 		return false
 	}
 	st := d.exe.State()
@@ -481,6 +490,10 @@ func (d *Daemon) serve(c *net.UnixConn) {
 				if cc.conn == conn {
 					cc.conn = nil
 				}
+			}
+			d.until = slices.DeleteFunc(d.until, func(p *pending) bool { return p.conn == conn })
+			for id, ps := range d.ends {
+				d.ends[id] = slices.DeleteFunc(ps, func(p *pending) bool { return p.conn == conn })
 			}
 			d.conns--
 			d.maybeIdle()

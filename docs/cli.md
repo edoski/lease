@@ -29,12 +29,26 @@ lease doctor
 
 ## Measured
 
-TODO
+On this Mac (macOS 27.0, 12 cores, Homebrew 17.11, eve at `origin/dev` 9d1a564, gtm at `origin/main` b8d299e), `l8check` at the PR head:
+
+| Leg | Result |
+|---|---|
+| The ready `get` of eve's sandbox, whole CLI processes, 3 × 300 | p50 4.98 to 5.05 ms, p99 5.73 to 6.83 ms, max 6.97 ms, load 4.5 to 5.1 of 12. Before the start-cost fix, at load 9.2 to 9.7: p50 8.3 to 8.7 ms, p99 13.9 to 17.2 ms. Riskiest assumption, run first |
+| eve's recipe in a scratch checkout | ready in 8.3 to 9.2 s warm (19.9 s on its first start); shed, then resumed in 5.0 to 5.5 s on the same ports; its server killed: the next `get` exits 5, the one after runs eve's stop hook, then `up`, and is ready in 15.8 to 16.6 s, with a sentinel in eve's home kept (3/3) |
+| gtm's recipe | fails in gtm's own `netstat` check on the Mac (For G1) |
+| The daemon `SIGKILL`ed at every fault point | the scenario passes 148 points (34 appends before the write, 34 after it, 32 inputs, 24 effect starts, 24 completions), with a `lease run` and an `exec` holding a lease while a launcher lease is got, shed, resumed and removed; killed at each point in turn: every CLI succeeded, each command started once and ran to its end, the held server kept its pid, nothing was left (148/148) |
+| A CLI killed mid-exec | its command and the command's background `sleep` gone 68 to 150 ms after the kill |
+| A shed port | refused 20/20, slowest 0.23 ms |
+| `[spawn] drop_env` | `T3CODE_THREAD_ID` and a second listed variable absent from a step's, an exec's and a client spawn's environment, the recipe's own env present |
+| Shadow mode | `lease-t3` answered `ended` ("deleted thread") for the lease's owner; the lease stayed ready |
+| Daedalus's quiet check | a 4-minute `lease run --quiet` whose tree ran a `lease get`, a nested `lease run`, headless Chrome and ffmpeg took 4m0s; a plain `lease run` started as it ended; a command outside lease ran in 21 ms |
+| Zero processes with nothing leased | the daemon exits 1 s after its last work; no process of the install is left |
+| Activation | 25 to 70 ms to recover at each start; a lease `get` relaunching after an idle exit pays it once |
 
 ## For L9
 
 - **Shadow mode.** `lease-t3` runs as the daemon's child and answers every batch. A source whose scheme `[owner] acting` does not list is in shadow mode: its answers go to `<root>/shadow.jsonl`, one line per owner per batch (`at`, `batch`, `owner`, `phase`, `fresh`, `why`, and `leases`, the leases it owns and, as `held:<id>`, holds), and the core reads those owners as unknown. L9's shadow window reads that file: zero `ended` for an open thread, and every settled thread's leases named under an `ended` answer. Grades act once `[owner] acting = ["t3"]`; that is L9's one-line switch.
-- Batches go out on every CLI connection, every `changed` hint and every lease transition, off the command path. No timer asks anything.
+- Batches go out on every CLI connection (`ls`, `why` and `logs` included), every `changed` hint and every lease transition, off the command path, and the idle exit waits for a batch in flight. No timer asks anything.
 - `lease owns <pid…>` prints `<pid> <lease-id> <owner>` per leased pid, a call's lease naming its call's owner, and nothing on any failure, as the kill guard expects.
 - With nothing leased the daemon exits; shed leases need no daemon and their owners are asked at the next activation.
 
@@ -56,13 +70,19 @@ TODO
 
 ## For the OVH leg
 
-TODO
+From a checkout of this branch on the box, as `edo`, with lingering on and nothing of the suite's left (`~/.lx/l8c` absent; it touches only its own root, units `leasel8c*` and processes carrying its token, so the box's own stacks and a real `~/.lease` stay untouched):
+
+1. Scratch checkouts beside it: `git clone --shared` of amoreg-eve at `origin/dev` with `pnpm install --frozen-lockfile` in `apps/server`, and of amoreg-gtm at `origin/main` with `pnpm install --frozen-lockfile` at its root. eve and gtm need PGDG PostgreSQL 17 and 18 with pgvector (`lease setup pg 17`, `lease setup pg 18`, or the packages already there).
+2. The platform suite with the kill by a call's mark: `systemd-run --user --pipe --wait -p WorkingDirectory=$PWD -E PATH=$PATH -E HOME=$HOME -E LEASE_REQUIRE_SYSTEMD=1 go test ./platform/... -count=1`.
+3. The whole suite, once: `go build -o /tmp/l8check ./scripts/l8check && systemd-run --user --pipe --wait -p WorkingDirectory=$PWD -E PATH=$PATH -E HOME=$HOME -E GOCACHE=$(go env GOCACHE) -E GOMODCACHE=$(go env GOMODCACHE) /tmp/l8check -legs idle,dropenv,shedport,execkill,shadow,faults,quiet,bench,eve,gtm -eve <eve checkout> -gtm <gtm checkout> -shadow-owner t3:thread/<a settled or deleted thread on the box>`. It must print `PASSED`; the bench leg must show p50 ≤ 10 ms and p99 ≤ 20 ms for eve's sandbox, and the eve and gtm legs start, shed and resume.
+4. Record in this file: the bench's three runs with the box's load, the fault leg's point count, eve's and gtm's start, resume and recovery times.
 
 ## Beyond the design's text
 
 - **The binary links neither `net/http` nor sqlite.** `net/http` brings `crypto/x509`, which makes macOS load CoreFoundation and Security at every start, and `lease-t3`'s sqlite adds its own: `lease help` took 6.5 ms p50 against Go's 3.5 ms. Readiness probes send their GET through `probe`, and `lease setup` runs `lease-t3 install`. A ready `get` went from 8.3 to 5.8 ms p50.
 - **A first claim skips a band port something else listens on.** The core takes the lowest unclaimed port; the daemon probes the next candidates by a loopback connect before any request that may claim, and after a restart, and reports the busy ones (`core.Busy`). Two installs on one machine (the suite beside `~/.lease`) otherwise hand out the same port.
-- **A call's command runs in its own process group**, recorded in `<call>/.pgid`, and an exec's wrap leads its session. At the call's end the daemon stops what carries the call's mark, then the group: on macOS a leftover whose environment is hidden (an Apple binary) and whose shell exited carries no readable mark but keeps its group.
+- **A call's command runs in its own process group**, recorded with its leader's start time in `<call>/.pgid`, and an exec's wrap leads its session. At the call's end the daemon stops what carries the call's mark, then the group, while it is still the recorded one: on macOS a leftover whose environment is hidden (an Apple binary) and whose shell exited carries no readable mark but keeps its group. On a terminal the command keeps the caller's group, so reading the terminal never stops it.
+- **A JSON job's stdout is a file** in the lease folder, read at the job's exit. A pipe would pass to the launcher's leaves, and with the daemon gone their next write to it would kill them.
 - **The CLI re-attaches** after the daemon drops its connection: it dials again (activation relaunches the daemon) and resends its request, an open first. A retried `rm` that the first send already ran answers `REMOVED`.
 - **A call rebuilt from its mark** (its record lost with the daemon before the first write) takes up its owner and exec when its CLI re-attaches. The fault leg found an exec that otherwise never ran.
 - **`--max` and readiness bounds are the only clocks**, besides the Mac's 1 s floor. A probe retries with backoff inside `ready_within`; nothing polls a lease.
@@ -71,4 +91,4 @@ TODO
 
 ## Not built here
 
-`pid:` owners (unknown, so they never end); the port move with `WARN` when a foreign process took a shed lease's port (E3); I8 for a container's own address after the Mac's fallback (`CheckListeners` carries loopback ports only); `lease.slice`'s `memory.current` in `lease ls --all`; re-dialling systemd after a user-manager re-exec (L4's note); a rebuilt call's `--ports` claims. Daedalus's check runs a get, a nested run, Chrome and ffmpeg in the quiet tree, not `academy up`. `lease doctor`'s Linux checks have compiled, not run.
+`pid:` owners (unknown, so they never end); I8 matches a listener by port, not address (a `[::1]` listener passes for a `127.0.0.1` URL); the port move with `WARN` when a foreign process took a shed lease's port (E3); I8 for a container's own address after the Mac's fallback (`CheckListeners` carries loopback ports only); `lease.slice`'s `memory.current` in `lease ls --all`; re-dialling systemd after a user-manager re-exec (L4's note); a rebuilt call's `--ports` claims. Daedalus's check runs a get, a nested run, Chrome and ffmpeg in the quiet tree, not `academy up`. `lease doctor`'s Linux checks have compiled, not run.
