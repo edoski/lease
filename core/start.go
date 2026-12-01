@@ -65,6 +65,9 @@ func (r *red) claim(c Claim) (uint16, bool) {
 		if _, taken := r.s.Ports[p]; taken { // guard:I7
 			continue
 		}
+		if r.s.busy[p] {
+			continue
+		}
 		r.s.Ports[p] = c
 		return p, true
 	}
@@ -124,6 +127,10 @@ func (r *red) need(l *Lease, i int, n Need) {
 }
 
 func (r *red) lowered(l *Lease, in Lowered) {
+	if in.Added != "" {
+		r.addedLowered(l, in)
+		return
+	}
 	switch st := l.State.(type) {
 	case Starting:
 		if st.Next != in.Index {
@@ -238,8 +245,11 @@ func (r *red) startFailed(l *Lease, in StartFailed) {
 func (r *red) fail(l *Lease, i int, c Cause, tail []string) {
 	r.set(l, Failed{Step: l.Plan.Steps[i].StepName(), Cause: c, Tail: tail})
 	code := StartFail
-	if c.Kind == "foreign" {
+	switch c.Kind {
+	case "foreign":
 		code = ForeignCode
+	case "mismatch":
+		code = Mismatch
 	}
 	r.answerWaits(l, code, fmt.Sprintf("%s: %s: %s %s", l.ID, c.Kind, l.Plan.Steps[i].StepName(), c.Line))
 	r.failDependents(l)
@@ -339,6 +349,9 @@ func (r *red) notMine(l *Lease, lst Listener) {
 			r.fail(l, len(l.Plan.Steps)-1, Cause{"foreign", line}, nil)
 		}
 	case Ready:
+		// A launcher's leaves serve what the check found broken, and no
+		// exit names them.
+		staleLaunchers(l)
 		r.set(l, Degraded{Cause: Cause{"foreign", line}})
 		r.answerWaits(l, ForeignCode, "foreign: "+line)
 	default:
@@ -390,7 +403,8 @@ func (r *red) served(l *Lease) {
 				continue
 			}
 			mark := LeaseMark{l.ID, "exec-" + string(c.ID)}
-			r.emit(l, StartExec{Call: c.ID, ID: l.ID, Key: l.Key, Mark: mark, Env: stepEnv(r.s, l, Proc{Name: mark.Step})})
+			x := expander{s: r.s, l: l}
+			r.emit(l, StartExec{Call: c.ID, ID: l.ID, Key: l.Key, Mark: mark, Env: stepEnv(r.s, l, Proc{Name: mark.Step, Env: x.env(l.Plan.Env)})})
 		case w.Req != 0 && err != nil:
 			r.reply(Reply{Req: w.Req, Lease: l.ID, Code: StartFail, Line: err.Error()})
 		case w.Req != 0:
@@ -471,7 +485,23 @@ func (r *red) exited(l *Lease, in Exited) {
 	if a, ok := l.Added[in.Step]; ok {
 		if run, up := a.Run.(ProcUp); up && run.H == in.H {
 			l.Added[in.Step] = Added{Step: a.Step, Run: ProcDown{Last: run.H, Exit: in.Exit}}
+			staleLaunchers(l) // a client spawned it; no plan step reads down
 			r.degrade(l, in)
+		}
+	}
+}
+
+// staleLaunchers marks every launcher's run not live: what its leaves serve
+// is broken, so the next use reruns the launcher, its hook or convergence
+// first, and it spawns what died again, rather than resume a lease whose
+// plan steps all read up and fail its check on the dead one (§2.2, P3).
+func staleLaunchers(l *Lease) {
+	for i, st := range l.Plan.Steps {
+		if j, ok := st.(Job); ok && j.Leaves {
+			if done, ok := l.Runs[i].(JobDone); ok && done.Live {
+				done.Live = false
+				l.Runs[i] = done
+			}
 		}
 	}
 }

@@ -18,6 +18,10 @@ func startUs(k *unix.KinfoProc) int64 {
 	return k.Proc.P_starttime.Sec*1_000_000 + int64(k.Proc.P_starttime.Usec)
 }
 
+// HandleOf is pid's handle, its pid and start time; false if it is gone
+// or a zombie. A call's id is its CLI's handle.
+func HandleOf(pid int) (core.ProcHandle, bool) { return handleOf(pid) }
+
 // handleOf reads one process's stamp; false if it is gone or a zombie.
 func handleOf(pid int) (core.ProcHandle, bool) {
 	if pid <= 0 {

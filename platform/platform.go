@@ -13,7 +13,8 @@ import (
 	"github.com/edoski/lease/core"
 )
 
-// Platform is §6's ten operations. Membership follows §6's four rules in
+// Platform is §6's ten operations, plus KillCall, the kill by a call's mark
+// that §2.3's call cleanup needs. Membership follows §6's four rules in
 // order: the daemon's own stamp, the cgroup (Linux), a readable TMPDIR, then
 // the closure over parents and process-group leaders for an unreadable
 // environment. A process whose executable, or an ancestor's, is in machine
@@ -30,6 +31,10 @@ type Platform interface {
 	// to grace, then kills what is left, until none is left. Every signal is
 	// sent by verified identity (I3).
 	Kill(l core.Key, step string, sig core.Signal, grace time.Duration) error
+	// KillCall is Kill for everything carrying a call's mark: what a
+	// `lease run` or `lease exec` command left when its CLI exits (§2.3).
+	// It returns the processes it found carrying the mark.
+	KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error)
 	// Watch reports h's exit once; at once if h is no longer that process.
 	Watch(h core.ProcHandle) <-chan core.ExitInfo
 	// Same reports whether h is still this pid with this start time.

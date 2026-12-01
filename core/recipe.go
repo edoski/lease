@@ -320,6 +320,7 @@ type FreezeInput struct {
 	Home     AbsPath
 	Layout   Layout
 	Source   PlanSource
+	Login    []EnvVar // HOME, USER, LOGNAME, SHELL, LANG, LC_ALL, TZ as the caller had them
 }
 
 // Programs lists every argv[0] a recipe runs, for the CLI to resolve.
@@ -387,7 +388,7 @@ func (fz *freezer) freeze() (FrozenPlan, string, error) {
 	}
 
 	plan := FrozenPlan{
-		Source: in.Source, Root: in.Layout.Root, PATH: in.PATH, SocketMax: r.SocketTail,
+		Source: in.Source, Root: in.Layout.Root, PATH: in.PATH, Login: in.Login, SocketMax: r.SocketTail,
 		Resolved: map[string]string{},
 	}
 	dirs := append([]Dir{{Name: "scratch", Class: Scratch}}, nil...)
@@ -417,6 +418,13 @@ func (fz *freezer) freeze() (FrozenPlan, string, error) {
 			return FrozenPlan{}, "", err
 		}
 		plan.Steps = append(plan.Steps, step)
+	}
+	for _, v := range r.Env {
+		w, err := fz.word(v.Value)
+		if err != nil {
+			return FrozenPlan{}, "", fmt.Errorf("env %s: %w", v.Key, err)
+		}
+		plan.Env = append(plan.Env, EnvVar{Key: v.Key, Value: w})
 	}
 	names := map[string]bool{}
 	for _, d := range r.Steps {

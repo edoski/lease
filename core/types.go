@@ -237,7 +237,9 @@ type FrozenPlan struct {
 	Root      AbsPath           // the lease root at get; the lease folder is <Root>/<key>
 	Resolved  map[string]string // "major"="17", "pg"="17.11", "image"="…@sha256:…"
 	PATH      string            // the caller's PATH at get, given to every step (I10)
+	Login     []EnvVar          // the caller's HOME, USER, LOGNAME, SHELL, LANG, LC_ALL and TZ at get, given to every step
 	Steps     []Step            // topologically ordered
+	Env       []EnvVar          // the recipe's env, given to every step and to exec's command
 	Exports   []Export          // printed by get, merged by run
 	SocketMax int               // longest socket tail any step declares (I11)
 }
@@ -522,6 +524,7 @@ type State struct {
 	CallWaits  map[CallID]ReqID    // an open waiting for quiet or its exec lease
 	now        Instant             // the latest clock reading an input carried
 	heard      map[OwnerURI]uint64 // the last batch sent before the owner's latest request
+	busy       map[uint16]bool     // band ports a foreign process listens on (Busy)
 	asking     bool                // a batch is in flight
 	askOutside bool                // that batch was triggered by an outside event
 	again      bool                // a trigger arrived while it was in flight
@@ -537,6 +540,7 @@ func NewState() *State {
 		Waits:     map[LeaseID][]Wait{},
 		CallWaits: map[CallID]ReqID{},
 		heard:     map[OwnerURI]uint64{},
+		busy:      map[uint16]bool{},
 	}
 }
 

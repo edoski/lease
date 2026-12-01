@@ -46,4 +46,12 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 
 ## Not built here
 
-The client API's `need` method; `pid:` owners (§2.3; today they read as unknown, so they never end); `--for` and rights beyond the owner (L7, L8); the port move with `WARN` when a foreign process took a shed lease's port (E3); template-build arbitration (L5); `ls`, `why` and `logs`, which read state and need no reducer input. After a restart the quiet queue keeps held grants first, then waiting calls in call-id order, not arrival order.
+`pid:` owners (§2.3; today they read as unknown, so they never end); the port move with `WARN` when a foreign process took a shed lease's port (E3); template-build arbitration (L5, in its store). After a restart the quiet queue keeps held grants first, then waiting calls in call-id order, not arrival order. L8 built the client API's `need`, `--for` and an owner's ancestors' rights (in the daemon, through the owner source), and `ls`, `why` and `logs`, which read state and need no reducer input (`docs/cli.md`).
+
+## Added by L8
+
+- `ClientNeed`: a client's need is lowered like a need step's (`Lower` and `Lowered` carry `Added` and the client's `Req`) on the lease's client queue, so a launcher waiting on its own `need` is not queued behind itself. Its child is `<lease>.<name>`, held by the lease. The client's `release`, and the lease's delete, delete the child when nothing else holds it: an explicit removal, like `rm`, the one other edge into `Deleting` beside I5's two reads.
+- `Busy`: band ports a foreign process listens on; a claim skips them. Not journaled.
+- `FrozenPlan.Env` (the recipe's env, for an exec's command) and `FrozenPlan.Login` (the caller's login variables at get, right after `PATH` in every step's environment).
+- A failed listener check of a `Ready` lease marks its launchers down, so the next use reruns them (hook first when they do not converge).
+- A call rebuilt from its mark takes up its owner and exec when its CLI re-attaches.

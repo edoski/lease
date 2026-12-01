@@ -15,15 +15,15 @@ jobs:
         with:
           go-version-file: go.mod
       - name: gofmt
-        run: test -z "$(gofmt -l core dst journal world scripts owner t3 cmd platform kinds)"
+        run: test -z "$(gofmt -l core dst journal world scripts owner t3 cmd platform kinds config wire daemon probe)"
       - name: vet
-        run: go vet ./core/... ./dst/... ./journal/... ./world/... ./scripts/... ./owner/... ./t3/... ./cmd/... ./platform/... ./kinds/...
+        run: go vet ./core/... ./dst/... ./journal/... ./world/... ./scripts/... ./owner/... ./t3/... ./cmd/... ./platform/... ./kinds/... ./config/... ./wire/... ./daemon/... ./probe/...
       - name: go-sumtype (every sealed interface's switches exhaustive)
-        run: go tool go-sumtype ./core/ ./dst/ ./journal/ ./world/ ./kinds/container/...
+        run: go tool go-sumtype ./core/ ./dst/ ./journal/ ./world/ ./kinds/container/... ./daemon/
       - name: core, journal and executor tests, and 10,000 simulation seeds over the real executor
         run: go test ./core/... ./journal/... ./world/... ./dst/... -count=1 -timeout 30m -v
-      - name: lease-t3 (owner protocol, T3 reader, hooks, installer)
-        run: go test ./owner/... ./t3/... ./cmd/... -count=1 -v
+      - name: lease-t3 (owner protocol, T3 reader, hooks, installer), the CLI and the daemon's units
+        run: go test ./owner/... ./t3/... ./cmd/... ./config/... ./wire/... ./daemon/... ./probe/... -count=1 -v
       - name: pg kind (params, keys, refusals, template store)
         run: go test ./kinds/pg/... -count=1 -v
       - name: the container kind, and the driver suite on the runner's own Docker (the Apple leg runs on the Mac, docs/container.md)
@@ -35,7 +35,7 @@ jobs:
           GOOS: darwin
           CGO_ENABLED: "0"
         run: |
-          go vet ./platform/... ./kinds/... ./scripts/l5check
+          go vet ./platform/... ./kinds/... ./scripts/l5check ./scripts/l8check ./daemon/... ./cmd/...
           go test -c -o /dev/null ./platform/darwin
           go test -c -o /dev/null ./kinds/pg
           go test -c -o /dev/null ./kinds/container/apple
@@ -57,5 +57,12 @@ jobs:
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" \
             "$RUNNER_TEMP/l5check" -sizes 0,50000
+      - name: L8's real-OS suite under the user manager (docs/cli.md); eve, gtm and the OVH leg run on the machines
+        run: |
+          sudo apt-get install -y ffmpeg
+          go build -o "$RUNNER_TEMP/l8check" ./scripts/l8check
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" -E GOCACHE="$(go env GOCACHE)" -E GOMODCACHE="$(go env GOMODCACHE)" \
+            "$RUNNER_TEMP/l8check" -legs idle,dropenv,shedport,execkill,shadow,faults,quiet,bench -quiet-for 30s -shadow-want unknown -bench-gate=false
       - name: each guard of I1 to I16 removed fails a seed
         run: go run ./scripts/guards

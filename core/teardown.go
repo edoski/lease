@@ -261,6 +261,12 @@ func (r *red) dropped(e Effect) {
 // commitDelete is the only way into Deleting (I5): a confirmed second Ended
 // read, or `lease rm`. The (owner, name) pair is free from here (I7).
 func (r *red) commitDelete(l *Lease) {
+	for _, name := range sortedAdded(l) {
+		if h, ok := l.Added[name].Run.(NeedHeld); ok {
+			delete(l.Added, name)
+			r.dropNeed(l, h.ID)
+		}
+	}
 	r.set(l, Deleting{Next: len(l.Plan.Steps) - 1})
 	r.commit[l.ID] = true
 	r.answerWaits(l, Refused, fmt.Sprintf("gone: %s is being deleted", l.ID))

@@ -156,6 +156,9 @@ type shimMsg struct {
 // through the user manager, then lets it execve: the program is in its
 // scope before its first instruction (E2).
 func (p *Linux) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.ProcHandle, error) {
+	if err := os.MkdirAll(string(core.TmpDir(p.cfg.Root, k, step)), 0o700); err != nil {
+		return core.ProcHandle{}, err // TMPDIR must exist before the step's first instruction
+	}
 	goR, goW, err := os.Pipe()
 	if err != nil {
 		return core.ProcHandle{}, err
@@ -536,17 +539,67 @@ func (p *Linux) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
 // ---------- Kill ----------
 
 func (p *Linux) targets(k core.Key, step string) (map[int]core.ProcHandle, error) {
+	return p.where(func(s stamp) bool { return s.call == "" && s.key == k && (step == "" || s.step == step) })
+}
+
+// where is every member whose mark matches.
+func (p *Linux) where(match func(stamp) bool) (map[int]core.ProcHandle, error) {
 	found, err := p.scan()
 	if err != nil {
 		return nil, err
 	}
 	out := map[int]core.ProcHandle{}
 	for pid, s := range found {
-		if s.key == k && (step == "" || s.step == step) {
+		if match(s) {
 			out[pid] = s.h
 		}
 	}
 	return out, nil
+}
+
+// KillCall stops everything carrying the call's mark: sig by verified
+// identity, up to grace, then SIGKILL until none is left. A call's command
+// runs in its caller's tree, under no cgroup of lease's, so every signal
+// goes by pidfd.
+func (p *Linux) KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
+	s, err := signalOf(sig)
+	if err != nil {
+		return nil, err
+	}
+	of := func() (map[int]core.ProcHandle, error) { return p.where(func(s stamp) bool { return s.call == c }) }
+	t, err := of()
+	if err != nil {
+		return nil, err
+	}
+	first := make([]core.ProcHandle, 0, len(t))
+	for _, h := range t {
+		first = append(first, h)
+		p.signal(h, s)
+	}
+	slices.SortFunc(first, func(a, b core.ProcHandle) int { return a.Pid - b.Pid })
+	p.awaitGone(t, grace)
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if t, err = of(); err != nil || len(t) == 0 {
+			return first, err
+		}
+		if time.Now().After(deadline) {
+			return first, fmt.Errorf("kill call %s: %d processes survive SIGKILL", c, len(t))
+		}
+		for _, h := range t {
+			p.signal(h, syscall.SIGKILL)
+		}
+		p.awaitGone(t, 100*time.Millisecond)
+	}
+}
+
+// HandleOf is pid's handle, its pid and start time since boot; false if it
+// is gone or a zombie. A call's id is its CLI's handle.
+func HandleOf(pid int) (core.ProcHandle, bool) {
+	st, ok := readStat(pid)
+	if !ok || st.dead {
+		return core.ProcHandle{}, false
+	}
+	return core.ProcHandle{Pid: pid, StartUs: st.startUs}, true
 }
 
 // Kill: sig to each member by verified identity, up to grace for them to

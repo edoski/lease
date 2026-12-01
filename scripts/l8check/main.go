@@ -1,0 +1,1070 @@
+// Command l8check is L8's real-OS suite (docs/design.md §14, L8): it builds
+// lease and lease-t3, installs them under a test root and a test label
+// (launchd on the Mac, a systemd user socket on Linux), runs each leg
+// through the real CLI and the socket-activated daemon, and removes
+// everything it made. It touches no process, cluster, container or port it
+// did not start.
+//
+//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,faults,quiet,bench,eve,gtm] [-eve DIR] [-gtm DIR]
+//
+// Legs:
+//   - idle: with nothing leased, an activation exits and leaves zero processes.
+//   - dropenv: [spawn] drop_env holds for a step, an exec and a client spawn.
+//   - shedport: a shed lease's port refuses at once.
+//   - execkill: a CLI killed mid-exec leaves no process of its call.
+//   - faults: the daemon SIGKILLed at every fault point of a scenario with a
+//     lease run and an exec in flight: leases and calls adopted, no command
+//     killed, nothing left after.
+//   - quiet: Daedalus's check: a quiet call runs a lease get, a nested
+//     lease run, Chrome and ffmpeg inside its tree without waiting on
+//     itself; a plain lease run waits for it; a process outside lease
+//     does not.
+//   - bench: the ready get, p50 ≤ 10 ms and p99 ≤ 20 ms (eve's sandbox with
+//     -eve, else a server recipe).
+//   - eve, gtm: their recipes from recipes/, in the scratch checkouts given,
+//     start, shed and resume; a degraded eve lease recovers by stop then up
+//     with its data.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var (
+	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,shadow,faults,quiet,bench", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
+	rootFlag  = flag.String("root", "", "the test root; default ~/.lx/l8c (short, for socket paths)")
+	labelFlag = flag.String("label", "", "the activation's label; default dev.lease.test.l8c (Mac), leasel8c (Linux)")
+	eveDir    = flag.String("eve", "", "a scratch checkout of amoreg-eve with apps/server installed")
+	gtmDir    = flag.String("gtm", "", "a scratch checkout of amoreg-gtm, installed")
+	quietDur  = flag.Duration("quiet-for", 4*time.Minute, "the quiet call's length (Daedalus: 4 minutes)")
+	benchN    = flag.Int("bench-n", 300, "ready gets per bench run")
+	benchRuns = flag.Int("bench-runs", 3, "bench runs")
+	benchGate = flag.Bool("bench-gate", true, "fail the bench leg over p50 10 ms or p99 20 ms; false only reports (a shared CI runner)")
+	faultFrom = flag.Int("fault-from", 1, "first fault point to kill at")
+	faultTo   = flag.Int("fault-to", 0, "last fault point to kill at; 0 is every point the scenario passes")
+	keep      = flag.Bool("keep", false, "leave the install and root in place at the end")
+	// the L7 probe thread on the Mac, deleted in T3's UI: lease-t3 reads it ended
+	shadowWant  = flag.String("shadow-want", "ended", "the phase lease-t3 must answer for -shadow-owner; \"\" for any")
+	shadowOwner = flag.String("shadow-owner", "t3:thread/mcp:launch:6953beff4a8fcc49c736bbfcc01f97967146c27971d6d2c69b673c4a7446838e", "a T3 owner for the shadow leg; a settled or deleted thread shows an ended answer")
+)
+
+// h is the suite's state.
+type h struct {
+	root, label, bin, t3bin, self, co string
+	env                               []string
+	failed                            []string
+	token                             string
+}
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "helper" {
+		helper(os.Args[2:])
+		return
+	}
+	flag.Parse()
+	t := &h{token: fmt.Sprintf("l8c%d", os.Getpid())}
+	if err := t.install(); err != nil {
+		fmt.Fprintln(os.Stderr, "l8check: install:", err)
+		t.teardown()
+		os.Exit(1)
+	}
+	start := time.Now()
+	for _, leg := range strings.Split(*legsFlag, ",") {
+		leg = strings.TrimSpace(leg)
+		f := legs[leg]
+		if f == nil {
+			t.fail(leg, "no such leg")
+			continue
+		}
+		t0 := time.Now()
+		fmt.Printf("== %s\n", leg)
+		if err := f(t); err != nil {
+			t.fail(leg, err.Error())
+			fmt.Printf("FAIL %s (%s): %v\n", leg, time.Since(t0).Round(time.Millisecond), err)
+			t.daemonLog()
+		} else {
+			fmt.Printf("ok %s (%s)\n", leg, time.Since(t0).Round(time.Millisecond))
+		}
+		if err := t.clean(); err != nil {
+			t.fail(leg+"/clean", err.Error())
+			fmt.Printf("FAIL %s/clean: %v\n", leg, err)
+		}
+	}
+	if err := t.zero(); err != nil {
+		t.fail("zero", err.Error())
+	} else {
+		fmt.Println("ok zero processes with nothing leased")
+	}
+	t.teardown()
+	fmt.Printf("l8check: %d legs in %s\n", len(strings.Split(*legsFlag, ",")), time.Since(start).Round(time.Second))
+	if len(t.failed) > 0 {
+		fmt.Printf("FAILED: %s\n", strings.Join(t.failed, "; "))
+		os.Exit(1)
+	}
+	fmt.Println("PASSED")
+}
+
+var legs = map[string]func(*h) error{
+	"idle":     legIdle,
+	"dropenv":  legDropEnv,
+	"shedport": legShedPort,
+	"execkill": legExecKill,
+	"faults":   legFaults,
+	"quiet":    legQuiet,
+	"bench":    legBench,
+	"eve":      legEve,
+	"shadow":   legShadow,
+	"gtm":      legGtm,
+}
+
+func (t *h) fail(leg, why string) { t.failed = append(t.failed, leg+": "+why) }
+
+// daemonLog prints the daemon's last lines after a failure: its log file on
+// the Mac, the user journal on Linux.
+func (t *h) daemonLog() {
+	var out []byte
+	if runtime.GOOS == "linux" {
+		out, _ = exec.Command("journalctl", "--user", "-u", t.label+".service", "-n", "60", "--no-pager", "-o", "cat").CombinedOutput()
+	} else {
+		b, _ := os.ReadFile(filepath.Join(t.root, "daemon.log"))
+		ls := strings.Split(strings.TrimSpace(string(b)), "\n")
+		out = []byte(strings.Join(ls[max(0, len(ls)-60):], "\n"))
+	}
+	fmt.Printf("  daemon log:\n%s\n", out)
+}
+
+// ---------- install ----------
+
+func (t *h) install() error {
+	home, _ := os.UserHomeDir()
+	t.root = *rootFlag
+	if t.root == "" {
+		t.root = filepath.Join(home, ".lx", "l8c")
+	}
+	t.label = *labelFlag
+	if t.label == "" {
+		t.label = "dev.lease.test.l8c"
+		if runtime.GOOS == "linux" {
+			t.label = "leasel8c"
+		}
+	}
+	if _, err := os.Stat(t.root); err == nil {
+		return fmt.Errorf("%s exists; remove it after checking nothing of it runs", t.root)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	t.self = self
+	bindir := filepath.Join(home, ".lx", "l8c-bin")
+	os.MkdirAll(bindir, 0o755)
+	t.bin, t.t3bin = filepath.Join(bindir, "lease"), filepath.Join(bindir, "lease-t3")
+	for _, b := range [][2]string{{t.bin, "./cmd/lease"}, {t.t3bin, "./cmd/lease-t3"}} {
+		cmd := exec.Command("go", "build", "-o", b[0], b[1])
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("go build %s: %v: %s", b[1], err, out)
+		}
+	}
+	if err := os.MkdirAll(t.root, 0o700); err != nil {
+		return err
+	}
+	ctl := filepath.Join(t.root, "fault")
+	os.WriteFile(ctl, nil, 0o600)
+	t.env = append(os.Environ(), "LEASE_ROOT="+t.root, "LEASE_OWNER=test:l8c/"+t.token, "LEASE_FAULT_CTL="+ctl)
+	t.env = slices.DeleteFunc(t.env, func(kv string) bool { return strings.HasPrefix(kv, "T3CODE_THREAD_ID=") })
+	if out, err := t.lease("setup", "--label", t.label); err != nil {
+		return fmt.Errorf("lease setup: %v: %s", err, out)
+	}
+	if err := t.appendConfig("[spawn]\ndrop_env = [\"T3CODE_THREAD_ID\", \"L8C_DROP\"]\n"); err != nil {
+		return err
+	}
+	// a scratch checkout with the suite's recipes
+	t.co = filepath.Join(t.root, "co")
+	os.MkdirAll(t.co, 0o700)
+	if out, err := exec.Command("git", "-C", t.co, "init", "-q").CombinedOutput(); err != nil {
+		return fmt.Errorf("git init: %v: %s", err, out)
+	}
+	return os.WriteFile(filepath.Join(t.co, "lease.toml"), []byte(t.recipes()), 0o600)
+}
+
+// appendConfig adds TOML to the machine config, merging a table setup
+// already wrote.
+func (t *h) appendConfig(s string) error {
+	path := filepath.Join(t.root, "config.toml")
+	b, _ := os.ReadFile(path)
+	text := string(b)
+	if strings.Contains(text, "[spawn]") && strings.HasPrefix(s, "[spawn]") {
+		text = strings.Replace(text, "drop_env = [\"T3CODE_THREAD_ID\"]", "drop_env = [\"T3CODE_THREAD_ID\", \"L8C_DROP\"]", 1)
+	} else {
+		text += "\n" + s
+	}
+	return os.WriteFile(path, []byte(text), 0o600)
+}
+
+func (t *h) recipes() string {
+	return fmt.Sprintf(`lease = 1
+
+[recipe.web]
+summary = "a server on a band port"
+ports = ["web"]
+export = { WEB = "http://127.0.0.1:${port.web}" }
+
+[[recipe.web.step]]
+proc = "srv"
+run = [%[1]q, "helper", "serve", "${port.web}", %[2]q]
+ready = "http:web/"
+
+[recipe.up]
+summary = "a launcher whose leaves serve; a graceful stop that keeps data"
+dirs = ["home"]
+ports = ["web"]
+export = { WEB = "${out.url}" }
+
+[[recipe.up.step]]
+job = "up"
+run = [%[1]q, "helper", "launch", "${port.web}", "${dir.home}", %[2]q]
+leaves = true
+converges = false
+output = "json"
+stop = [%[1]q, "helper", "stophook", "${dir.home}"]
+
+[recipe.env]
+summary = "dumps its environment"
+dirs = ["data"]
+env = { T3CODE_THREAD_ID = "from-recipe", L8C_DROP = "from-recipe", L8C_KEEP = "kept" }
+
+[[recipe.env.step]]
+proc = "dump"
+run = [%[1]q, "helper", "envdump", "${dir.data}/env", %[2]q]
+`, t.self, t.token)
+}
+
+func (t *h) teardown() {
+	if *keep {
+		fmt.Println("l8check: kept", t.root)
+		return
+	}
+	t.clean()
+	t.lease("setup", "--uninstall", "--label", t.label)
+	exec.Command("pkill", "-f", t.token).Run() // only this run's own helpers carry its token
+	os.RemoveAll(t.root)
+}
+
+// ---------- running lease ----------
+
+// lease runs one CLI call in the scratch checkout and returns its stdout
+// and stderr together.
+func (t *h) lease(args ...string) (string, error) {
+	return t.leaseIn(t.co, args...)
+}
+
+func (t *h) leaseIn(dir string, args ...string) (string, error) {
+	cmd := exec.Command(t.bin, args...)
+	cmd.Env = t.env
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func kv(out, key string) string {
+	for _, l := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(l, key+"="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+type stateT struct {
+	Pid    int `json:"pid"`
+	Leases []struct {
+		ID, Name, Key, State, Owner string
+		Runs                        map[string]string
+		Ports                       map[string]uint16
+	} `json:"leases"`
+	Calls []string `json:"calls"`
+}
+
+func (t *h) state() (stateT, error) {
+	out, err := t.lease("state")
+	var s stateT
+	if err != nil {
+		return s, fmt.Errorf("state: %v: %s", err, out)
+	}
+	return s, json.Unmarshal([]byte(out), &s)
+}
+
+// clean removes every lease the suite made and waits until the daemon has
+// no lease and no call.
+func (t *h) clean() error {
+	deadline := time.Now().Add(3 * time.Minute)
+	for time.Now().Before(deadline) {
+		s, err := t.state()
+		if err != nil {
+			return err
+		}
+		if len(s.Leases) == 0 && len(s.Calls) == 0 {
+			return nil
+		}
+		for _, l := range s.Leases {
+			if l.State != "deleting" && strings.HasPrefix(l.Owner, "test:l8c/") {
+				t.lease("rm", l.ID)
+			}
+		}
+		time.Sleep(200 * time.Millisecond) // a bounded wait for the deletes to end
+	}
+	s, _ := t.state()
+	return fmt.Errorf("leases or calls left: %+v", s)
+}
+
+// zero: with nothing leased the daemon exits, and no process of this run
+// is left: no daemon of this install, no helper with the run's token.
+func (t *h) zero() error {
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		left := t.daemons()
+		helpers := pgrep(t.token)
+		if len(left) == 0 && len(helpers) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("left after the idle exit: daemons %v, helpers %v", left, helpers)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// daemons are this install's daemon processes.
+func (t *h) daemons() []int { return pgrep(t.bin + " daemon") }
+
+// psOf describes processes for a failure.
+func psOf(pids []int) string {
+	var args []string
+	for _, p := range pids {
+		args = append(args, strconv.Itoa(p))
+	}
+	out, _ := exec.Command("ps", "-o", "pid=,ppid=,pgid=,command=", "-p", strings.Join(args, ",")).Output()
+	return strings.TrimSpace(string(out))
+}
+
+func pgrep(pattern string) []int {
+	out, _ := exec.Command("pgrep", "-f", pattern).Output()
+	var pids []int
+	for _, f := range strings.Fields(string(out)) {
+		if n, err := strconv.Atoi(f); err == nil && n != os.Getpid() {
+			pids = append(pids, n)
+		}
+	}
+	return pids
+}
+
+// ---------- legs ----------
+
+func legIdle(t *h) error {
+	// the ls is answered by an activation, which then exits: at once on
+	// Linux, after the 1 s floor on the Mac
+	if out, err := t.lease("ls"); err != nil {
+		return fmt.Errorf("ls: %v: %s", err, out)
+	}
+	return t.zero()
+}
+
+func legDropEnv(t *h) error {
+	t.env = append(t.env, "T3CODE_THREAD_ID=from-caller", "L8C_DROP=from-caller")
+	defer func() { t.env = t.env[:len(t.env)-2] }()
+	out, err := t.lease("get", "env")
+	if err != nil {
+		return fmt.Errorf("get env: %v: %s", err, out)
+	}
+	id := kv(out, "LEASE")
+	key := id[strings.LastIndexByte(id, '-')+1:]
+	envFile := filepath.Join(t.root, key, "data", "env")
+	step, err := waitFile(envFile, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	ex, err := t.lease("exec", id, "--", "/usr/bin/env")
+	if err != nil {
+		return fmt.Errorf("exec env: %v: %s", err, ex)
+	}
+	spawned := filepath.Join(t.root, key, "data", "spawned")
+	api, err := t.leaseIn(t.co, "exec", id, "--", t.self, "helper", "apispawn", t.bin, t.root, spawned, t.token)
+	if err != nil {
+		return fmt.Errorf("client spawn: %v: %s", err, api)
+	}
+	sp, err := waitFile(spawned, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	for what, env := range map[string]string{"step": step, "exec": ex, "spawn": sp} {
+		for _, v := range []string{"T3CODE_THREAD_ID=", "L8C_DROP="} {
+			if strings.Contains(env, v) {
+				return fmt.Errorf("%s carries %s", what, v)
+			}
+		}
+		if !strings.Contains(env, "TMPDIR="+t.root) {
+			return fmt.Errorf("%s has no TMPDIR under the root", what)
+		}
+		if what != "spawn" && !strings.Contains(env, "L8C_KEEP=kept") {
+			return fmt.Errorf("%s lacks the recipe's env", what)
+		}
+	}
+	fmt.Println("  T3CODE_THREAD_ID and L8C_DROP absent from a step's, an exec's and a client spawn's environment")
+	return nil
+}
+
+func waitFile(path string, d time.Duration) (string, error) {
+	for deadline := time.Now().Add(d); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if b, err := os.ReadFile(path); err == nil && len(b) > 0 && bytes.HasSuffix(b, []byte("\n")) {
+			return string(b), nil
+		}
+	}
+	return "", fmt.Errorf("%s never written", path)
+}
+
+func legShedPort(t *h) error {
+	out, err := t.lease("get", "web")
+	if err != nil {
+		return fmt.Errorf("get web: %v: %s", err, out)
+	}
+	id, web := kv(out, "LEASE"), kv(out, "WEB")
+	addr := strings.TrimPrefix(web, "http://")
+	if c, err := net.DialTimeout("tcp", addr, time.Second); err != nil {
+		return fmt.Errorf("ready port %s: %v", addr, err)
+	} else {
+		c.Close()
+	}
+	if out, err := t.lease("stop", id); err != nil {
+		return fmt.Errorf("stop: %v: %s", err, out)
+	}
+	var worst time.Duration
+	for i := 0; i < 20; i++ {
+		t0 := time.Now()
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		d := time.Since(t0)
+		if err == nil {
+			c.Close()
+			return fmt.Errorf("shed port %s accepted a connection", addr)
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return fmt.Errorf("shed port %s: %v after %v, not refused", addr, err, d)
+		}
+		worst = max(worst, d)
+	}
+	if worst > 50*time.Millisecond {
+		return fmt.Errorf("refused after up to %v", worst)
+	}
+	fmt.Printf("  shed port %s refused 20/20, slowest in %.2f ms\n", addr, float64(worst.Microseconds())/1000)
+	out, err = t.lease("get", "web")
+	if err != nil || kv(out, "WEB") != web {
+		return fmt.Errorf("resume: %v: %s (port moved from %s)", err, out, web)
+	}
+	return nil
+}
+
+func legExecKill(t *h) error {
+	out, err := t.lease("get", "web")
+	if err != nil {
+		return fmt.Errorf("get web: %v: %s", err, out)
+	}
+	id := kv(out, "LEASE")
+	mark := t.token + "-exec"
+	cmd := exec.Command(t.bin, "exec", id, "--", "/bin/sh", "-c", "sleep 100123 & "+t.self+" helper sleep "+mark+"; wait")
+	cmd.Env, cmd.Dir = t.env, t.co
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	for deadline := time.Now().Add(10 * time.Second); len(pgrep(mark)) == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			cmd.Process.Kill()
+			return errors.New("the exec's command never started")
+		}
+	}
+	cmd.Process.Kill()
+	cmd.Wait()
+	t0 := time.Now()
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		left := append(pgrep(mark), pgrep("sleep 100123")...)
+		if len(left) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the call's processes %v outlive its killed CLI", left)
+		}
+	}
+	fmt.Printf("  the killed CLI's command and its background sleep gone %.0f ms after the kill\n", float64(time.Since(t0).Milliseconds()))
+	s, _ := t.state()
+	for deadline := time.Now().Add(10 * time.Second); len(s.Calls) > 0 && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		s, _ = t.state()
+	}
+	if len(s.Calls) > 0 {
+		return fmt.Errorf("calls left: %v", s.Calls)
+	}
+	return nil
+}
+
+// ---------- faults ----------
+
+// scenario runs, with the daemon possibly killed at any point: a lease
+// get, then a lease run and an exec holding it while a launcher lease is
+// got, shed, resumed and removed; then the first lease is removed. Every
+// CLI must succeed, the run's and the exec's commands run to their end,
+// and nothing is left.
+func (t *h) scenario(dir string) error {
+	os.MkdirAll(dir, 0o700)
+	out, err := t.lease("get", "web")
+	if err != nil {
+		return fmt.Errorf("get web: %v: %s", err, out)
+	}
+	web := kv(out, "LEASE")
+	srv := t.srvPid(web)
+	if srv == 0 {
+		return fmt.Errorf("%s has no server up", web)
+	}
+	a := exec.Command(t.bin, "run", web, "--", "/bin/sh", "-c", t.self+" helper fetch \"$WEB\" "+filepath.Join(dir, "run.out")+" 2500 "+t.token)
+	b := exec.Command(t.bin, "exec", web, "--", "/bin/sh", "-c", t.self+" helper fetch - "+filepath.Join(dir, "exec.out")+" 2500 "+t.token)
+	var aout, bout bytes.Buffer
+	for _, c := range []*exec.Cmd{a, b} {
+		c.Env, c.Dir = t.env, t.co
+		c.WaitDelay = 10 * time.Second // a pipe some other process holds fails the wait, never hangs it
+	}
+	a.Stdout, a.Stderr = &aout, &aout
+	b.Stdout, b.Stderr = &bout, &bout
+	if err := a.Start(); err != nil {
+		return err
+	}
+	if err := b.Start(); err != nil {
+		return err
+	}
+	time.Sleep(300 * time.Millisecond)
+	steps := [][]string{{"get", "up"}, {"stop", ""}, {"get", "up"}, {"rm", ""}}
+	var up string
+	for _, st := range steps {
+		args := st
+		if st[1] == "" {
+			args = []string{st[0], up}
+		}
+		t1 := time.Now()
+		out, err := t.lease(args...)
+		if os.Getenv("L8C_TRACE") != "" {
+			fmt.Printf("    %s: %v\n", strings.Join(args, " "), time.Since(t1).Round(time.Millisecond))
+		}
+		if err != nil {
+			a.Process.Kill()
+			b.Process.Kill()
+			a.Wait()
+			b.Wait()
+			return fmt.Errorf("%s: %v: %s", strings.Join(args, " "), err, out)
+		}
+		if st[0] == "get" {
+			up = kv(out, "LEASE")
+		}
+	}
+	errA, errB := waitFor(a, 3*time.Minute), waitFor(b, 3*time.Minute)
+	if errA != nil {
+		return fmt.Errorf("lease run: %v: %s", errA, aout.String())
+	}
+	if errB != nil {
+		return fmt.Errorf("lease exec: %v: %s", errB, bout.String())
+	}
+	for _, f := range []string{"run.out", "exec.out"} {
+		b, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil || string(b) != "started\nok\n" {
+			return fmt.Errorf("%s: %q %v: each command must start once and run to its end", f, b, err)
+		}
+	}
+	if pid := t.srvPid(web); pid != srv {
+		return fmt.Errorf("the server of %s was pid %d and is %d: it was restarted, not adopted", web, srv, pid)
+	}
+	t1 := time.Now()
+	if out, err := t.lease("rm", web); err != nil {
+		return fmt.Errorf("rm %s: %v: %s", web, err, out)
+	}
+	if os.Getenv("L8C_TRACE") != "" {
+		fmt.Printf("    rm web: %v\n", time.Since(t1).Round(time.Millisecond))
+	}
+	return nil
+}
+
+// waitFor waits for a command, at most d; past it the command is killed
+// and the wait fails, so a hang fails the leg instead of the suite.
+func waitFor(c *exec.Cmd, d time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- c.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(d):
+		c.Process.Kill()
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+		}
+		return fmt.Errorf("%s did not end within %v", strings.Join(c.Args, " "), d)
+	}
+}
+
+// srvPid is the pid the daemon holds for a web lease's server.
+func (t *h) srvPid(id string) int {
+	s, err := t.state()
+	if err != nil {
+		return 0
+	}
+	for _, l := range s.Leases {
+		if l.ID == id {
+			var pid int
+			fmt.Sscanf(l.Runs["srv"], "up, pid %d", &pid)
+			return pid
+		}
+	}
+	return 0
+}
+
+func legFaults(t *h) error {
+	ctl := filepath.Join(t.root, "fault")
+	points := func() []string {
+		b, _ := os.ReadFile(ctl + ".log")
+		return strings.Split(strings.TrimSpace(string(b)), "\n")
+	}
+	os.WriteFile(ctl+".log", nil, 0o600)
+	os.WriteFile(ctl, []byte("0 0"), 0o600)
+	if err := t.scenario(filepath.Join(t.root, "f0")); err != nil {
+		return fmt.Errorf("the scenario without a fault: %w", err)
+	}
+	if err := t.clean(); err != nil {
+		return err
+	}
+	if left := pgrep(t.token); len(left) > 0 {
+		return fmt.Errorf("the scenario without a fault left: %s", psOf(left))
+	}
+	clean := points()
+	n := len(clean)
+	to := *faultTo
+	if to == 0 || to > n {
+		to = n
+	}
+	fmt.Printf("  the scenario passes %d fault points; killing the daemon at %d to %d\n", n, *faultFrom, to)
+	killed, kinds := 0, map[string]int{}
+	for k := *faultFrom; k <= to; k++ {
+		os.WriteFile(ctl+".log", nil, 0o600)
+		os.WriteFile(ctl, []byte(fmt.Sprintf("%d %d", k, k)), 0o600)
+		dir := filepath.Join(t.root, "f"+strconv.Itoa(k))
+		err := t.scenario(dir)
+		os.WriteFile(ctl, []byte(fmt.Sprintf("%d 0", k)), 0o600)
+		if err == nil {
+			err = t.clean()
+		}
+		os.RemoveAll(dir)
+		pts := points()
+		pids := map[string]bool{}
+		for _, p := range pts {
+			if f := strings.Fields(p); len(f) == 3 {
+				pids[f[0]] = true
+				if f[1] == strconv.Itoa(k) && len(pids) == 1 {
+					kinds[f[2]]++
+				}
+			}
+		}
+		if len(pids) > 1 {
+			killed++
+		}
+		if err != nil {
+			return fmt.Errorf("killed at point %d of %d: %w", k, n, err)
+		}
+		if left := pgrep(t.token); len(left) > 0 {
+			return fmt.Errorf("killed at point %d: helpers left: %s", k, psOf(left))
+		}
+	}
+	if runs := to - *faultFrom + 1; killed < runs-2 {
+		return fmt.Errorf("the daemon was killed and relaunched in only %d of %d runs: fault injection did not fire", killed, runs)
+	}
+	fmt.Printf("  %d runs, the daemon killed and relaunched in %d; points by kind: %v; every CLI succeeded, every command ran to its end, nothing left\n", to-*faultFrom+1, killed, kinds)
+	return nil
+}
+
+// ---------- shadow mode ----------
+
+// legShadow: a lease whose owner lease-t3 answers for keeps running, its
+// answers journaled in shadow.jsonl and ignored by grades (L8).
+func legShadow(t *h) error {
+	env := t.env
+	t.env = append(slices.Clone(env), "LEASE_OWNER="+*shadowOwner)
+	defer func() { t.env = env }()
+	out, err := t.lease("get", "web")
+	if err != nil {
+		return fmt.Errorf("get web as %s: %v: %s", *shadowOwner, err, out)
+	}
+	id := kv(out, "LEASE")
+	var line map[string]any
+	for deadline := time.Now().Add(20 * time.Second); line == nil; time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			return errors.New("no shadow answer for the owner in shadow.jsonl")
+		}
+		t.lease("ls") // each CLI connection asks the owners again (§5.3)
+		b, _ := os.ReadFile(filepath.Join(t.root, "shadow.jsonl"))
+		for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			var m map[string]any
+			if json.Unmarshal([]byte(l), &m) == nil && m["owner"] == *shadowOwner {
+				line = m
+			}
+		}
+	}
+	if *shadowWant != "" && line["phase"] != *shadowWant {
+		return fmt.Errorf("lease-t3 answered %v (%v) for %s, want %s", line["phase"], line["why"], *shadowOwner, *shadowWant)
+	}
+	s, err := t.state()
+	if err != nil {
+		return err
+	}
+	for _, l := range s.Leases {
+		if l.ID == id && l.State != "ready" {
+			return fmt.Errorf("%s is %s after a shadow answer %v: grades must ignore it", id, l.State, line["phase"])
+		}
+	}
+	fmt.Printf("  lease-t3 answered %v (%v) for %s; the lease stays ready\n", line["phase"], line["why"], id)
+	if out, err := t.lease("rm", id); err != nil {
+		return fmt.Errorf("rm: %v: %s", err, out)
+	}
+	return nil
+}
+
+// ---------- quiet (Daedalus) ----------
+
+func legQuiet(t *h) error {
+	dir := filepath.Join(t.root, "quiet")
+	os.MkdirAll(dir, 0o700)
+	chrome := chromePath()
+	ff, _ := exec.LookPath("ffmpeg")
+	work := []string{
+		"set -e",
+		fmt.Sprintf("%s get web > %s/get.out", t.bin, dir),
+		fmt.Sprintf("%s run web -- /bin/sh -c 'echo nested > %s/nested.out'", t.bin, dir),
+	}
+	if chrome != "" {
+		work = append(work, fmt.Sprintf("%q --headless=new --disable-gpu --no-first-run --user-data-dir=%s/chrome --screenshot=%s/shot.png about:blank >/dev/null 2>&1 || true", chrome, dir, dir))
+	}
+	if ff != "" {
+		work = append(work, fmt.Sprintf("%s -loglevel error -y -f lavfi -i testsrc=duration=10:size=640x360:rate=30 %s/out.mp4", ff, dir))
+	}
+	work = append(work, fmt.Sprintf("while [ $(( $(date +%%s) - $(cat %s/q.start) )) -lt %d ]; do sleep 1; done", dir, int(quietDur.Seconds())))
+	os.WriteFile(filepath.Join(dir, "q.start"), []byte(strconv.FormatInt(time.Now().Unix(), 10)), 0o600)
+	q := exec.Command(t.bin, "run", "--quiet", "--max", "3600", "--", "/bin/sh", "-c", strings.Join(work, "\n"))
+	q.Env, q.Dir = t.env, t.co
+	var qout bytes.Buffer
+	q.Stdout, q.Stderr = &qout, &qout
+	t0 := time.Now()
+	if err := q.Start(); err != nil {
+		return err
+	}
+	time.Sleep(3 * time.Second)
+	// a render started as a plain lease run waits for the quiet call
+	r := exec.Command(t.bin, "run", "--max", "3600", "--", "/bin/sh", "-c", fmt.Sprintf("date +%%s > %s/render.start", dir))
+	r.Env, r.Dir = t.env, t.co
+	var rout bytes.Buffer
+	r.Stdout, r.Stderr = &rout, &rout
+	if err := r.Start(); err != nil {
+		return err
+	}
+	// a render started outside lease is outside load: it runs at once
+	o := exec.Command("/bin/sh", "-c", fmt.Sprintf("date +%%s > %s/outside.start", dir))
+	oStart := time.Now()
+	if err := o.Run(); err != nil {
+		return err
+	}
+	oTook := time.Since(oStart)
+	if oTook > 5*time.Second {
+		return fmt.Errorf("a render outside lease took %v: it was held off", oTook)
+	}
+	if err := q.Wait(); err != nil {
+		return fmt.Errorf("the quiet call: %v: %s", err, qout.String())
+	}
+	qd := time.Since(t0)
+	if err := r.Wait(); err != nil {
+		return fmt.Errorf("the plain run: %v: %s", err, rout.String())
+	}
+	if qd > *quietDur+90*time.Second {
+		return fmt.Errorf("the quiet call took %v for %v of work: it waited on itself", qd, *quietDur)
+	}
+	rs, _ := os.ReadFile(filepath.Join(dir, "render.start"))
+	rsec, _ := strconv.ParseInt(strings.TrimSpace(string(rs)), 10, 64)
+	qEnd := t0.Add(qd).Unix()
+	if rsec < qEnd-1 {
+		return fmt.Errorf("the plain run started at %d, before the quiet call ended at %d", rsec, qEnd)
+	}
+	for _, f := range []string{"get.out", "nested.out"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			return fmt.Errorf("the quiet call's %s: %v", f, err)
+		}
+	}
+	if !strings.Contains(qout.String(), "load=") {
+		return fmt.Errorf("the quiet call's result carries no load stamp: %s", qout.String())
+	}
+	extra := []string{}
+	if chrome != "" {
+		if _, err := os.Stat(filepath.Join(dir, "shot.png")); err == nil {
+			extra = append(extra, "Chrome")
+		}
+	}
+	if ff != "" {
+		extra = append(extra, "ffmpeg")
+	}
+	fmt.Printf("  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run started %ds after it ended; the outside render ran in %v; %s",
+		*quietDur, extra, qd.Round(time.Second), rsec-qEnd, oTook.Round(time.Millisecond), lastLine(qout.String()))
+	return nil
+}
+
+func lastLine(s string) string {
+	ls := strings.Split(strings.TrimSpace(s), "\n")
+	return ls[len(ls)-1] + "\n"
+}
+
+func chromePath() string {
+	for _, p := range []string{"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// ---------- bench ----------
+
+func legBench(t *h) error {
+	dir, target := t.co, "web"
+	if *eveDir != "" {
+		dir, target = *eveDir, "sandbox"
+		// The bench may run before the eve leg, which copies the recipe too
+		// (OVH, 1 Dec: a full run's bench found no recipe).
+		if err := copyRecipe("eve.lease.toml", dir); err != nil {
+			return err
+		}
+	}
+	out, err := t.leaseIn(dir, "get", "--max", "900", target)
+	if err != nil {
+		return fmt.Errorf("get %s: %v: %s", target, err, out)
+	}
+	over := false
+	for r := 1; r <= *benchRuns; r++ {
+		load0 := loadavg()
+		var ds []time.Duration
+		for i := 0; i < *benchN; i++ {
+			cmd := exec.Command(t.bin, "get", target)
+			cmd.Env, cmd.Dir = t.env, dir
+			t0 := time.Now()
+			out, err := cmd.Output()
+			d := time.Since(t0)
+			if err != nil || !bytes.Contains(out, []byte("READY=reused")) {
+				return fmt.Errorf("sample %d: %v: %s", i, err, out)
+			}
+			ds = append(ds, d)
+		}
+		slices.Sort(ds)
+		p := func(q float64) time.Duration { return ds[min(len(ds)-1, int(q*float64(len(ds))))] }
+		v := "ok"
+		if p(0.5) > 10*time.Millisecond || p(0.99) > 20*time.Millisecond {
+			v, over = "OVER", true
+		}
+		fmt.Printf("  %s run %d: n=%d p50=%.2fms p99=%.2fms max=%.2fms load %s→%s/%d %s\n", target, r, *benchN,
+			ms(p(0.5)), ms(p(0.99)), ms(ds[len(ds)-1]), load0, loadavg(), runtime.NumCPU(), v)
+	}
+	if over && *benchGate {
+		return errors.New("over the ready get's bound")
+	}
+	return nil
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+func loadavg() string {
+	out, err := exec.Command("uptime").Output()
+	if err != nil {
+		return "?"
+	}
+	s := string(out)
+	if i := strings.Index(s, "load average"); i >= 0 {
+		f := strings.Fields(strings.NewReplacer(",", " ", ":", " ").Replace(s[i:]))
+		if len(f) >= 3 {
+			return f[2]
+		}
+	}
+	return "?"
+}
+
+// ---------- eve and gtm ----------
+
+// copyRecipe puts the repo's recipe in the scratch checkout as lease.toml.
+func copyRecipe(name, co string) error {
+	b, err := os.ReadFile(filepath.Join("recipes", name))
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(co, "lease.toml"), b, 0o600)
+}
+
+func legEve(t *h) error {
+	if *eveDir == "" {
+		return errors.New("-eve names no scratch checkout")
+	}
+	if err := copyRecipe("eve.lease.toml", *eveDir); err != nil {
+		return err
+	}
+	out, err := t.leaseIn(*eveDir, "get", "--max", "900", "sandbox")
+	if err != nil {
+		return fmt.Errorf("start: %v: %s", err, out)
+	}
+	id, web, server := kv(out, "LEASE"), kv(out, "WEB"), kv(out, "SERVER")
+	fmt.Printf("  started %s: WEB=%s SERVER=%s %s\n", id, web, server, kv(out, "READY"))
+	key := id[strings.LastIndexByte(id, '-')+1:]
+	homes, _ := filepath.Glob(filepath.Join(t.root, key, "home", "amoreg-eve-sandbox", "*", "home"))
+	if len(homes) != 1 {
+		return fmt.Errorf("eve's home: %v", homes)
+	}
+	sentinel := filepath.Join(homes[0], "l8c-sentinel")
+	os.WriteFile(sentinel, []byte(t.token+"\n"), 0o600)
+	if out, err := t.leaseIn(*eveDir, "stop", id); err != nil {
+		return fmt.Errorf("shed: %v: %s", err, out)
+	}
+	if refused(web) != nil {
+		return fmt.Errorf("shed: %s still answers", web)
+	}
+	t0 := time.Now()
+	out, err = t.leaseIn(*eveDir, "get", "--max", "900", "sandbox")
+	if err != nil || kv(out, "WEB") != web {
+		return fmt.Errorf("resume: %v: %s", err, out)
+	}
+	fmt.Printf("  shed, then resumed in %v on the same ports\n", time.Since(t0).Round(100*time.Millisecond))
+	// degrade: kill eve's server, which eve's up started and nothing of
+	// eve's restarts (its web dev server may restart itself); the next get
+	// reports it, and the one after recovers by stop then up, keeping data
+	pids := listeners(server)
+	if len(pids) == 0 {
+		return fmt.Errorf("nothing serves %s", server)
+	}
+	for _, pid := range pids {
+		syscall.Kill(pid, syscall.SIGTERM)
+	}
+	down := time.Time{}
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if refused(server) != nil {
+			down = time.Time{}
+			continue
+		}
+		if down.IsZero() {
+			down = time.Now()
+		}
+		if time.Since(down) > time.Second {
+			break // refused for a second: the service is down, not restarting
+		}
+	}
+	if down.IsZero() || time.Since(down) < time.Second {
+		return fmt.Errorf("%s came back after its kill: eve restarts it, so it cannot degrade the lease", server)
+	}
+	out, err = t.leaseIn(*eveDir, "get", "sandbox")
+	if code := exitOf(err); code != 5 {
+		return fmt.Errorf("degraded get: exit %d, want 5 (foreign): %s", code, out)
+	}
+	t0 = time.Now()
+	out, err = t.leaseIn(*eveDir, "get", "--max", "900", "sandbox")
+	if err != nil {
+		return fmt.Errorf("recover: %v: %s", err, out)
+	}
+	if b, err := os.ReadFile(sentinel); err != nil || strings.TrimSpace(string(b)) != t.token {
+		return fmt.Errorf("recovered without eve's data: the sentinel in eve's home is gone (%v)", err)
+	}
+	logs, _ := t.leaseIn(*eveDir, "logs", id, "up.stop", "--tail", "2")
+	fmt.Printf("  degraded (exit 5), then recovered by stop then up in %v with its data; stop hook: %s", time.Since(t0).Round(100*time.Millisecond), lastLine(logs))
+	if out, err := t.leaseIn(*eveDir, "rm", id); err != nil {
+		return fmt.Errorf("rm: %v: %s", err, out)
+	}
+	return nil
+}
+
+func legGtm(t *h) error {
+	if *gtmDir == "" {
+		return errors.New("-gtm names no scratch checkout")
+	}
+	if err := copyRecipe("gtm.lease.toml", *gtmDir); err != nil {
+		return err
+	}
+	out, err := t.leaseIn(*gtmDir, "get", "--max", "900", "sandbox")
+	if err != nil {
+		return fmt.Errorf("start: %v: %s", err, out)
+	}
+	id, server := kv(out, "LEASE"), kv(out, "SERVER")
+	fmt.Printf("  started %s: SERVER=%s %s\n", id, server, kv(out, "READY"))
+	if out, err := t.leaseIn(*gtmDir, "stop", id); err != nil {
+		return fmt.Errorf("shed: %v: %s", err, out)
+	}
+	if refused(server) != nil {
+		return fmt.Errorf("shed: %s still answers", server)
+	}
+	t0 := time.Now()
+	out, err = t.leaseIn(*gtmDir, "get", "--max", "900", "sandbox")
+	if err != nil {
+		return fmt.Errorf("resume: %v: %s", err, out)
+	}
+	fmt.Printf("  shed, then resumed in %v: SERVER=%s\n", time.Since(t0).Round(100*time.Millisecond), kv(out, "SERVER"))
+	if out, err := t.leaseIn(*gtmDir, "rm", id); err != nil {
+		return fmt.Errorf("rm: %v: %s", err, out)
+	}
+	return nil
+}
+
+func exitOf(err error) int {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	if err != nil {
+		return -1
+	}
+	return 0
+}
+
+// refused is nil when a connection to url's address is refused.
+func refused(url string) error {
+	addr := strings.TrimPrefix(strings.TrimPrefix(url, "http://"), "https://")
+	if i := strings.IndexByte(addr, '/'); i >= 0 {
+		addr = addr[:i]
+	}
+	c, err := net.DialTimeout("tcp", addr, time.Second)
+	if err == nil {
+		c.Close()
+		return errors.New("accepted")
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return nil
+	}
+	return err
+}
+
+// listeners are the pids listening on url's port, by the OS's own tool.
+func listeners(url string) []int {
+	addr := strings.TrimPrefix(url, "http://")
+	_, port, _ := net.SplitHostPort(strings.SplitN(addr, "/", 2)[0])
+	out, _ := exec.Command("lsof", "-nP", "-t", "-iTCP:"+port, "-sTCP:LISTEN").Output()
+	var pids []int
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		if n, err := strconv.Atoi(strings.TrimSpace(sc.Text())); err == nil {
+			pids = append(pids, n)
+		}
+	}
+	return pids
+}

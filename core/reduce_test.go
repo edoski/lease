@@ -10,6 +10,12 @@ import (
 // nothing is left to answer, and returns the effects it saw.
 func drive(t *testing.T, s *State, in Input) []Effect {
 	t.Helper()
+	return driveLowering(t, s, in, nil)
+}
+
+// driveLowering is drive with lower answering every need's lowering.
+func driveLowering(t *testing.T, s *State, in Input, lower func(Lower) Lowered) []Effect {
+	t.Helper()
 	var seen []Effect
 	queue := []Input{in}
 	for len(queue) > 0 {
@@ -39,6 +45,11 @@ func drive(t *testing.T, s *State, in Input) []Effect {
 					ls = append(ls, Listener{Port: p, Found: true, Owner: LeaseMark{ID: e.ID, Step: "redis"}})
 				}
 				queue = append(queue, Checked{ID: e.ID, Listeners: ls})
+			case Lower:
+				if lower == nil {
+					t.Fatalf("unexpected lowering of %s", e.Name)
+				}
+				queue = append(queue, lower(e))
 			default:
 			}
 		}

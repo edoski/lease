@@ -240,6 +240,11 @@ func dropDangling(l *core.Lease, ids map[core.LeaseID]bool, cids map[core.CallID
 			l.Runs[i] = core.NotYet{}
 		}
 	}
+	for name, a := range l.Added {
+		if n, ok := a.Run.(core.NeedHeld); ok && !ids[n.ID] {
+			delete(l.Added, name)
+		}
+	}
 }
 
 // callHandle reads a call's CLI handle from its id, "<pid>@<startUs>".
