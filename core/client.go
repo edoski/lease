@@ -63,6 +63,8 @@ func (r *red) client(in Client) {
 		l.Added[name] = Added{Step: c.Proc, Run: NotYet{}}
 		r.s.Waits[l.ID] = append(r.s.Waits[l.ID], Wait{Req: in.Req, Added: name})
 		r.emit(l, StartAdded{ID: l.ID, Key: l.Key, Name: name, Proc: c.Proc, Mark: LeaseMark{l.ID, name}, Env: stepEnv(r.s, l, c.Proc), Epoch: l.Epoch})
+	case ClientNeed:
+		r.clientNeed(l, in.Req, c.Need)
 	case ClientRelease:
 		a, ok := l.Added[c.Name]
 		if !ok {
@@ -78,6 +80,11 @@ func (r *red) client(in Client) {
 		case ProcUp:
 			r.s.Waits[l.ID] = append(r.s.Waits[l.ID], Wait{Req: in.Req, Added: c.Name})
 			r.emit(l, StopAdded{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Name: c.Name, Run: run, Mark: LeaseMark{l.ID, c.Name}, Hook: true, Release: true})
+		case NeedHeld:
+			delete(l.Added, c.Name)
+			r.touch(l)
+			r.dropNeed(l, run.ID)
+			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
 		default:
 			delete(l.Added, c.Name)
 			r.touch(l)
@@ -215,4 +222,113 @@ func (r *red) answerAdded(l *Lease, name string, code Code, line string) {
 		ws = append(ws, w)
 	}
 	r.s.Waits[l.ID] = ws
+}
+
+// clientNeed: the same name and need give the same child lease, made by a
+// Lower like a need step's; other params are a conflict (§5.4).
+func (r *red) clientNeed(l *Lease, req ReqID, n Need) {
+	if err := r.addable(l, n.Name); err != nil {
+		r.refuse(req, l.ID, Refused, "refused: %v", err)
+		return
+	}
+	if a, ok := l.Added[n.Name]; ok {
+		old, isNeed := a.Step.(Need)
+		if !isNeed || !sameNeed(old, n) {
+			r.refuse(req, l.ID, Refused, "conflict: %s was added with other params", n.Name)
+			return
+		}
+		if h, held := a.Run.(NeedHeld); held {
+			if c := r.s.Leases[h.ID]; c != nil && !isDeleting(c) {
+				r.use(c, Wait{Req: req}, nil, OwnerURI{}, "")
+				return
+			}
+		}
+	}
+	l.Added[n.Name] = Added{Step: n, Run: NotYet{}}
+	r.touch(l)
+	r.emit(l, Lower{ID: l.ID, Index: -1, Added: n.Name, Req: req, Need: n, Owner: l.Owner, Name: l.Name + "." + n.Name})
+}
+
+func sameNeed(a, b Need) bool {
+	switch x := a.Of.(type) {
+	case NeedKind:
+		y, ok := b.Of.(NeedKind)
+		return ok && x.Kind == y.Kind && string(x.Params) == string(y.Params)
+	case NeedRecipe:
+		y, ok := b.Of.(NeedRecipe)
+		if !ok || x.Recipe != y.Recipe || len(x.Params) != len(y.Params) {
+			return false
+		}
+		for k, v := range x.Params {
+			if y.Params[k] != v {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// addedLowered: a client's need is lowered; its child lease is made or
+// found, held by l, and used, so its reply comes when it is ready.
+func (r *red) addedLowered(l *Lease, in Lowered) {
+	a, ok := l.Added[in.Added]
+	if h, held := a.Run.(NeedHeld); held && in.Err == nil {
+		if c := r.s.Leases[h.ID]; c != nil && !isDeleting(c) && c.Ident == in.Ident {
+			r.use(c, Wait{Req: in.Req}, nil, OwnerURI{}, "") // asked again while it was lowered
+			return
+		}
+	}
+	if _, notYet := a.Run.(NotYet); !ok || !notYet {
+		r.refuse(in.Req, l.ID, Refused, "refused: %s changed while it was lowered; rerun", in.Added)
+		return
+	}
+	if in.Err != nil {
+		delete(l.Added, in.Added)
+		r.touch(l)
+		code := StartFail
+		if in.Err.Kind == "mismatch" || strings.HasPrefix(in.Err.Line, "unsatisfiable") {
+			code = Mismatch
+		}
+		r.refuse(in.Req, l.ID, code, "%s", in.Err.Line)
+		return
+	}
+	if !live(l) {
+		delete(l.Added, in.Added)
+		r.touch(l)
+		r.refuse(in.Req, l.ID, StillWait, "waiting: %s is %s; rerun after its next start", l.ID, kindOf(l.State))
+		return
+	}
+	name := l.Name + "." + in.Added
+	c := r.byName(l.Owner, name)
+	if c == nil {
+		if c = r.create(0, l.Owner, name, in.Ident, in.Plan, in.Asked, in.Key); c == nil {
+			delete(l.Added, in.Added)
+			r.touch(l)
+			r.refuse(in.Req, l.ID, Refused, "refused: %s", name)
+			return
+		}
+	} else if c.Ident != in.Ident {
+		delete(l.Added, in.Added)
+		r.touch(l)
+		r.refuse(in.Req, l.ID, Refused, "conflict: %s was made with %q", c.ID, c.Ident)
+		return
+	}
+	l.Added[in.Added] = Added{Step: a.Step, Run: NeedHeld{ID: c.ID}}
+	r.touch(l)
+	r.hold(c, HeldByLease{l.ID})
+	r.use(c, Wait{Req: in.Req}, nil, OwnerURI{}, "")
+}
+
+// dropNeed lets go of a child a client added: its hold goes, and with no
+// other holder it is deleted, since it lives only for what added it.
+func (r *red) dropNeed(l *Lease, id LeaseID) {
+	c := r.s.Leases[id]
+	if c == nil {
+		return
+	}
+	r.unhold(c, HeldByLease{l.ID})
+	if len(c.Holds) == 0 && !isDeleting(c) {
+		r.commitDelete(c)
+	}
 }

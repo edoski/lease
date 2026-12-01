@@ -23,10 +23,10 @@ func MarkLabel(m LeaseMark) string { return "lease.mark=" + string(m.ID) + "/" +
 
 // stepEnv is what lease adds to a step's environment, built from nothing:
 // the frozen PATH, then the step's env, then TMPDIR, the mark, last (I2).
-// The executor inserts HOME, USER, LOGNAME, SHELL, LANG, LC_ALL and TZ after
-// PATH. A runtime reads the first TMPDIR, so the recipe's never comes first.
+// The caller's login variables, frozen at get, follow PATH. A runtime reads
+// the first TMPDIR, so the recipe's never comes first.
 func stepEnv(s *State, l *Lease, st Step) []EnvVar {
-	env := []EnvVar{{Key: "PATH", Value: Word(l.Plan.PATH)}}
+	env := append([]EnvVar{{Key: "PATH", Value: Word(l.Plan.PATH)}}, l.Plan.Login...)
 	var vars []EnvVar
 	switch st := st.(type) {
 	case Proc:

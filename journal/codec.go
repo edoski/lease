@@ -45,6 +45,8 @@ type wPlan struct {
 	Resolved  map[string]string
 	PATH      string
 	Steps     []union
+	Env       []core.EnvVar `json:",omitempty"`
+	Login     []core.EnvVar `json:",omitempty"`
 	Exports   []core.Export
 	SocketMax int
 }
@@ -161,7 +163,7 @@ func cmpStr(a, b string) int {
 }
 
 func planOut(p core.FrozenPlan) wPlan {
-	w := wPlan{Source: p.Source, Root: p.Root, Resolved: p.Resolved, PATH: p.PATH, Exports: p.Exports, SocketMax: p.SocketMax}
+	w := wPlan{Source: p.Source, Root: p.Root, Resolved: p.Resolved, PATH: p.PATH, Env: p.Env, Login: p.Login, Exports: p.Exports, SocketMax: p.SocketMax}
 	if p.Steps != nil {
 		w.Steps = make([]union, len(p.Steps))
 		for i, s := range p.Steps {
@@ -361,7 +363,7 @@ func leaseIn(w *wLease) (core.Lease, error) {
 }
 
 func planIn(w wPlan) (core.FrozenPlan, error) {
-	p := core.FrozenPlan{Source: w.Source, Root: w.Root, Resolved: w.Resolved, PATH: w.PATH, Exports: w.Exports, SocketMax: w.SocketMax}
+	p := core.FrozenPlan{Source: w.Source, Root: w.Root, Resolved: w.Resolved, PATH: w.PATH, Env: w.Env, Login: w.Login, Exports: w.Exports, SocketMax: w.SocketMax}
 	if w.Steps != nil {
 		p.Steps = make([]core.Step, len(w.Steps))
 		for i, u := range w.Steps {

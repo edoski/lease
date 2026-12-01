@@ -154,6 +154,25 @@ func TestReconcileDropsDanglingClaims(t *testing.T) {
 	}
 }
 
+// A rebuilt lease drops a need its client added whose child has no record,
+// and keeps one whose child has.
+func TestReconcileDropsDanglingAddedNeeds(t *testing.T) {
+	child := made("fghij")
+	child.State = core.Ready{}
+	l := made("abcde")
+	db := core.Need{Name: "db", Of: core.NeedKind{Kind: "pg"}}
+	l.Added["db"] = core.Added{Step: db, Run: core.NeedHeld{ID: child.ID}}
+	l.Added["cache"] = core.Added{Step: core.Need{Name: "cache", Of: core.NeedKind{Kind: "redis"}}, Run: core.NeedHeld{ID: "gone-qqqqq"}}
+	r, err := world.Reconcile([]core.Lease{child}, nil, onlyPlan(l))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := r.Leases[1].Added
+	if _, kept := got["cache"]; kept || !reflect.DeepEqual(got["db"], l.Added["db"]) {
+		t.Fatalf("rebuilt added %v", got)
+	}
+}
+
 // A recorded lease takes in what the scan saw: an added proc whose start was
 // lost but which runs is stopped at the next shed, and an object a power loss
 // stopped is started again at the next use. An unscanned lease is left as is.

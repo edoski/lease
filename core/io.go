@@ -64,6 +64,11 @@ type End struct{ Call CallID }
 // Hint is an owner source's `changed`; any CLI connection triggers the same.
 type Hint struct{}
 
+// Busy names band ports something outside lease listens on, which a new
+// claim skips (§6, Ports). The daemon probes the next candidates before a
+// request that may claim; a port that frees later is simply not chosen.
+type Busy struct{ Ports []uint16 }
+
 // Expired: the request's --max passed.
 type Expired struct{ Req ReqID }
 
@@ -85,9 +90,15 @@ type ClientPort struct{ Name string }
 type ClientSpawn struct{ Proc Proc }
 type ClientRelease struct{ Name string }
 
+// ClientNeed asks for a lease the caller's lease holds by name: a kind,
+// as a recipe's needs entry gives one. Its reply carries the child's
+// exports once it is ready.
+type ClientNeed struct{ Need Need }
+
 func (ClientPort) clientMethod()    {}
 func (ClientSpawn) clientMethod()   {}
 func (ClientRelease) clientMethod() {}
+func (ClientNeed) clientMethod()    {}
 
 // Answers completes AskOwners.
 type Answers struct {
@@ -130,6 +141,8 @@ type Dropped struct{ Effect Effect }
 type Lowered struct {
 	ID    LeaseID // the needing lease
 	Index int
+	Added string // a client's need, by name; Index is then -1
+	Req   ReqID  // the client's request it answers
 	Ident string
 	Plan  FrozenPlan
 	Asked map[string]string
@@ -193,6 +206,7 @@ func (Rm) input()           {}
 func (Open) input()         {}
 func (End) input()          {}
 func (Hint) input()         {}
+func (Busy) input()         {}
 func (Expired) input()      {}
 func (Client) input()       {}
 func (Answers) input()      {}
@@ -288,10 +302,13 @@ type RemoveLease struct {
 	Key Key
 }
 
-// Lower resolves a need step's target into a plan.
+// Lower resolves a need step's target into a plan. Added names a client's
+// need instead of a step; Index is then -1.
 type Lower struct {
 	ID    LeaseID
 	Index int
+	Added string
+	Req   ReqID
 	Need  Need
 	Owner OwnerURI
 	Name  string
@@ -403,7 +420,7 @@ func QueueOf(e Effect) Queue {
 	case RemoveLease:
 		return Queue{Lease: e.ID}
 	case Lower:
-		return Queue{Lease: e.ID}
+		return Queue{Lease: e.ID, Client: e.Added != ""} // a client's need never waits behind the step that asked
 	case CheckListeners:
 		return Queue{Lease: e.ID}
 	case StartExec:

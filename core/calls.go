@@ -7,6 +7,23 @@ import "slices"
 func (r *red) open(in Open) {
 	s := r.s
 	if c := s.Calls[in.Call.ID]; c != nil {
+		if c.Owner.IsZero() && !in.Call.Owner.IsZero() || c.Exec == "" && in.Call.Exec != "" {
+			// a call rebuilt from its mark after a restart lost its record:
+			// the re-attaching CLI names its owner and its exec again
+			if c.Owner.IsZero() {
+				c.Owner = in.Call.Owner
+			}
+			if c.Exec == "" && in.Call.Exec != "" {
+				l := s.Leases[in.Call.Exec]
+				if l == nil || isDeleting(l) {
+					r.refuse(in.Req, in.Call.Exec, Refused, "gone: %s", in.Call.Exec)
+					return
+				}
+				c.Exec = in.Call.Exec
+				r.holdByCall(l, c.ID)
+			}
+			r.calls = append(r.calls, JournalCall{Call: c.Clone()})
+		}
 		if l := s.Leases[c.Exec]; l != nil && !isDeleting(l) {
 			// an exec re-attaching: its command may never have started, so it
 			// waits for its lease again; StartExec is idempotent by its mark
