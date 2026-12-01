@@ -112,6 +112,14 @@ func (w *World) exit(p *wproc) {
 	delete(w.procs, p.pid)
 }
 
+// stale flags a handle of an exited process that passed for p, which
+// reused its pid (I3).
+func (w *World) stale(h core.ProcHandle, p *wproc) {
+	if h.StartUs != p.start {
+		w.sim.violate("I3", "pid %d passed for a member by the handle of an exited process (%s)", p.pid, p.describe())
+	}
+}
+
 // memberOf is Platform.MemberOf: a stamp the daemon recorded, else a readable
 // TMPDIR under the lease root.
 func (w *World) memberOf(p *wproc) (core.Mark, bool) {
@@ -120,6 +128,7 @@ func (w *World) memberOf(p *wproc) (core.Mark, bool) {
 			for i, run := range l.Runs {
 				for _, h := range handlesOf(run) {
 					if h.Same(w.handle(p)) {
+						w.stale(h, p)
 						return core.LeaseMark{ID: l.ID, Step: l.Plan.Steps[i].StepName()}, true
 					}
 				}
@@ -127,6 +136,7 @@ func (w *World) memberOf(p *wproc) (core.Mark, bool) {
 			for _, name := range sortedNames(l.Added) {
 				for _, h := range handlesOf(l.Added[name].Run) {
 					if h.Same(w.handle(p)) {
+						w.stale(h, p)
 						return core.LeaseMark{ID: l.ID, Step: name}, true
 					}
 				}

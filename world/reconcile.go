@@ -166,6 +166,11 @@ func rebuild(l *core.Lease, live []string, ports map[uint16]bool) {
 			o, _ := l.Runs[i].(core.ObjectUp)
 			o.Running = true
 			l.Runs[i] = o
+		case core.Template:
+			if c, ok := l.Runs[i].(core.Cloned); ok && c.Key != "" {
+				continue // cloned: what carries its mark is no build of it
+			}
+			l.Runs[i] = core.Cloned{}
 		case core.Dir, core.Port, core.Need:
 			continue
 		}

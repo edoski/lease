@@ -141,6 +141,9 @@ func Replay(data []byte) (leases []core.Lease, calls []core.Call, valid int, err
 			if e.Call != "" {
 				delete(cs, e.Call)
 			}
+		case core.AskOwners, core.StartStep, core.StopStep, core.DeleteStep, core.RemoveLease, core.Lower,
+			core.CheckListeners, core.StartAdded, core.StopAdded, core.StartExec, core.StopCall, core.Reply:
+			// decode returns records only
 		}
 		valid += 8 + int(n)
 	}

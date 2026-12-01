@@ -17,24 +17,27 @@ jobs:
       - name: gofmt
         run: test -z "$(gofmt -l core dst journal world scripts owner t3 cmd platform kinds)"
       - name: vet
-        run: go vet ./core/... ./dst/... ./journal/... ./world/... ./scripts/... ./owner/... ./t3/... ./cmd/... ./platform/... ./kinds/container/...
+        run: go vet ./core/... ./dst/... ./journal/... ./world/... ./scripts/... ./owner/... ./t3/... ./cmd/... ./platform/... ./kinds/...
       - name: go-sumtype (every sealed interface's switches exhaustive)
         run: go tool go-sumtype ./core/ ./dst/ ./journal/ ./world/ ./kinds/container/...
       - name: core, journal and executor tests, and 10,000 simulation seeds over the real executor
         run: go test ./core/... ./journal/... ./world/... ./dst/... -count=1 -timeout 30m -v
       - name: lease-t3 (owner protocol, T3 reader, hooks, installer)
         run: go test ./owner/... ./t3/... ./cmd/... -count=1 -v
+      - name: pg kind (params, keys, refusals, template store)
+        run: go test ./kinds/pg/... -count=1 -v
       - name: the container kind, and the driver suite on the runner's own Docker (the Apple leg runs on the Mac, docs/container.md)
         env:
           LEASE_DOCKER: "1"
         run: go test ./kinds/container/... -count=1 -v
-      - name: the macOS platform vets and compiles (no cgo; its real-OS checks run on the Mac, docs/macos.md)
+      - name: the macOS platform and kinds vet and compile (no cgo; their real-OS checks run on the Mac, docs/macos.md, docs/postgres.md, docs/container.md)
         env:
           GOOS: darwin
           CGO_ENABLED: "0"
         run: |
-          go vet ./platform/... ./kinds/container/...
+          go vet ./platform/... ./kinds/... ./scripts/l5check
           go test -c -o /dev/null ./platform/darwin
+          go test -c -o /dev/null ./kinds/pg
           go test -c -o /dev/null ./kinds/container/apple
       - name: Linux platform conformance, under a lingering systemd user manager
         run: |
@@ -44,5 +47,15 @@ jobs:
           # the platform moves processes between the user manager's own cgroups, so the test runs as one of its services
           systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" \
             -E LEASE_REQUIRE_SYSTEMD=1 go test ./platform/... -count=1 -v
+      - name: L5 check on PGDG PostgreSQL 17 with pgvector, under the user manager (docs/postgres.md)
+        run: |
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          echo "create_main_cluster = false" | sudo tee -a /etc/postgresql-common/createcluster.conf
+          sudo apt-get install -y postgresql-17 postgresql-17-pgvector
+          go build -o "$RUNNER_TEMP/l5check" ./scripts/l5check
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" \
+            "$RUNNER_TEMP/l5check" -sizes 0,50000
       - name: each guard of I1 to I16 removed fails a seed
         run: go run ./scripts/guards

@@ -95,7 +95,8 @@ func encode(e core.Effect) []byte {
 		w.C = callOut(&e.Call)
 	case core.Tombstone:
 		w.TL, w.TC = e.Lease, e.Call
-	default:
+	case core.AskOwners, core.StartStep, core.StopStep, core.DeleteStep, core.RemoveLease, core.Lower,
+		core.CheckListeners, core.StartAdded, core.StopAdded, core.StartExec, core.StopCall, core.Reply:
 		panic(fmt.Sprintf("journal: %T is not a record", e))
 	}
 	b, err := json.Marshal(w)
@@ -223,6 +224,8 @@ func stepOut(s core.Step) union {
 		return tag("object", s)
 	case core.Need:
 		return tag("need", wNeed{Need: s, Of: targetOut(s.Of)})
+	case core.Template:
+		return tag("template", s)
 	}
 	return union{}
 }
@@ -269,6 +272,8 @@ func runOut(r core.StepRun) union {
 		return tag("object", r)
 	case core.NeedHeld:
 		return tag("need", r)
+	case core.Cloned:
+		return tag("cloned", r)
 	}
 	return union{}
 }
@@ -452,6 +457,8 @@ func stepIn(u union) (core.Step, error) {
 		}
 		w.Need.Of, err = targetIn(w.Of)
 		return w.Need, err
+	case "template":
+		return as[core.Template](u)
 	}
 	return nil, unknown("step", u)
 }
@@ -504,6 +511,8 @@ func runIn(u union) (core.StepRun, error) {
 		return as[core.ObjectUp](u)
 	case "need":
 		return as[core.NeedHeld](u)
+	case "cloned":
+		return as[core.Cloned](u)
 	}
 	return nil, unknown("step run", u)
 }

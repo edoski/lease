@@ -23,10 +23,10 @@ import (
 var variants = map[reflect.Type][]any{
 	reflect.TypeFor[core.Holder]():     {core.HeldByOwner{}, core.HeldByLease{}, core.HeldByCall{}},
 	reflect.TypeFor[core.LeaseState](): {core.Starting{}, core.Ready{}, core.Degraded{}, core.Failed{}, core.Shedding{}, core.Shed{}, core.Deleting{}},
-	reflect.TypeFor[core.Step]():       {core.Dir{}, core.Port{}, core.Proc{}, core.Job{}, core.Object{}, core.Need{}},
+	reflect.TypeFor[core.Step]():       {core.Dir{}, core.Port{}, core.Proc{}, core.Job{}, core.Object{}, core.Need{}, core.Template{}},
 	reflect.TypeFor[core.Probe]():      {core.ProbeNone{}, core.ProbeTCP{}, core.ProbeHTTP{}, core.ProbeCmd{}},
 	reflect.TypeFor[core.NeedTarget](): {core.NeedRecipe{}, core.NeedKind{}},
-	reflect.TypeFor[core.StepRun]():    {core.NotYet{}, core.DirMade{}, core.PortClaimed{}, core.ProcUp{}, core.ProcDown{}, core.JobDone{}, core.ObjectUp{}, core.NeedHeld{}},
+	reflect.TypeFor[core.StepRun]():    {core.NotYet{}, core.DirMade{}, core.PortClaimed{}, core.ProcUp{}, core.ProcDown{}, core.JobDone{}, core.ObjectUp{}, core.NeedHeld{}, core.Cloned{}},
 	reflect.TypeFor[core.QuietState](): {core.NoQuiet{}, core.QuietWaiting{}, core.QuietHeld{}},
 }
 

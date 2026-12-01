@@ -110,6 +110,8 @@ func lost(l *Lease) {
 		l.Runs[i] = JobDone{}
 	case Object:
 		l.Runs[i] = ObjectUp{Running: true}
+	case Template:
+		l.Runs[i] = Cloned{}
 	case Dir, Port, Need:
 	}
 }
