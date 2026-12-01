@@ -75,7 +75,7 @@ On the OVH box (Ubuntu, kernel 7.0, 24 cores, PGDG PostgreSQL 17 and 18.7 with p
 ## For G1 (gtm)
 
 - **macOS 27 hides the socket table from Go's descendants.** Every process descending from a Go-built binary sees `netstat -an` print nothing and `netstat -s` count zero packets; node, Python, the shell and a plain LaunchAgent see the whole table, and `lsof` and libproc work for all of them (measured on this Mac; neither a fresh session, nor the environment, nor the file limit, nor posix_spawn with responsibility disclaimed changes it). gtm's `host.ts` lists listeners with `netstat -anv -p tcp` on macOS and refuses to start without its PID column, so gtm's sandbox cannot start under lease on the Mac. G1 deletes that discovery; on Linux gtm uses `lsof`.
-- `recipes/gtm.lease.toml` drops `--no-open`: today's gtm refuses it without `--dev` (`launch.ts`). `workos` has not run.
+- `recipes/gtm.lease.toml` is gtm's `lease.toml` verbatim, from amoreg-gtm#679 at `fcb0ae0`. Its up takes every port, process and cluster through `lease-client/1`, so it sets no `XDG_STATE_HOME` and has no launcher `stop`.
 - The seed template is a `need` with a pg `template`; its `inputs` are hashed through the daemon's stat cache.
 
 ## For the OVH leg

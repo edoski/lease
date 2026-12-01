@@ -683,7 +683,7 @@ Each file in `recipes/` parses with `tomllib`. Line counts are `wc -l`, then con
 | Recipe | Lines | What it shows |
 |---|---|---|
 | `eve.lease.toml` | 55 / 39 | The shape before unit E3: `sandbox` and `practice` launch eve's CLI inside a granted state home (`leaves = true`, `converges = false`, a JSON or file `output` for exports, a graceful `stop` that keeps eve's resume marker); `test-db` and `comments-db` are packaged PostgreSQL 17 clusters, the second with pgvector. Unit E3 lands it in eve without `--instance 1`, which selects eve's `lease` adapter. CI runs 16; aligning it is a later eve cleanup (Edo's ruling) |
-| `gtm.lease.toml` | 45 / 33 | gtm's final shape: `sandbox` with exports from gtm's JSON; `workos` claims port 5173 exclusively, since WorkOS redirects only there, and probes it so I8 checks its listener; `gate-db` on CI's PostgreSQL 18, which the Mac's Homebrew has and OVH answers `unsatisfiable` for, until `lease setup pg 18` |
+| `gtm.lease.toml` | 54 / 35 | gtm's own `lease.toml` (amoreg-gtm#679 at `fcb0ae0`): `sandbox` with exports from gtm's JSON, its switches as params and 1,800 s for a cold `--dev` start; `workos` claims port 5173 exclusively, since WorkOS redirects only there, and passes it to gtm's `up`; `gate-db` on CI's PostgreSQL 18, which the Mac's Homebrew has and OVH answers `unsatisfiable` for until `lease setup pg 18`, with a password and a job that writes, migrates and bootstraps its env file |
 | `pronta.lease.toml` | 31 / 23 | `db` with a migrated template keyed by `drizzle/**`; `dev` on a granted port; `s3`, MinIO as a `container` with its data in the lease and the bucket made by `curl --aws-sigv4` (not run here). Zero pronta changes |
 | `rails.lease.toml` | 29 / 23 | A stack nobody designed for: a `db:prepare` template, Redis as a `proc`, puma with `-P ${dir.scratch}/server.pid` so leases in one checkout do not collide, Sidekiq |
 
@@ -857,7 +857,7 @@ What else is unmeasured sits in its unit's check: fsync on OVH's NVMe (L2), temp
 | 23 | `docker-api` is ahead of its evidence | Dropped with `socktainer`; `--inspector-docker` stays outside `lease` (risk 8) |
 | 24 | Owner identity can be copied | The peer is read by `SO_PEERPIDFD` or `LOCAL_PEERTOKEN`. The rest accepted: owners are one user's cooperating agents, and a stamper miss only lengthens a lease's life |
 | 25 | Replay through a newer reducer differs | The journal is a redo log of resulting states (§3, Storage) |
-| 26 | gtm's fixed port is only a mutex | The `workos` step probes `tcp:workos`, so I8 checks its listener (recipe) |
+| 26 | gtm's fixed port is only a mutex | The `workos` recipe passes the port to gtm's `up` as `--workos-port`, and `up` spawns Vite on it through `lease-client/1` with a ready probe, so the lease watches that proc (inferred from amoreg-gtm#679) |
 
 ---
 
