@@ -177,13 +177,18 @@ func (d *Darwin) Members(k core.Key) ([]core.ProcHandle, error) {
 
 // of is the lease's members, or one step's when step is set.
 func (d *Darwin) of(k core.Key, step string) ([]member, error) {
+	return d.where(func(m mark) bool { return m.call == "" && m.key == k && (step == "" || m.step == step) })
+}
+
+// where is every member whose mark matches, ordered by pid.
+func (d *Darwin) where(match func(mark) bool) ([]member, error) {
 	all, err := d.scan()
 	if err != nil {
 		return nil, err
 	}
 	var out []member
 	for _, m := range all {
-		if m.m.call == "" && m.m.key == k && (step == "" || m.m.step == step) {
+		if match(m.m) {
 			out = append(out, m)
 		}
 	}
@@ -252,10 +257,22 @@ func (d *Darwin) calls() []core.CallID {
 // table when one exits or every 100 ms, so members born during the stop,
 // such as a launcher's late children, get the same treatment.
 func (d *Darwin) Kill(k core.Key, step string, sig core.Signal, grace time.Duration) error {
+	_, err := d.kill(func() ([]member, error) { return d.of(k, step) }, fmt.Sprintf("%s/%s", k, step), sig, grace)
+	return err
+}
+
+// KillCall stops everything carrying the call's mark, as Kill stops a step's.
+func (d *Darwin) KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
+	return d.kill(func() ([]member, error) { return d.where(func(m mark) bool { return m.call == c }) }, "call "+string(c), sig, grace)
+}
+
+// kill returns the members it found at its first scan.
+func (d *Darwin) kill(members func() ([]member, error), what string, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
 	s, ok := signals[sig]
 	if !ok {
-		return fmt.Errorf("kill: unknown signal %q", sig)
+		return nil, fmt.Errorf("kill: unknown signal %q", sig)
 	}
+	var first []core.ProcHandle
 	deadline := time.Now().Add(grace)
 	sent := map[core.ProcHandle]bool{}
 	var killing, scanned time.Time
@@ -265,11 +282,17 @@ func (d *Darwin) Kill(k core.Key, step string, sig core.Signal, grace time.Durat
 		gone := slices.ContainsFunc(ms, func(m member) bool { return !d.Same(m.h) })
 		if ms == nil || gone || now.Sub(scanned) >= 100*time.Millisecond || !killing.IsZero() {
 			var err error
-			if ms, err = d.of(k, step); err != nil {
-				return err
+			if ms, err = members(); err != nil {
+				return first, err
+			}
+			if first == nil {
+				first = []core.ProcHandle{}
+				for _, m := range ms {
+					first = append(first, m.h)
+				}
 			}
 			if len(ms) == 0 {
-				return nil
+				return first, nil
 			}
 			scanned = now
 		}
@@ -277,7 +300,7 @@ func (d *Darwin) Kill(k core.Key, step string, sig core.Signal, grace time.Durat
 			killing = now
 		}
 		if !killing.IsZero() && now.Sub(killing) > 5*time.Second {
-			return fmt.Errorf("kill: %d members of %s/%s still live 5s after KILL", len(ms), k, step)
+			return first, fmt.Errorf("kill: %d members of %s still live 5s after KILL", len(ms), what)
 		}
 		for _, m := range ms {
 			switch {

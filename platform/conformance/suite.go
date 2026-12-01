@@ -50,6 +50,7 @@ func Run(t *testing.T, h Harness) {
 		{"Marks", s.marks},
 		{"Membership", s.membership},
 		{"VerifiedKill", s.verifiedKill},
+		{"KillCall", s.killCall},
 		{"ExitWatch", s.exitWatch},
 		{"PidReuse", s.pidReuse},
 		{"ListenerOf", s.listenerOf},
@@ -317,6 +318,59 @@ func (s *suite) verifiedKill(t *testing.T) {
 	}
 	if ms, _ := p.Members(k); len(ms) != 0 {
 		t.Errorf("Members after the lease's kill = %v", ms)
+	}
+}
+
+// killCall: KillCall takes every process carrying the call's mark, a
+// TERM-ignoring one after the grace and a child it started included, and
+// leaves another call's, a lease's member and a foreign process alone.
+func (s *suite) killCall(t *testing.T) {
+	p, root, k := s.setup(t)
+	dir := t.TempDir()
+	call, other := core.CallID("4242@99"), core.CallID("4343@99")
+	must(t, os.MkdirAll(string(core.CallTmpDir(root, call)), 0o700))
+	env := []string{"TMPDIR=" + string(core.CallTmpDir(root, call))}
+	cmd := s.outside(t, s.h.Helper, env, "spawn", s.h.Helper, filepath.Join(dir, "child"))
+	child := waitPid(t, filepath.Join(dir, "child"))
+	stubborn := s.outside(t, s.h.Helper, env, "ignore-term", filepath.Join(dir, "ready"))
+	waitFile(t, filepath.Join(dir, "ready"))
+	otherCmd := s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(core.CallTmpDir(root, other))}, "sleep")
+	foreign := s.outside(t, s.h.Helper, []string{"TMPDIR=/tmp"}, "sleep")
+	member := s.spawn(t, p, k, "web", nil, "sleep")
+	for _, pid := range []int{cmd.Process.Pid, child, stubborn.Process.Pid} {
+		if m, _, ok := p.MemberOf(pid); !ok || m != (core.Mark(core.CallMark{ID: call})) {
+			t.Fatalf("MemberOf(%d) = %v %v, want the call", pid, m, ok)
+		}
+	}
+	grace := 300 * time.Millisecond
+	start := time.Now()
+	found, err := p.KillCall(call, "TERM", grace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pids(found); !slices.Contains(got, cmd.Process.Pid) || !slices.Contains(got, child) || !slices.Contains(got, stubborn.Process.Pid) || len(got) != 3 {
+		t.Errorf("KillCall found %v, want the command, its child and the stubborn one", got)
+	}
+	if took := time.Since(start); took < grace {
+		t.Errorf("KillCall took %v, under the %v grace a TERM-ignoring member gets", took, grace)
+	}
+	time.Sleep(50 * time.Millisecond)
+	for _, c := range []*exec.Cmd{cmd, stubborn} {
+		if !reaped(c) {
+			t.Errorf("pid %d of the call alive after KillCall", c.Process.Pid)
+		}
+	}
+	if alive(child) {
+		t.Errorf("the call's child %d alive after KillCall", child)
+	}
+	if reaped(otherCmd) || reaped(foreign) {
+		t.Error("another call's process or a foreign one died")
+	}
+	if !p.Same(member) {
+		t.Error("a lease's member died with the call")
+	}
+	if again, err := p.KillCall(call, "TERM", grace); err != nil || len(again) != 0 {
+		t.Errorf("a second KillCall: %v %v", again, err)
 	}
 }
 
