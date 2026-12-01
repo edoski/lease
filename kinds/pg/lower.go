@@ -1,0 +1,508 @@
+package pg
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/url"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/edoski/lease/core"
+)
+
+// Machine is what Lower reads besides the params: the machine's toolchains
+// and the requester's frozen context. Look and Inputs are the only I/O, and
+// only a template with a run calls them.
+type Machine struct {
+	Root        core.AbsPath
+	SocketLimit int
+	PATH        string
+	Checkout    core.AbsPath // the requester's git top level; "" for a bare `lease get pg`
+	Family      string       // the recipe that asks, such as "<lease.toml>#db.pg"; "" for a bare request
+	Toolchains  map[string]Toolchain
+	Look        func(name string) (core.AbsPath, error) // argv[0] on PATH (I10)
+	Inputs      func(globs []string) (core.Hash, error) // the bytes the globs match in Checkout
+}
+
+// Lowered is a pg lease's plan, its identity, and the exact fields asked (I9).
+type Lowered struct {
+	Plan  core.FrozenPlan
+	Ident string
+	Asked map[string]string
+}
+
+// Unsatisfiable: the packages cannot give what was asked. Line names what
+// they can give, Next the nearest request that works.
+type Unsatisfiable struct{ Field, Line, Next string }
+
+func (u *Unsatisfiable) Error() string { return "unsatisfiable: " + u.Line + "; next: " + u.Next }
+
+// Step names in a pg lease's plan.
+const (
+	StepTemplate = "template"
+	StepPostgres = "postgres"
+	ClusterDir   = "pg" // the cluster's folder inside the data dir
+)
+
+// socketTail is the longest name Postgres makes in its socket folder.
+const socketTail = len(".s.PGSQL.65535.lock")
+
+// spec is what the template step's build reads (core.Template.Spec).
+type spec struct {
+	Major      string       `json:"major"`
+	Bin        core.AbsPath `json:"bin"`
+	User       string       `json:"user"`
+	Password   string       `json:"password,omitempty"`
+	Databases  []string     `json:"databases"` // the first is the template database
+	Extensions []string     `json:"extensions,omitempty"`
+	Comment    string       `json:"comment,omitempty"`
+	Run        *run         `json:"run,omitempty"`
+}
+
+// run is a recipe's template command: argv[0] resolved at get, ${url} in
+// Env expanded at build to the template database's URL.
+type run struct {
+	Argv []string      `json:"argv"`
+	Env  []core.EnvVar `json:"env,omitempty"`
+	Cwd  core.AbsPath  `json:"cwd"`
+	Glob []string      `json:"inputs,omitempty"`
+	Hash core.Hash     `json:"hash,omitempty"`
+}
+
+// Lower turns a pg request into its plan (docs/design.md §5.1): Dir scratch,
+// Dir data, Dir sock, Port pg, the template's clone into data, and the
+// postmaster, stopped by INT, ready when pg_isready answers.
+func Lower(params map[string]any, m Machine) (Lowered, error) {
+	p, err := parse(params)
+	if err != nil {
+		return Lowered{}, err
+	}
+	tc, err := pick(p, m.Toolchains)
+	if err != nil {
+		return Lowered{}, err
+	}
+	if n := len(m.Root) + 1 + 5 + 1 + len("sock") + 1 + socketTail; n > m.SocketLimit { // I11
+		return Lowered{}, fmt.Errorf("socket path: %s/<key>/sock plus %d bytes is %d, over %d", m.Root, socketTail, n, m.SocketLimit)
+	}
+	sp := spec{
+		Major: tc.Major, Bin: tc.Bin, User: p.user, Password: p.password,
+		Databases: p.databases, Extensions: p.extensions, Comment: p.comment,
+	}
+	if t := p.template; t != nil && len(t.run) > 0 {
+		if m.Checkout == "" {
+			return Lowered{}, fmt.Errorf("bad params: a pg template's run needs a checkout")
+		}
+		exe, err := m.Look(t.run[0])
+		if err != nil {
+			return Lowered{}, fmt.Errorf("toolchain: template run %s: %w", t.run[0], err)
+		}
+		r := &run{Argv: append([]string{string(exe)}, t.run[1:]...), Env: t.env, Cwd: m.Checkout, Glob: t.inputs}
+		if t.cwd != "" {
+			r.Cwd = core.AbsPath(string(m.Checkout) + "/" + t.cwd)
+		}
+		if len(t.inputs) > 0 {
+			if r.Hash, err = m.Inputs(t.inputs); err != nil {
+				return Lowered{}, fmt.Errorf("template inputs: %w", err)
+			}
+		}
+		sp.Run = r
+	}
+	b, err := json.Marshal(sp)
+	if err != nil {
+		return Lowered{}, err
+	}
+	key, family := keys(tc, sp, m.Family)
+
+	first := p.databases[0]
+	bin := string(tc.Bin)
+	plan := core.FrozenPlan{
+		Root: m.Root, PATH: m.PATH, SocketMax: socketTail,
+		Resolved: map[string]string{
+			"major":           tc.Major,
+			"pg":              tc.Version,
+			"extensions":      strings.Join(p.extensions, ","),
+			"max_connections": strconv.Itoa(p.maxConn),
+		},
+		Steps: []core.Step{
+			core.Dir{Name: "scratch", Class: core.Scratch},
+			core.Dir{Name: "data", Class: core.Data},
+			core.Dir{Name: "sock", Class: core.Scratch},
+			core.Port{Name: "pg"},
+			core.Template{
+				Name: StepTemplate, Key: key, Family: family, Into: "${dir.data}", Kind: "pg", Spec: b,
+				Vars:        []core.EnvVar{{Key: "port", Value: "${port.pg}"}, {Key: "sock", Value: "${dir.sock}"}},
+				ReadyWithin: core.DefaultReadyWithin,
+			},
+			core.Proc{
+				Name: StepPostgres, Exe: core.AbsPath(bin + "/postgres"),
+				Argv: []core.Word{
+					core.Word(bin + "/postgres"), "-D", "${dir.data}/" + ClusterDir, "-p", "${port.pg}", "-k", "${dir.sock}",
+					"-c", "listen_addresses=127.0.0.1", "-c", core.Word("max_connections=" + strconv.Itoa(p.maxConn)),
+				},
+				Ready: core.ProbeCmd{Argv: []core.Word{
+					core.Word(bin + "/pg_isready"), "-q", "-h", "${dir.sock}", "-p", "${port.pg}", "-U", core.Word(p.user), "-d", core.Word(first),
+				}},
+				ReadyWithin: core.DefaultReadyWithin,
+				StopSignal:  "INT", // a fast shutdown removes its own SysV ids (P2)
+			},
+		},
+	}
+	for _, ext := range p.extensions {
+		plan.Resolved["ext."+ext] = tc.Ext[ext]
+	}
+	for _, db := range p.databases {
+		plan.Exports = append(plan.Exports, core.Export{Key: "url." + db, Value: core.Word(dbURL(p.user, p.password, "${port.pg}", db))})
+	}
+	plan.Exports = append(plan.Exports, core.Export{Key: "port", Value: "${port.pg}"}, core.Export{Key: "sock", Value: "${dir.sock}"})
+	return Lowered{Plan: plan, Ident: p.ident(), Asked: core.AskedOf(p.asked)}, nil
+}
+
+// dbURL is a database's URL on the loopback address, which I8 checks.
+func dbURL(user, password, port, db string) string {
+	u := url.User(user)
+	if password != "" {
+		u = url.UserPassword(user, password)
+	}
+	return "postgres://" + u.String() + "@127.0.0.1:" + port + "/" + db
+}
+
+// keys: the content key is everything the template holds; the family is
+// the recipe and the toolchain's major, so a new patch release or an edited
+// recipe replaces its family's oldest template instead of starting a new one.
+func keys(tc Toolchain, sp spec, recipe string) (core.Hash, string) {
+	ext := map[string]string{}
+	for _, e := range sp.Extensions {
+		ext[e] = tc.Ext[e]
+	}
+	k, _ := json.Marshal(struct {
+		V       int               `json:"v"`
+		Version string            `json:"version"`
+		Ext     map[string]string `json:"ext"`
+		Spec    spec              `json:"spec"`
+	}{1, tc.Version, ext, sp})
+	f, _ := json.Marshal([]string{"pg/1", tc.Major, string(tc.Bin), recipe})
+	ks, fs := sha256.Sum256(k), sha256.Sum256(f)
+	return core.Hash(hex.EncodeToString(ks[:16])), hex.EncodeToString(fs[:8])
+}
+
+// pick is the toolchain of the asked major with every asked extension, or
+// the refusal that names what the machine's packages give.
+func pick(p params, tcs map[string]Toolchain) (Toolchain, error) {
+	has := func(tc Toolchain) bool {
+		for _, e := range p.extensions {
+			if _, ok := tc.Ext[e]; !ok {
+				return false
+			}
+		}
+		return true
+	}
+	if tc, ok := tcs[p.major]; ok && has(tc) {
+		return tc, nil
+	}
+	var fit []string
+	for m, tc := range tcs {
+		if has(tc) {
+			fit = append(fit, m)
+		}
+	}
+	sort.Slice(fit, func(i, j int) bool { return num(fit[i]) < num(fit[j]) })
+	with, field := "", "major"
+	if len(p.extensions) > 0 {
+		with = " with " + strings.Join(p.extensions, ",")
+		if _, ok := tcs[p.major]; ok {
+			field = "extensions"
+		}
+	}
+	asked := "pg major=" + p.major
+	if len(p.extensions) > 0 {
+		asked += " extensions=" + strings.Join(p.extensions, ",")
+	}
+	if len(fit) == 0 {
+		return Toolchain{}, &Unsatisfiable{Field: field, Line: asked + ": this machine's packages give no major" + with, Next: "lease setup pg " + p.major}
+	}
+	near := fit[0]
+	for _, m := range fit {
+		if math.Abs(float64(num(m)-num(p.major))) < math.Abs(float64(num(near)-num(p.major))) {
+			near = m
+		}
+	}
+	next := "lease get pg major=" + near
+	if len(p.extensions) > 0 {
+		next += " extensions=" + strings.Join(p.extensions, ",")
+	}
+	return Toolchain{}, &Unsatisfiable{Field: field, Line: asked + ": this machine's packages give " + and(fit) + with, Next: next}
+}
+
+func num(s string) int { n, _ := strconv.Atoi(s); return n }
+
+// and joins "17", "17 and 18", "16, 17 and 18".
+func and(xs []string) string {
+	if len(xs) == 1 {
+		return xs[0]
+	}
+	return strings.Join(xs[:len(xs)-1], ", ") + " and " + xs[len(xs)-1]
+}
+
+// ---------- params ----------
+
+// params is a parsed pg request. Lists are sorted where order means nothing;
+// databases keep theirs, with the template database first.
+type params struct {
+	major      string
+	extensions []string
+	user       string
+	password   string
+	databases  []string
+	maxConn    int
+	comment    string
+	template   *template
+	asked      map[string]any // the exact fields as asked, for I9
+}
+
+type template struct {
+	db     string
+	run    []string
+	inputs []string
+	env    []core.EnvVar
+	cwd    string
+}
+
+// ident is the lease's identity: every param, canonical.
+func (p params) ident() string {
+	s := "pg major=" + p.major
+	if len(p.extensions) > 0 {
+		s += " extensions=" + strings.Join(p.extensions, ",")
+	}
+	s += " user=" + p.user
+	if p.password != "" {
+		s += " password=" + p.password
+	}
+	s += " databases=" + strings.Join(p.databases, ",") + " max_connections=" + strconv.Itoa(p.maxConn)
+	if p.comment != "" {
+		s += " comment=" + strconv.Quote(p.comment)
+	}
+	if t := p.template; t != nil {
+		b, _ := json.Marshal(struct {
+			DB     string        `json:"db"`
+			Run    []string      `json:"run,omitempty"`
+			Inputs []string      `json:"inputs,omitempty"`
+			Env    []core.EnvVar `json:"env,omitempty"`
+			Cwd    string        `json:"cwd,omitempty"`
+		}{t.db, t.run, t.inputs, t.env, t.cwd})
+		s += " template=" + string(b)
+	}
+	return s
+}
+
+// ident is the only SQL name a request may use: unquoted, lower case.
+var ident = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+
+var known = []string{"major", "extensions", "user", "password", "databases", "max_connections", "comment", "template"}
+
+// parse reads a pg request: a recipe's table as JSON values, or the CLI's
+// k=v words as strings, where a list is comma-separated.
+func parse(in map[string]any) (params, error) {
+	for k := range in {
+		if !slices.Contains(known, k) {
+			return params{}, fmt.Errorf("bad params: pg takes no %s", k)
+		}
+	}
+	p := params{user: "postgres", maxConn: 100, asked: map[string]any{}}
+	major, ok, err := intParam(in, "major")
+	if err != nil {
+		return p, err
+	}
+	if !ok {
+		return p, fmt.Errorf("bad params: pg needs major=")
+	}
+	p.major = strconv.Itoa(major)
+	p.asked["major"] = p.major
+	if p.extensions, err = listParam(in, "extensions"); err != nil {
+		return p, err
+	}
+	sort.Strings(p.extensions)
+	p.extensions = slices.Compact(p.extensions)
+	for _, e := range p.extensions {
+		if !ident.MatchString(e) {
+			return p, fmt.Errorf("bad params: extension %q", e)
+		}
+	}
+	if len(p.extensions) > 0 {
+		p.asked["extensions"] = strings.Join(p.extensions, ",")
+	}
+	if v, ok := in["user"]; ok {
+		if p.user, ok = v.(string); !ok || !ident.MatchString(p.user) {
+			return p, fmt.Errorf("bad params: user %v: lower-case letters, digits and _", v)
+		}
+	}
+	if v, ok := in["password"]; ok {
+		if p.password, ok = v.(string); !ok {
+			return p, fmt.Errorf("bad params: password is not a string")
+		}
+	}
+	if v, ok := in["comment"]; ok {
+		if p.comment, ok = v.(string); !ok {
+			return p, fmt.Errorf("bad params: comment is not a string")
+		}
+	}
+	if n, ok, err := intParam(in, "max_connections"); err != nil {
+		return p, err
+	} else if ok {
+		if n < 1 || n > 10000 {
+			return p, fmt.Errorf("bad params: max_connections %d is outside 1 to 10000", n)
+		}
+		p.maxConn = n
+		p.asked["max_connections"] = strconv.Itoa(n)
+	}
+	if p.databases, err = listParam(in, "databases"); err != nil {
+		return p, err
+	}
+	if len(p.databases) == 0 {
+		p.databases = []string{p.user}
+	}
+	for i, db := range p.databases {
+		if !ident.MatchString(db) || slices.Contains(p.databases[:i], db) {
+			return p, fmt.Errorf("bad params: database %q: lower-case letters, digits and _, each once", db)
+		}
+	}
+	if v, ok := in["template"]; ok {
+		t, err := parseTemplate(v)
+		if err != nil {
+			return p, err
+		}
+		i := slices.Index(p.databases, t.db)
+		switch {
+		case t.db == "":
+			t.db = p.databases[0]
+		case i < 0:
+			return p, fmt.Errorf("bad params: template db %s is not in databases", t.db)
+		default:
+			p.databases = append([]string{t.db}, slices.Delete(slices.Clone(p.databases), i, i+1)...)
+		}
+		p.template = t
+	}
+	return p, nil
+}
+
+func parseTemplate(v any) (*template, error) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("bad params: template is not a table")
+	}
+	t := &template{}
+	for k, x := range m {
+		var err error
+		switch k {
+		case "db":
+			if t.db, ok = x.(string); !ok || !ident.MatchString(t.db) {
+				return nil, fmt.Errorf("bad params: template db %v", x)
+			}
+		case "run":
+			t.run, err = stringList(x, "template run")
+		case "inputs":
+			t.inputs, err = stringList(x, "template inputs")
+		case "cwd":
+			if t.cwd, ok = x.(string); !ok || strings.HasPrefix(t.cwd, "/") || slices.Contains(strings.Split(t.cwd, "/"), "..") {
+				return nil, fmt.Errorf("bad params: template cwd %v: a path inside the checkout", x)
+			}
+		case "env":
+			env, ok := x.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("bad params: template env is not a table")
+			}
+			for _, name := range sortedKeys(env) {
+				s, ok := env[name].(string)
+				if !ok {
+					return nil, fmt.Errorf("bad params: template env %s is not a string", name)
+				}
+				if name == "TMPDIR" {
+					return nil, fmt.Errorf("bad params: template env TMPDIR is lease's mark")
+				}
+				t.env = append(t.env, core.EnvVar{Key: name, Value: core.Word(s)})
+			}
+		default:
+			return nil, fmt.Errorf("bad params: template takes no %s", k)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(t.run) == 0 && (len(t.inputs) > 0 || len(t.env) > 0 || t.cwd != "") {
+		return nil, fmt.Errorf("bad params: template inputs, env and cwd need a run")
+	}
+	return t, nil
+}
+
+func intParam(in map[string]any, k string) (int, bool, error) {
+	v, ok := in[k]
+	if !ok {
+		return 0, false, nil
+	}
+	switch v := v.(type) {
+	case string:
+		n, err := strconv.Atoi(v)
+		if err == nil {
+			return n, true, nil
+		}
+	case float64: // JSON
+		if v == math.Trunc(v) && math.Abs(v) < 1<<31 {
+			return int(v), true, nil
+		}
+	case int64: // TOML
+		if v > -1<<31 && v < 1<<31 {
+			return int(v), true, nil
+		}
+	case int:
+		return v, true, nil
+	}
+	return 0, false, fmt.Errorf("bad params: %s=%v is not a whole number", k, v)
+}
+
+// listParam reads a list, or a comma-separated string from the CLI.
+func listParam(in map[string]any, k string) ([]string, error) {
+	v, ok := in[k]
+	if !ok {
+		return nil, nil
+	}
+	if s, ok := v.(string); ok {
+		var out []string
+		for _, x := range strings.Split(s, ",") {
+			if x = strings.TrimSpace(x); x != "" {
+				out = append(out, x)
+			}
+		}
+		return out, nil
+	}
+	return stringList(v, k)
+}
+
+func stringList(v any, what string) ([]string, error) {
+	xs, ok := v.([]any)
+	if !ok {
+		return nil, fmt.Errorf("bad params: %s is not a list", what)
+	}
+	out := make([]string, 0, len(xs))
+	for _, x := range xs {
+		s, ok := x.(string)
+		if !ok {
+			return nil, fmt.Errorf("bad params: %s holds %v, not a string", what, x)
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
