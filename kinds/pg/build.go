@@ -29,6 +29,12 @@ func NewStore(p platform.Platform) *Store {
 // start a crash cut left, then clones the template into <Into>/pg, building
 // it in the step's unit when the store has none. env is the step's
 // environment as the executor gives it to any process of the step.
+//
+// The clone lands under a temporary name and is renamed to pg whole, so an
+// existing pg is always a complete clone of this lease's frozen key, which
+// Postgres may since have written to: it is kept, never cloned over. That
+// holds even when the journal lost the clone's record (no fsync precedes
+// it) or the lease was rebuilt from a plan.json written before it.
 func (s *Store) Start(ctx context.Context, p platform.Platform, k core.Key, t core.Template, env []string) (core.Cloned, Got, error) {
 	if err := p.Kill(k, t.Name, "INT", StopGrace); err != nil {
 		return core.Cloned{}, Got{}, err
@@ -37,21 +43,33 @@ func (s *Store) Start(ctx context.Context, p platform.Platform, k core.Key, t co
 	if err := json.Unmarshal(t.Spec, &sp); err != nil {
 		return core.Cloned{}, Got{}, fmt.Errorf("template spec: %w", err)
 	}
-	lease := filepath.Join(string(p.Layout().Root), string(k)) + "/"
-	dst := filepath.Join(string(t.Into), ClusterDir)
-	if !strings.HasPrefix(dst, lease) { // I14
-		return core.Cloned{}, Got{}, fmt.Errorf("template %s: %s is outside the lease folder", t.Name, dst)
+	into := string(t.Into)
+	lease := filepath.Join(string(p.Layout().Root), string(k))
+	if fi, err := os.Lstat(into); err != nil || !fi.IsDir() || filepath.Dir(into) != lease { // I14: a real folder of the lease
+		return core.Cloned{}, Got{}, fmt.Errorf("template %s: %s is not a folder of %s (%v)", t.Name, into, lease, err)
 	}
-	if err := os.RemoveAll(dst); err != nil { // a clone a crash cut
-		return core.Cloned{}, Got{}, err
+	dst := filepath.Join(into, ClusterDir)
+	if _, err := os.Lstat(dst); err == nil {
+		return core.Cloned{Key: t.Key}, Got{}, nil
+	}
+	cut, _ := filepath.Glob(filepath.Join(into, ".clone-*"))
+	for _, c := range cut { // a clone a crash cut
+		if err := os.RemoveAll(c); err != nil {
+			return core.Cloned{}, Got{}, err
+		}
 	}
 	vars := map[string]string{}
 	for _, v := range t.Vars {
 		vars[v.Key] = string(v.Value)
 	}
+	tmp := filepath.Join(into, fmt.Sprintf(".clone-%d", time.Now().UnixNano()))
 	b := builder{p: p, k: k, step: t.Name, env: env, sp: sp, port: vars["port"], sock: vars["sock"]}
-	got, err := s.Materialize(ctx, t.Key, t.Family, core.AbsPath(dst), b.build)
+	got, err := s.Materialize(ctx, t.Key, t.Family, core.AbsPath(tmp), b.build)
+	if err == nil {
+		err = os.Rename(tmp, dst)
+	}
 	if err != nil {
+		os.RemoveAll(tmp)
 		return core.Cloned{}, got, err
 	}
 	return core.Cloned{Key: t.Key, Mode: got.Mode}, got, nil

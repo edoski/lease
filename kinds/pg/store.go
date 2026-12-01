@@ -83,21 +83,32 @@ func (s *Store) Materialize(ctx context.Context, key core.Hash, family string, d
 		return got, err
 	}
 	if err := build(ctx, core.AbsPath(filepath.Join(stage, "cluster"))); err != nil {
-		os.RemoveAll(stage)
+		drop(stage)
 		return got, err
 	}
 	b, _ := json.Marshal(Meta{Key: key, Family: family, At: s.now().UnixNano()})
 	if err := os.WriteFile(filepath.Join(stage, "meta.json"), b, 0o600); err != nil {
-		os.RemoveAll(stage)
+		drop(stage)
 		return got, err
 	}
 	if err := os.Rename(stage, s.path(key)); err != nil { // publish
-		os.RemoveAll(stage)
+		drop(stage)
 		return got, err
 	}
 	got.Built = true
 	s.gc(family, key)
+	s.tidy(key)
 	return s.clone(src, dst, got)
+}
+
+// drop removes a stage once what its temporary postmaster left is
+// reclaimed. A stage whose postmaster still runs, or whose ids could not be
+// reclaimed, stays, with the postmaster.pid that names them, for a sweep.
+func drop(stage string) bool {
+	if ok, _ := ReclaimCluster(core.AbsPath(filepath.Join(stage, "cluster"))); !ok {
+		return false
+	}
+	return os.RemoveAll(stage) == nil
 }
 
 func (s *Store) clone(src, dst core.AbsPath, got Got) (Got, error) {
@@ -107,18 +118,59 @@ func (s *Store) clone(src, dst core.AbsPath, got Got) (Got, error) {
 	return got, err
 }
 
-// sweep removes the stages of key that dead builders left, once what a
-// killed temporary postmaster left is reclaimed. A stage whose postmaster
-// still runs (a builder's leftover that its lease has not stopped yet) stays
-// for a later sweep. The caller holds key's lock, so no live build is among
-// them.
-func (s *Store) sweep(key core.Hash) {
+// sweep drops the stages of key that dead builders left; it reports whether
+// none is left. The caller holds key's lock, so no live build is among them.
+func (s *Store) sweep(key core.Hash) bool {
 	stages, _ := filepath.Glob(filepath.Join(string(s.Dir), ".stage-"+string(key)+"-*"))
+	left := false
 	for _, st := range stages {
-		if ok, _ := ReclaimCluster(core.AbsPath(filepath.Join(st, "cluster"))); ok {
-			os.RemoveAll(st)
+		left = !drop(st) || left
+	}
+	return !left
+}
+
+// tidy clears what dead builders and evictions left for any key: stages,
+// trash, and the lock of a key nothing was published under. held is the
+// key the caller holds; any other is taken without waiting, or skipped.
+func (s *Store) tidy(held core.Hash) {
+	ents, _ := os.ReadDir(string(s.Dir))
+	keys := map[core.Hash]bool{}
+	for _, e := range ents {
+		name := e.Name()
+		switch {
+		case strings.HasPrefix(name, ".trash-"):
+			os.RemoveAll(filepath.Join(string(s.Dir), name)) // renamed away under its lock: no one else reads it
+		case strings.HasPrefix(name, ".stage-"):
+			if i := strings.LastIndex(name, "-"); i > len(".stage-") {
+				keys[core.Hash(name[len(".stage-"):i])] = true
+			}
+		case strings.HasSuffix(name, ".lock"):
+			keys[core.Hash(strings.TrimSuffix(name, ".lock"))] = true
 		}
 	}
+	for k := range keys {
+		if !validKey(k) || exists(core.AbsPath(s.path(k))) && !s.hasStage(k) {
+			continue
+		}
+		if k == held {
+			s.sweep(k)
+			continue
+		}
+		l, ok := s.tryLock(k)
+		if !ok {
+			continue
+		}
+		if s.sweep(k) && !exists(core.AbsPath(s.path(k))) {
+			l.remove()
+			continue
+		}
+		l.unlock()
+	}
+}
+
+func (s *Store) hasStage(k core.Hash) bool {
+	stages, _ := filepath.Glob(filepath.Join(string(s.Dir), ".stage-"+string(k)+"-*"))
+	return len(stages) > 0
 }
 
 // Stored is every published template, newest first.
@@ -165,7 +217,7 @@ func (s *Store) gc(family string, keep core.Hash) {
 		if !ok {
 			continue
 		}
-		trash := filepath.Join(string(s.Dir), ".trash-"+string(m.Key))
+		trash := filepath.Join(string(s.Dir), fmt.Sprintf(".trash-%s-%d", m.Key, time.Now().UnixNano()))
 		if os.Rename(s.path(m.Key), trash) == nil {
 			os.RemoveAll(trash)
 		}

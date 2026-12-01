@@ -51,6 +51,6 @@ jobs:
           go build -o "$RUNNER_TEMP/l5check" ./scripts/l5check
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" \
-            "$RUNNER_TEMP/l5check"
+            "$RUNNER_TEMP/l5check" -sizes 0,50000
       - name: each guard of I1 to I16 removed fails a seed
         run: go run ./scripts/guards

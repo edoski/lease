@@ -117,7 +117,7 @@ func Lower(params map[string]any, m Machine) (Lowered, error) {
 	if err != nil {
 		return Lowered{}, err
 	}
-	key, family := keys(tc, sp, m.Family)
+	key, family := keys(tc, sp, p.template, m.Family)
 
 	first := p.databases[0]
 	bin := string(tc.Bin)
@@ -172,20 +172,38 @@ func dbURL(user, password, port, db string) string {
 	return "postgres://" + u.String() + "@127.0.0.1:" + port + "/" + db
 }
 
-// keys: the content key is everything the template holds; the family is
-// the recipe and the toolchain's major, so a new patch release or an edited
-// recipe replaces its family's oldest template instead of starting a new one.
-func keys(tc Toolchain, sp spec, recipe string) (core.Hash, string) {
+// keys: the content key is everything the template holds, and nothing of
+// where it was asked from: the run as the recipe wrote it, its cwd inside
+// the checkout, and the inputs' bytes, so every worktree of a repo shares
+// one template. The family is the recipe and the toolchain's major, so a
+// patch release or an edited recipe replaces its family's oldest template.
+func keys(tc Toolchain, sp spec, t *template, recipe string) (core.Hash, string) {
 	ext := map[string]string{}
 	for _, e := range sp.Extensions {
 		ext[e] = tc.Ext[e]
 	}
+	type run struct {
+		Argv   []string      `json:"argv"`
+		Env    []core.EnvVar `json:"env,omitempty"`
+		Cwd    string        `json:"cwd,omitempty"`
+		Inputs []string      `json:"inputs,omitempty"`
+		Hash   core.Hash     `json:"hash,omitempty"`
+	}
+	var r *run
+	if sp.Run != nil {
+		r = &run{Argv: t.run, Env: t.env, Cwd: t.cwd, Inputs: t.inputs, Hash: sp.Run.Hash}
+	}
 	k, _ := json.Marshal(struct {
-		V       int               `json:"v"`
-		Version string            `json:"version"`
-		Ext     map[string]string `json:"ext"`
-		Spec    spec              `json:"spec"`
-	}{1, tc.Version, ext, sp})
+		V          int               `json:"v"`
+		Version    string            `json:"version"`
+		Ext        map[string]string `json:"ext"`
+		User       string            `json:"user"`
+		Password   string            `json:"password"`
+		Databases  []string          `json:"databases"`
+		Extensions []string          `json:"extensions"`
+		Comment    string            `json:"comment"`
+		Run        *run              `json:"run"`
+	}{1, tc.Version, ext, sp.User, sp.Password, sp.Databases, sp.Extensions, sp.Comment, r})
 	f, _ := json.Marshal([]string{"pg/1", tc.Major, string(tc.Bin), recipe})
 	ks, fs := sha256.Sum256(k), sha256.Sum256(f)
 	return core.Hash(hex.EncodeToString(ks[:16])), hex.EncodeToString(fs[:8])
@@ -342,8 +360,8 @@ func parse(in map[string]any) (params, error) {
 		}
 	}
 	if v, ok := in["password"]; ok {
-		if p.password, ok = v.(string); !ok {
-			return p, fmt.Errorf("bad params: password is not a string")
+		if p.password, ok = v.(string); !ok || strings.ContainsAny(p.password, "\r\n") {
+			return p, fmt.Errorf("bad params: password is not one line")
 		}
 	}
 	if v, ok := in["comment"]; ok {
@@ -367,8 +385,8 @@ func parse(in map[string]any) (params, error) {
 		p.databases = []string{p.user}
 	}
 	for i, db := range p.databases {
-		if !ident.MatchString(db) || slices.Contains(p.databases[:i], db) {
-			return p, fmt.Errorf("bad params: database %q: lower-case letters, digits and _, each once", db)
+		if !ident.MatchString(db) || slices.Contains(p.databases[:i], db) || slices.Contains(reserved, db) {
+			return p, fmt.Errorf("bad params: database %q: lower-case letters, digits and _, each once, not template0 or template1", db)
 		}
 	}
 	if v, ok := in["template"]; ok {
@@ -387,8 +405,14 @@ func parse(in map[string]any) (params, error) {
 		}
 		p.template = t
 	}
+	if i := slices.Index(p.databases, "postgres"); i > 0 { // initdb makes it; only the first may be it
+		return p, fmt.Errorf("bad params: database postgres must come first, or not at all")
+	}
 	return p, nil
 }
+
+// reserved are databases every cluster has, which a request can't make.
+var reserved = []string{"template0", "template1"}
 
 func parseTemplate(v any) (*template, error) {
 	m, ok := v.(map[string]any)

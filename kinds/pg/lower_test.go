@@ -168,3 +168,42 @@ func TestKeysAndFamilies(t *testing.T) {
 		t.Error("max_connections is a runtime setting, not template content")
 	}
 }
+
+// Every worktree of a repo shares a template: its key holds the run as the
+// recipe wrote it and the inputs' bytes, not where the checkout lives.
+func TestKeyIgnoresTheCheckoutsPath(t *testing.T) {
+	params := map[string]any{"major": "17", "databases": []any{"app"}, "template": map[string]any{"run": []any{"pnpm", "db:migrate"}, "cwd": "apps/server", "inputs": []any{"drizzle/**"}}}
+	tplOf := func(checkout string) core.Template {
+		m := machine()
+		m.Checkout, m.Family = core.AbsPath(checkout), "repo#db.pg"
+		m.Look = func(n string) (core.AbsPath, error) { return core.AbsPath(checkout + "/node_modules/.bin/" + n), nil }
+		got, err := Lower(params, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.Plan.Steps[4].(core.Template)
+	}
+	a, b := tplOf("/Users/edo/.t3/worktrees/app/t3-one"), tplOf("/Users/edo/.t3/worktrees/app/t3-two")
+	if a.Key != b.Key || a.Family != b.Family {
+		t.Fatalf("two worktrees: keys %s and %s, families %s and %s", a.Key, b.Key, a.Family, b.Family)
+	}
+	if !strings.Contains(string(a.Spec), "/t3-one/apps/server") {
+		t.Error("the build must still run in the requester's checkout")
+	}
+}
+
+func TestLowerRefusesNamesTheBuildCannotMake(t *testing.T) {
+	for _, bad := range []map[string]any{
+		{"major": "17", "databases": "app,postgres"},
+		{"major": "17", "databases": "template1"},
+		{"major": "17", "user": "template0"},
+		{"major": "17", "password": "a\nb"},
+	} {
+		if _, err := Lower(bad, machine()); err == nil || !strings.HasPrefix(err.Error(), "bad params") {
+			t.Errorf("%v: %v, want bad params", bad, err)
+		}
+	}
+	if _, err := Lower(map[string]any{"major": "17", "databases": "postgres,app"}, machine()); err != nil {
+		t.Errorf("postgres first: %v", err)
+	}
+}

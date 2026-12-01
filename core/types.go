@@ -423,7 +423,8 @@ type ObjectUp struct {
 }
 type NeedHeld struct{ ID LeaseID }
 
-// Cloned: the template Key was cloned in, by Mode ("cow" or "copy").
+// Cloned: the template Key was cloned in, by Mode ("cow" or "copy"; empty
+// when a start kept the clone an earlier one made).
 // Cloned{} with no Key is a start a crash cut: its build may have left
 // processes, which a shed, a delete or the next start stops.
 type Cloned struct {

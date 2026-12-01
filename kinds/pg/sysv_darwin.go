@@ -41,8 +41,8 @@ const (
 	maxSets = 256
 )
 
-func semget(key int64) (int64, bool) {
-	r, _, _ := syscall_syscall6(libc_semget_trampoline_addr, uintptr(int32(key)), 0, 0, 0, 0, 0)
+func semget(key int64, nsems, flags int) (int64, bool) {
+	r, _, _ := syscall_syscall6(libc_semget_trampoline_addr, uintptr(int32(key)), uintptr(nsems), uintptr(flags), 0, 0, 0)
 	id := int32(r)
 	return int64(id), id >= 0
 }
@@ -82,7 +82,7 @@ func creator(id int64) (int, bool) {
 func setsOf(ino int64, pid int) ([]core.SysVID, error) {
 	var ids []core.SysVID
 	for k := ino + 1; k <= ino+maxSets; k++ {
-		id, ok := semget(k)
+		id, ok := semget(k, 0, 0)
 		if !ok {
 			return ids, nil
 		}
@@ -96,7 +96,7 @@ func setsOf(ino int64, pid int) ([]core.SysVID, error) {
 // removeSet removes a recorded set if its key still names its id and pid
 // last set its marker.
 func removeSet(s core.SysVID, pid int) (bool, error) {
-	id, ok := semget(s.Key)
+	id, ok := semget(s.Key, 0, 0)
 	if !ok || id != s.ID {
 		return false, nil
 	}

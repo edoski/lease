@@ -502,7 +502,7 @@ func (c *checks) oneBuild(name string) {
 		go func() { defer wg.Done(); reps[i], errs[i] = c.get(fmt.Sprintf("w%d", i), params) }()
 	}
 	wg.Wait()
-	built, waited := 0, 0
+	built := 0
 	var waits []string
 	for i, r := range reps {
 		if errs[i] != nil {
@@ -512,8 +512,6 @@ func (c *checks) oneBuild(name string) {
 		g := c.h.got[r.Lease]
 		if g.Built {
 			built++
-		} else if g.Waited > 0 {
-			waited++
 		}
 		waits = append(waits, fmt.Sprintf("%s %s", map[bool]string{true: "built", false: "waited"}[g.Built], g.Waited.Round(time.Millisecond)))
 	}

@@ -37,20 +37,30 @@ func pidFile(cluster core.AbsPath) (pid int, key, shmid int64, err error) {
 	if len(f) != 2 {
 		return 0, 0, 0, fmt.Errorf("%s/postmaster.pid line 7 is %q, not a key and an id", cluster, lines[6])
 	}
-	if key, err = strconv.ParseInt(f[0], 10, 64); err == nil {
-		shmid, err = strconv.ParseInt(f[1], 10, 64)
+	// "%9lu %9lu" of a key_t, an int32 seeded from the inode: a key with bit
+	// 31 set prints as a 20-digit unsigned long
+	k, err := strconv.ParseUint(f[0], 10, 64)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("%s/postmaster.pid line 7: %w", cluster, err)
 	}
-	return pid, key, shmid, err
+	id, err := strconv.ParseUint(f[1], 10, 31)
+	return pid, int64(int32(uint32(k))), int64(id), err
 }
 
-// AtReady is the kind's hook at a step's ready (§5.1): for the postmaster
-// of the lease whose folder is dir, the SysV ids it made, which a KILL would
-// leave; nil for any other step.
-func AtReady(step string, dir core.AbsPath) ([]core.SysVID, error) {
+// AtReady is the kind's hook at a step's ready (§5.1), for a lease the pg
+// kind lowered: for its postmaster, spawned as pid, in the lease folder dir,
+// the SysV ids it made, which a KILL would leave; nil for any other step.
+// The pid postmaster.pid names must be the one the lease spawned, since
+// Reclaim checks each id's creator against it.
+func AtReady(step string, dir core.AbsPath, pid int) ([]core.SysVID, error) {
 	if step != StepPostgres {
 		return nil, nil
 	}
-	return idsAt(core.AbsPath(filepath.Join(string(dir), "data", ClusterDir)))
+	cluster := core.AbsPath(filepath.Join(string(dir), "data", ClusterDir))
+	if got, _, _, err := pidFile(cluster); err != nil || got != pid {
+		return nil, fmt.Errorf("%s/postmaster.pid names pid %d, not the spawned %d (%v)", cluster, got, pid, err)
+	}
+	return idsAt(cluster)
 }
 
 // idsAt records what the running postmaster of cluster made: its segment,
@@ -116,15 +126,27 @@ func Reclaim(pid int, ids []core.SysVID) (removed int, err error) {
 // dead, it removes what that postmaster left, found and verified the way
 // AtReady finds them. It reports false while the postmaster lives.
 func ReclaimCluster(cluster core.AbsPath) (bool, error) {
-	pid, _, _, err := pidFile(cluster)
+	b, err := os.ReadFile(filepath.Join(string(cluster), "postmaster.pid"))
 	if os.IsNotExist(err) {
 		return true, nil // a clean stop, or it never started
 	}
 	if err != nil {
 		return false, err
 	}
+	lines := strings.Split(string(b), "\n")
+	pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	if err != nil {
+		return false, fmt.Errorf("%s/postmaster.pid line 1: %w", cluster, err)
+	}
 	if syscall.Kill(pid, 0) == nil {
 		return false, nil // it runs, or its pid was reused: either way not ours to touch
+	}
+	if len(lines) < 7 || strings.TrimSpace(lines[6]) == "" {
+		return true, nil // killed before it made its segment, and its sets come after that
+	}
+	pid, _, _, err = pidFile(cluster)
+	if err != nil {
+		return false, err
 	}
 	ids, err := leftover(cluster, pid)
 	if err != nil {

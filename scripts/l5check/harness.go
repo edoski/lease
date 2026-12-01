@@ -308,7 +308,7 @@ func (h *harness) start(e core.StartStep) core.Input {
 			h.stop(e.Key, st, false)
 			return fail("not-ready", err)
 		}
-		ids, err := pg.AtReady(st.Name, core.AbsPath(dir))
+		ids, err := pg.AtReady(st.Name, core.AbsPath(dir), ph.Pid)
 		if err != nil {
 			h.stop(e.Key, st, false)
 			return fail("job", err)

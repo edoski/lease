@@ -114,11 +114,22 @@ func TestNextWaiterBuildsWhenTheBuilderFails(t *testing.T) {
 func TestWaitIsBounded(t *testing.T) {
 	s, dir := store(t)
 	var builds atomic.Int32
-	go s.Materialize(context.Background(), key(3), "f", core.AbsPath(dir+"/a/pg"), fakeBuild(&builds, "k3", 300*time.Millisecond, false))
-	time.Sleep(30 * time.Millisecond)
+	building, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		s.Materialize(context.Background(), key(3), "f", core.AbsPath(dir+"/a/pg"), func(ctx context.Context, dst core.AbsPath) error {
+			close(building)
+			<-release
+			return fakeBuild(&builds, "k3", 0, false)(ctx, dst)
+		})
+	}()
+	<-building
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := s.Materialize(ctx, key(3), "f", core.AbsPath(dir+"/b/pg"), fakeBuild(&builds, "k3", 0, false)); !errors.Is(err, context.DeadlineExceeded) {
+	_, err := s.Materialize(ctx, key(3), "f", core.AbsPath(dir+"/b/pg"), fakeBuild(&builds, "k3", 0, false))
+	close(release)
+	<-done
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiter past its bound: %v", err)
 	}
 }
@@ -166,5 +177,29 @@ func TestGCKeepsThreePerFamily(t *testing.T) {
 	// a clone references nothing: an evicted template's lease keeps its data
 	if b, _ := os.ReadFile(dir + "/l10/pg/PG_VERSION"); string(b) != "x" {
 		t.Error("an eviction touched a clone")
+	}
+}
+
+// What dead builders and evictions left is cleared at the next publish of
+// any key: a stage, trash, and the lock of a key never published.
+func TestPublishTidiesDebris(t *testing.T) {
+	s, dir := store(t)
+	os.MkdirAll(string(s.Dir), 0o700)
+	debris := []string{".stage-" + string(key(7)) + "-123", ".trash-" + string(key(8)) + "-1"}
+	for _, d := range debris {
+		os.MkdirAll(filepath.Join(string(s.Dir), d, "cluster"), 0o700)
+	}
+	os.WriteFile(s.path(key(9))+".lock", nil, 0o600)
+	var builds atomic.Int32
+	if _, err := s.Materialize(context.Background(), key(1), "f", core.AbsPath(dir+"/l/pg"), fakeBuild(&builds, "x", 0, false)); err != nil {
+		t.Fatal(err)
+	}
+	ents, _ := os.ReadDir(string(s.Dir))
+	var left []string
+	for _, e := range ents {
+		left = append(left, e.Name())
+	}
+	if want := []string{string(key(1)), string(key(1)) + ".lock"}; fmt.Sprint(left) != fmt.Sprint(want) {
+		t.Fatalf("store holds %v, want %v", left, want)
 	}
 }
