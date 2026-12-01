@@ -187,7 +187,9 @@ func TestReadyWithinBoundsTheTemplateStep(t *testing.T) {
 	tpl := map[string]any{"run": []any{"pnpm", "db:seed"}}
 	base := lower(map[string]any{"major": "17", "template": tpl})
 	var fromJSON map[string]any
-	json.Unmarshal([]byte(`{"major":17,"ready_within":1800,"template":{"run":["pnpm","db:seed"]}}`), &fromJSON)
+	if err := json.Unmarshal([]byte(`{"major":17,"ready_within":1800,"template":{"run":["pnpm","db:seed"]}}`), &fromJSON); err != nil {
+		t.Fatal(err)
+	}
 	slow := lower(fromJSON)
 	if cli := lower(map[string]any{"major": "17", "ready_within": "1800", "template": tpl}); cli.Ident != slow.Ident || !reflect.DeepEqual(cli.Plan, slow.Plan) {
 		t.Errorf("recipe %q\ncli    %q", slow.Ident, cli.Ident)
