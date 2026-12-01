@@ -329,3 +329,42 @@ func TestClientNeedLowersOnTheClientQueue(t *testing.T) {
 		t.Fatalf("a need step lowers on %+v", q)
 	}
 }
+
+// A client-spawned proc that dies marks its launcher stale, so the next use
+// reruns the launcher, which spawns it again, and stops none of its live
+// siblings (found by G1 on gtm: a killed api stack took server and web with it).
+func TestADeadSpawnedProcRerunsItsLauncherAndKeepsItsSiblings(t *testing.T) {
+	s, l := readyLauncher(t, true)
+	spawn := func(req ReqID, name string, pid int) {
+		effs := Reduce(s, Client{Req: req, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
+			Method: ClientSpawn{Proc: Proc{Name: name, Exe: AbsPath("/usr/bin/" + name), Argv: []Word{Word("/usr/bin/" + name)}}}})
+		if !slices.ContainsFunc(effs, func(e Effect) bool { _, ok := e.(StartAdded); return ok }) {
+			t.Fatalf("spawn of %s emitted %v, want a StartAdded", name, effs)
+		}
+		Reduce(s, AddedUp{ID: l.ID, Name: name, Run: ProcUp{H: ProcHandle{Pid: pid, StartUs: 1}}})
+	}
+	spawn(2, "api", 500)
+	spawn(3, "worker", 501)
+
+	Reduce(s, Exited{ID: l.ID, Step: "api", H: ProcHandle{Pid: 500, StartUs: 1}, Exit: ExitInfo{Code: 1}})
+	if _, degraded := l.State.(Degraded); !degraded {
+		t.Fatalf("after a spawned proc died the lease is %#v, want degraded", l.State)
+	}
+
+	effs := drive(t, s, Get{Req: 4, Owner: testOwner, Caller: testOwner, Name: "dev", Ident: "dev", Plan: launcherPlan(true), Key: "k2345"})
+	reran := slices.ContainsFunc(effs, func(e Effect) bool {
+		st, ok := e.(StartStep)
+		return ok && st.Step.StepName() == "up"
+	})
+	if !reran {
+		t.Errorf("the next get did not rerun the launcher: %v", effs)
+	}
+	for _, e := range effs {
+		if stop, ok := e.(StopAdded); ok && stop.Name == "worker" {
+			t.Errorf("the next get stopped the live sibling worker: %+v", stop)
+		}
+	}
+	if rep := replyTo(effs, 4); rep == nil || rep.Code != OK {
+		t.Errorf("the next get replied %+v, want OK", rep)
+	}
+}

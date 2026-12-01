@@ -350,17 +350,8 @@ func (r *red) notMine(l *Lease, lst Listener) {
 		}
 	case Ready:
 		// A launcher's leaves serve what the check found broken, and no
-		// exit names them: the next use reruns the launcher, its hook or
-		// convergence first, rather than resume a lease whose steps all
-		// read up (§2.2, P3).
-		for i, st := range l.Plan.Steps {
-			if j, ok := st.(Job); ok && j.Leaves {
-				if done, ok := l.Runs[i].(JobDone); ok && done.Live {
-					done.Live = false
-					l.Runs[i] = done
-				}
-			}
-		}
+		// exit names them.
+		staleLaunchers(l)
 		r.set(l, Degraded{Cause: Cause{"foreign", line}})
 		r.answerWaits(l, ForeignCode, "foreign: "+line)
 	default:
@@ -494,7 +485,23 @@ func (r *red) exited(l *Lease, in Exited) {
 	if a, ok := l.Added[in.Step]; ok {
 		if run, up := a.Run.(ProcUp); up && run.H == in.H {
 			l.Added[in.Step] = Added{Step: a.Step, Run: ProcDown{Last: run.H, Exit: in.Exit}}
+			staleLaunchers(l) // a client spawned it; no plan step reads down
 			r.degrade(l, in)
+		}
+	}
+}
+
+// staleLaunchers marks every launcher's run not live: what its leaves serve
+// is broken, so the next use reruns the launcher, its hook or convergence
+// first, and it spawns what died again, rather than resume a lease whose
+// plan steps all read up and fail its check on the dead one (§2.2, P3).
+func staleLaunchers(l *Lease) {
+	for i, st := range l.Plan.Steps {
+		if j, ok := st.(Job); ok && j.Leaves {
+			if done, ok := l.Runs[i].(JobDone); ok && done.Live {
+				done.Live = false
+				l.Runs[i] = done
+			}
 		}
 	}
 }
