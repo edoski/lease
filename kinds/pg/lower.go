@@ -137,7 +137,7 @@ func Lower(params map[string]any, m Machine) (Lowered, error) {
 			core.Template{
 				Name: StepTemplate, Key: key, Family: family, Into: "${dir.data}", Kind: "pg", Spec: b,
 				Vars:        []core.EnvVar{{Key: "port", Value: "${port.pg}"}, {Key: "sock", Value: "${dir.sock}"}},
-				ReadyWithin: core.DefaultReadyWithin,
+				ReadyWithin: p.readyWithin,
 			},
 			core.Proc{
 				Name: StepPostgres, Exe: core.AbsPath(bin + "/postgres"),
@@ -272,15 +272,16 @@ func and(xs []string) string {
 // params is a parsed pg request. Lists are sorted where order means nothing;
 // databases keep theirs, with the template database first.
 type params struct {
-	major      string
-	extensions []string
-	user       string
-	password   string
-	databases  []string
-	maxConn    int
-	comment    string
-	template   *template
-	asked      map[string]any // the exact fields as asked, for I9
+	major       string
+	extensions  []string
+	user        string
+	password    string
+	databases   []string
+	maxConn     int
+	readyWithin core.Seconds // the template step's bound: its build, run included, or its clone
+	comment     string
+	template    *template
+	asked       map[string]any // the exact fields as asked, for I9
 }
 
 type template struct {
@@ -302,6 +303,9 @@ func (p params) ident() string {
 		s += " password=" + p.password
 	}
 	s += " databases=" + strings.Join(p.databases, ",") + " max_connections=" + strconv.Itoa(p.maxConn)
+	if p.readyWithin != core.DefaultReadyWithin {
+		s += " ready_within=" + strconv.Itoa(int(p.readyWithin))
+	}
 	if p.comment != "" {
 		s += " comment=" + strconv.Quote(p.comment)
 	}
@@ -321,7 +325,7 @@ func (p params) ident() string {
 // ident is the only SQL name a request may use: unquoted, lower case.
 var ident = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
 
-var known = []string{"major", "extensions", "user", "password", "databases", "max_connections", "comment", "template"}
+var known = []string{"major", "extensions", "user", "password", "databases", "max_connections", "ready_within", "comment", "template"}
 
 // parse reads a pg request: a recipe's table as JSON values, or the CLI's
 // k=v words as strings, where a list is comma-separated.
@@ -331,7 +335,7 @@ func parse(in map[string]any) (params, error) {
 			return params{}, fmt.Errorf("bad params: pg takes no %s", k)
 		}
 	}
-	p := params{user: "postgres", maxConn: 100, asked: map[string]any{}}
+	p := params{user: "postgres", maxConn: 100, readyWithin: core.DefaultReadyWithin, asked: map[string]any{}}
 	major, ok, err := intParam(in, "major")
 	if err != nil {
 		return p, err
@@ -377,6 +381,14 @@ func parse(in map[string]any) (params, error) {
 		}
 		p.maxConn = n
 		p.asked["max_connections"] = strconv.Itoa(n)
+	}
+	if n, ok, err := intParam(in, "ready_within"); err != nil {
+		return p, err
+	} else if ok {
+		if n < 1 || n > int(core.MaxReadyWithin) { // I16, before Seconds (uint32) could wrap it
+			return p, fmt.Errorf("bad params: ready_within %d is outside 1 to %d", n, core.MaxReadyWithin)
+		}
+		p.readyWithin = core.Seconds(n)
 	}
 	if p.databases, err = listParam(in, "databases"); err != nil {
 		return p, err

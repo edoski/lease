@@ -169,6 +169,55 @@ func TestKeysAndFamilies(t *testing.T) {
 	}
 }
 
+// ready_within bounds the template step, run included, up to I16's 3600 s.
+// It is part of the lease's identity, as max_connections is, so a get that
+// asks another bound is a conflict rather than a lease with the old one. It
+// is not template content: the key and the family stay.
+func TestReadyWithinBoundsTheTemplateStep(t *testing.T) {
+	m := machine()
+	m.Checkout = "/src/app"
+	lower := func(params map[string]any) Lowered {
+		t.Helper()
+		got, err := Lower(params, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	tpl := map[string]any{"run": []any{"pnpm", "db:seed"}}
+	base := lower(map[string]any{"major": "17", "template": tpl})
+	var fromJSON map[string]any
+	json.Unmarshal([]byte(`{"major":17,"ready_within":1800,"template":{"run":["pnpm","db:seed"]}}`), &fromJSON)
+	slow := lower(fromJSON)
+	if cli := lower(map[string]any{"major": "17", "ready_within": "1800", "template": tpl}); cli.Ident != slow.Ident || !reflect.DeepEqual(cli.Plan, slow.Plan) {
+		t.Errorf("recipe %q\ncli    %q", slow.Ident, cli.Ident)
+	}
+	b, s := base.Plan.Steps[4].(core.Template), slow.Plan.Steps[4].(core.Template)
+	if b.ReadyWithin != core.DefaultReadyWithin || s.ReadyWithin != 1800 {
+		t.Errorf("template bounds %d and %d, want %d and 1800", b.ReadyWithin, s.ReadyWithin, core.DefaultReadyWithin)
+	}
+	if pm := slow.Plan.Steps[5].(core.Proc); pm.ReadyWithin != core.DefaultReadyWithin {
+		t.Errorf("postmaster bound %d, want the default", pm.ReadyWithin)
+	}
+	if s.Key != b.Key || s.Family != b.Family {
+		t.Error("ready_within changes no data: the key and the family must stay")
+	}
+	if slow.Ident == base.Ident || !strings.Contains(slow.Ident, "ready_within=1800") {
+		t.Errorf("ident %q must hold the bound", slow.Ident)
+	}
+	if def := lower(map[string]any{"major": "17", "ready_within": 600, "template": tpl}); def.Ident != base.Ident {
+		t.Errorf("the default asked is the default: %q, %q", def.Ident, base.Ident)
+	}
+	if top := lower(map[string]any{"major": "17", "ready_within": "3600"}); top.Plan.Steps[4].(core.Template).ReadyWithin != core.MaxReadyWithin {
+		t.Error("3600 is allowed")
+	}
+	for _, bad := range []any{"3601", 0, "-1", "1.5", "4294969096"} { // the last is 2^32+1800
+		if _, err := Lower(map[string]any{"major": "17", "ready_within": bad}, m); err == nil || !strings.HasPrefix(err.Error(), "bad params: ready_within") {
+			t.Errorf("ready_within=%v: %v, want bad params", bad, err)
+		}
+	}
+}
+
 // Every worktree of a repo shares a template: its key holds the run as the
 // recipe wrote it and the inputs' bytes, not where the checkout lives.
 func TestKeyIgnoresTheCheckoutsPath(t *testing.T) {
