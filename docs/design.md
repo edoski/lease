@@ -585,7 +585,7 @@ A source answers `ended` only when irreversible, `unknown` on any doubt or schem
 
 A dev sandbox is coupled to `lease` in three ways: a recipe that launches it inside a grant, a five-method runtime API through which it takes every port, process and cluster, and a socket it finds and is known on. Nothing else crosses: no shared files, no environment conventions, no `lease` code in the repo and no repo code in `lease`.
 
-**1. The recipe launches the sandbox.** eve's and gtm's recipes keep one launcher step (`up`, `leaves = true`) with a graceful `stop`, plus their database recipes (`recipes/eve.lease.toml`). eve's services are not listed as recipe `proc`s, because eve's sandbox must also run where `lease` never runs (the Academy, the fixer, a lease-less laptop): a second description of its services in `lease.toml` would drift from the one eve runs there. gtm has no second path, but its `up` holds app knowledge (sign-in, seeds, checkpoints) that a recipe cannot express, so it keeps a launcher too.
+**1. The recipe launches the sandbox.** eve's and gtm's recipes keep one launcher step (`up`, `leaves = true`), eve's with a graceful `stop` and gtm's with its stop hook on the server it spawns, plus their database recipes (`recipes/eve.lease.toml`). eve's services are not listed as recipe `proc`s, because eve's sandbox must also run where `lease` never runs (the Academy, the fixer, a lease-less laptop): a second description of its services in `lease.toml` would drift from the one eve runs there. gtm has no second path, but its `up` holds app knowledge (sign-in, seeds, checkpoints) that a recipe cannot express, so it keeps a launcher too.
 
 **2. `lease-client/1` carries every resource.** A member of a lease calls it over the daemon's socket as JSON lines, or from a shell as `lease api <method> '<json>'`. Every method is idempotent by `name`, so a launcher that reruns after a crash, a shed or a degraded service converges instead of duplicating.
 
@@ -837,7 +837,7 @@ What else is unmeasured sits in its unit's check: fsync on OVH's NVMe (L2), temp
 | 3 | A degraded launcher's restart wipes eve's data | A converging launcher reruns over its live processes; eve's does not converge (P3), so its `stop` hook runs first; every stop runs the hook (rule 3, §2.2) |
 | 4 | An input change restarts a server under another holder's test | Rerun only with no other call or holder live; else serve as is with a `WARN` (I4, §2.2) |
 | 5 | One wrong `ended` refuses new leases forever; reads milliseconds apart | `State.Ended` is gone; only a delete commit is final (I6). The confirm needs a later batch triggered by an outside event. `ended` only for settled or deleted threads, and shadow mode first (§2.2, §5.3) |
-| 6 | A start that never readies blocks quiet, waiters and idle exit | `ready_within` on every step, default 600 s, at most 3600 (I16); P4's slowest start doubled is 247 s |
+| 6 | A start that never readies blocks quiet, waiters and idle exit | `ready_within` on every step, default 600 s, at most 3600 (I16); P4's slowest start doubled is 247 s; G1's cold gtm seed took up to 594 s, so pg's `ready_within` param raises a template's bound |
 | 7 | Leases of ended owners leak while the daemon runs | Owner batches on every CLI connection, hint and transition, off the command path (§5.3, L1) |
 | 8 | Mac port holds block nothing and make connections hang | Holds dropped on both platforms; claims live in the reducer; resume moves a taken port with `WARN` (§6) |
 | 9 | Killing Postgres leaks SysV memory; 32 segments | `INT` before any kill, `lease rm` included; the cluster's IPC ids recorded at ready and reclaimed by verified id (§5.1, P2) |
@@ -857,7 +857,7 @@ What else is unmeasured sits in its unit's check: fsync on OVH's NVMe (L2), temp
 | 23 | `docker-api` is ahead of its evidence | Dropped with `socktainer`; `--inspector-docker` stays outside `lease` (risk 8) |
 | 24 | Owner identity can be copied | The peer is read by `SO_PEERPIDFD` or `LOCAL_PEERTOKEN`. The rest accepted: owners are one user's cooperating agents, and a stamper miss only lengthens a lease's life |
 | 25 | Replay through a newer reducer differs | The journal is a redo log of resulting states (§3, Storage) |
-| 26 | gtm's fixed port is only a mutex | The `workos` recipe passes the port to gtm's `up` as `--workos-port`, and `up` spawns Vite on it through `lease-client/1` with a ready probe, so the lease watches that proc (inferred from amoreg-gtm#679) |
+| 26 | gtm's fixed port is only a mutex | The `workos` recipe passes the port to gtm's `up` as `--workos-port`, and `up` spawns Vite on it through `lease-client/1`. I8 checks the exported `WEB` URL's listener, so 5173 must be the lease's own (inferred from amoreg-gtm#679) |
 
 ---
 
@@ -957,7 +957,7 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 **G1. gtm as a pure client, its mechanism deleted.** Needs L8. Beside L9 and E3. Size: 300 added; about 1.2k deleted, plus their tests (guess from file sizes).
 - Builds: gtm's `lease` adapter (`port`, `spawn`, `need` with the seed template), the refusal outside a lease, `lease.toml` as in `recipes/gtm.lease.toml`, and in the same commit the deletions of §5.4.
 - Riskiest assumption: gtm's `up`, rebuilt on idempotent `spawn` and `need`, still converges, and its app verbs need nothing the deleted mechanism held. Killed early by: the open leg of P3, run first: today's gtm inside a grant, one stack killed, `up` rerun, other pids and data checked; then the server stack alone ported to `spawn` and the same run repeated.
-- Check: gtm's suite green, `integration/sandbox` included (it uses `src/sandbox/`, which stays); under `lease` on both machines, five verifiers in one checkout get five sandboxes; a killed stack degrades the lease and the next `get` restores it with its data and the other stacks' pids; `workos` holds 5173 alone; a second lease hits the seed template. The open leg of P4: three cold `up --dev` starts with a template miss, the slowest times two under 600 s. G1 measured 284 to 594 s under load, which fails that bound: pg's `ready_within` lets the seed's need ask up to 3600 s, and the recipe's launcher has 1,800 s.
+- Check: gtm's suite green, `integration/sandbox` included (it uses `src/sandbox/`, which stays); under `lease` on both machines, five verifiers in one checkout get five sandboxes; a killed stack degrades the lease and the next `get` restores it with its data and the other stacks' pids; `workos` holds 5173 alone; a second lease hits the seed template. The open leg of P4: three cold `up --dev` starts with a template miss, the slowest times two under 600 s. G1 measured 284 to 594 s under load, which fails that bound. pg's `ready_within` now lets the seed's need ask up to 3600 s, but gtm at `fcb0ae0` neither passes it nor lifts its own 600 s seed timeout: a gtm follow-up. The recipe's launcher has 1,800 s, which caps any bound above it.
 
 ### The machine
 
