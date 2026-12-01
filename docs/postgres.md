@@ -57,6 +57,10 @@ The clone does not grow with size. `clonefile(2)` clones the whole folder tree i
 - `RemoveLease` kills the lease's members with `TERM`. A template build that a daemon crash cut, in a lease that is then deleted without a resume, gets this smart shutdown. Its client processes die by the same signal, so the postmaster stops and removes its own ids (inferred).
 - `lease doctor` can list orphaned ids with `pg.ReclaimCluster`'s scan. That is not built.
 
+## For E3 (eve's `lease` adapter)
+
+- **Clusters use the `C.UTF-8` locale, not the machine's** (see Defaults and refusals below). eve's old per-repo `initdb` took the machine's locale (`en_US.UTF-8` or the like). Collation and sort order may therefore differ from eve's old clusters: `C` orders by code point, so `ORDER BY` on text puts upper case before lower case and accented letters after `z`, and `lower()`, `upper()` and `ILIKE` on non-ASCII letters follow the builtin provider. E1's parity harness, run at base and candidate, will show any test or seed that depends on it (inferred; not run).
+
 ## Beyond the design's text
 
 - **The store's state is the folder itself.** A published `<root>/tpl/<key>/` is a stored template, and whoever holds `<key>.lock` exclusively is the one builder. §2's `State.Templates` is not journaled. A dead builder releases its lock with its process, so the next waiter builds, and a daemon restart has nothing to reconcile. Waiters take the lock shared to clone, so the GC, which takes it exclusively and never blocks, skips a template being cloned.
