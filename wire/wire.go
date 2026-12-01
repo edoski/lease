@@ -138,6 +138,7 @@ func (c *Conn) Read(v any) error {
 		b := make([]byte, 64<<10)
 		oob := make([]byte, syscall.CmsgSpace(3*4))
 		n, oobn, _, _, err := c.c.ReadMsgUnix(b, oob)
+		n, oobn = max(n, 0), min(max(oobn, 0), len(oob)) // an error may come with -1 (a reset when the daemon dies)
 		if oobn > 0 {
 			if msgs, perr := syscall.ParseSocketControlMessage(oob[:oobn]); perr == nil {
 				for _, m := range msgs {

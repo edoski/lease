@@ -362,11 +362,10 @@ func pgrep(pattern string) []int {
 // ---------- legs ----------
 
 func legIdle(t *h) error {
+	// the ls is answered by an activation, which then exits: at once on
+	// Linux, after the 1 s floor on the Mac
 	if out, err := t.lease("ls"); err != nil {
 		return fmt.Errorf("ls: %v: %s", err, out)
-	}
-	if len(t.daemons()) == 0 {
-		return errors.New("no daemon ran for the ls")
 	}
 	return t.zero()
 }
