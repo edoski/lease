@@ -300,10 +300,13 @@ type Hook struct {
 	Within Seconds
 }
 
-// Object is made and destroyed only by a compiled-in driver.
+// Object is made and destroyed only by a compiled-in driver. A string of
+// Spec's JSON that is exactly one runtime template ("${port.web}") is
+// expanded before a start; every other string stays as written.
 type Object struct {
 	Name, Driver string
 	Spec         []byte
+	ReadyWithin  Seconds // the create, pull or build and readiness; 0 is 60 s
 }
 
 type Need struct {
@@ -420,6 +423,8 @@ type JobDone struct {
 type ObjectUp struct {
 	H       DriverHandle
 	Running bool
+	Out     map[string]string // what the driver resolved at start (addr.<port>, id), read by ${out.…}
+	Warn    string            // printed with every reply while it applies (a container address fallback)
 }
 type NeedHeld struct{ ID LeaseID }
 

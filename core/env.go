@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -69,10 +70,49 @@ func expandStep(s *State, l *Lease, st Step) (Step, error) {
 		st.Into = x.word(st.Into)
 		st.Vars = x.env(st.Vars)
 		return st, x.err
-	case Dir, Port, Object, Need:
+	case Object:
+		st.Spec = x.json(st.Spec)
+		return st, x.err
+	case Dir, Port, Need:
 		return st, nil
 	}
 	return st, nil
+}
+
+// json expands every string of a JSON document that is exactly one template,
+// such as "${port.web}", escaped as JSON. Any other string, a shell's
+// "${PORT}" inside a command included, is the user's and stays as written.
+func (x *expander) json(b []byte) []byte {
+	if len(b) == 0 {
+		return b
+	}
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		if x.err == nil {
+			x.err = fmt.Errorf("object spec: %w", err)
+		}
+		return b
+	}
+	out, _ := json.Marshal(x.value(v)) // decoded JSON always encodes
+	return out
+}
+
+func (x *expander) value(v any) any {
+	switch v := v.(type) {
+	case string:
+		if strings.HasPrefix(v, "${") && strings.IndexByte(v, '}') == len(v)-1 {
+			return string(x.word(Word(v)))
+		}
+	case []any:
+		for i := range v {
+			v[i] = x.value(v[i])
+		}
+	case map[string]any:
+		for k := range v {
+			v[k] = x.value(v[k])
+		}
+	}
+	return v
 }
 
 // expandExports is what get prints and run merges.
@@ -173,10 +213,16 @@ func (x *expander) lookup(ref string) (string, error) {
 		}
 	case "out":
 		for _, run := range l.Runs {
-			if j, ok := run.(JobDone); ok {
-				if v, ok := j.Out[rest]; ok {
-					return v, nil
-				}
+			var out map[string]string
+			switch run := run.(type) {
+			case JobDone:
+				out = run.Out
+			case ObjectUp:
+				out = run.Out
+			default:
+			}
+			if v, ok := out[rest]; ok {
+				return v, nil
 			}
 		}
 		return "", fmt.Errorf("no job output %s", rest)

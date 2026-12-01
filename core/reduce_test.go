@@ -1,6 +1,10 @@
 package core
 
-import "testing"
+import (
+	"encoding/json"
+	"slices"
+	"testing"
+)
 
 // drive answers every step effect the way a healthy executor would, until
 // nothing is left to answer, and returns the effects it saw.
@@ -23,6 +27,8 @@ func drive(t *testing.T, s *State, in Input) []Effect {
 					run = ProcUp{H: ProcHandle{Pid: 100 + e.Index, StartUs: 1}}
 				case Job:
 					run = JobDone{}
+				case Object:
+					run = ObjectUp{Running: true, Out: map[string]string{"addr.web": "192.168.64.5:8080", "id": "lease-k2345-ctr"}, Warn: "s3-k2345 serves on its container address 192.168.64.5"}
 				default:
 					t.Fatalf("unexpected start of %T", st)
 				}
@@ -162,4 +168,55 @@ ready = "cmd:probe --port ${port.web}"
 		}
 	}
 	t.Fatal("no proc started")
+}
+
+// A string of an object step's spec that is exactly one template is
+// expanded, any other is left as written, and what its driver resolved
+// reaches the exports and the reply's WARN (a container kind on the
+// Mac after a loopback fallback).
+func TestObjectSpecOutputsAndWarn(t *testing.T) {
+	plan := FrozenPlan{
+		Root: "/Users/edo/.lease", Resolved: map[string]string{},
+		Steps: []Step{
+			Dir{Name: "scratch", Class: Scratch}, Dir{Name: "data", Class: Data}, Port{Name: "web"},
+			Object{Name: "ctr", Driver: "fake", Spec: []byte(`{"host":"${port.web}","data":"${dir.data}","cmd":["sh","-c","exec httpd -p ${PORT} -h ${dir.data}"],"literal":"a \"quoted\" ${"}`), ReadyWithin: 120},
+		},
+		Exports: []Export{{Key: "addr.web", Value: "${out.addr.web}"}, {Key: "id", Value: "${out.id}"}},
+	}
+	s := NewState()
+	owner, _ := ParseOwner("t3:thread/x")
+	effs := drive(t, s, Get{Req: 1, Owner: owner, Caller: owner, Name: "s3", Ident: "container", Plan: plan, Key: "k2345"})
+	var rep *Reply
+	for _, e := range effs {
+		switch e := e.(type) {
+		case Reply:
+			rep = &e
+		case StartStep:
+			obj, ok := e.Step.(Object)
+			if !ok {
+				continue
+			}
+			if e.Within != 120 {
+				t.Fatalf("object start bounded by %ds, want its 120", e.Within)
+			}
+			var spec struct {
+				Host, Data, Literal string
+				Cmd                 []string
+			}
+			if err := json.Unmarshal(obj.Spec, &spec); err != nil {
+				t.Fatalf("object spec %s: %v", obj.Spec, err)
+			}
+			if spec.Host != "20000" || spec.Data != "/l/data" || spec.Literal != `a "quoted" ${` || spec.Cmd[2] != "exec httpd -p ${PORT} -h ${dir.data}" {
+				t.Fatalf("object spec expanded to %+v", spec)
+			}
+		default:
+		}
+	}
+	if rep == nil || rep.Code != OK {
+		t.Fatalf("reply %+v", rep)
+	}
+	want := []EnvVar{{"LEASE", "s3-k2345"}, {"addr.web", "192.168.64.5:8080"}, {"id", "lease-k2345-ctr"}}
+	if !slices.Equal(rep.Exports, want) || !slices.Equal(rep.Warn, []string{"s3-k2345 serves on its container address 192.168.64.5"}) {
+		t.Fatalf("exports %v warn %v", rep.Exports, rep.Warn)
+	}
 }
