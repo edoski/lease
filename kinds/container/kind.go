@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/netip"
 	"path/filepath"
 	"regexp"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/probe"
 	"github.com/edoski/lease/world"
 )
 
@@ -470,20 +470,16 @@ func (k Kind) answers(ctx context.Context, addr, path string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if path != "" {
-		tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, a string) (net.Conn, error) { return k.dial(ctx, a) }}
-		defer tr.CloseIdleConnections()
-		c := http.Client{Transport: tr}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
+		conn, err := k.dial(ctx, addr)
 		if err != nil {
 			return err
 		}
-		resp, err := c.Do(req)
+		code, err := probe.Status(ctx, conn, addr, path)
 		if err != nil {
 			return err
 		}
-		resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			return fmt.Errorf("%s", resp.Status)
+		if code >= 400 {
+			return fmt.Errorf("HTTP %d", code)
 		}
 		return nil
 	}
