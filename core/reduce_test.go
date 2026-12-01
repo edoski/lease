@@ -126,3 +126,40 @@ run = ["server"]
 	}
 	t.Fatalf("the restart sheds past the rerun of migrate, which may still run: %#v", effs)
 }
+
+// A cmd probe's templates are expanded like its step's argv: a probe that
+// names its own port, as pg's pg_isready does, must get the port, not the
+// template (found by L5's check, whose pg_isready got "${dir.sock}").
+func TestCmdProbeTemplatesExpanded(t *testing.T) {
+	f, err := ParseRecipes([]byte(`lease = 1
+[recipe.dev]
+ports = ["web"]
+[[recipe.dev.step]]
+proc = "web"
+run = ["web", "--port", "${port.web}"]
+ready = "cmd:probe --port ${port.web}"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, ident, err := f.Freeze(freezeInput("dev", f))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewState()
+	owner, _ := ParseOwner("t3:thread/x")
+	for _, e := range drive(t, s, Get{Req: 1, Owner: owner, Caller: owner, Name: "dev", Ident: ident, Plan: plan, Key: "k2345"}) {
+		start, ok := e.(StartStep)
+		if !ok {
+			continue
+		}
+		if p, ok := start.Step.(Proc); ok {
+			argv := p.Ready.(ProbeCmd).Argv
+			if got := argv[len(argv)-1]; got != "20000" {
+				t.Fatalf("the probe's port is %q, want 20000", got)
+			}
+			return
+		}
+	}
+	t.Fatal("no proc started")
+}

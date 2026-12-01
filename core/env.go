@@ -56,12 +56,14 @@ func expandStep(s *State, l *Lease, st Step) (Step, error) {
 		st.Argv = x.words(st.Argv)
 		st.Env = x.env(st.Env)
 		st.Stop.Argv = x.words(st.Stop.Argv)
+		st.Ready = x.probe(st.Ready)
 		return st, x.err
 	case Job:
 		st.Argv = x.words(st.Argv)
 		st.Env = x.env(st.Env)
 		st.Stop.Argv = x.words(st.Stop.Argv)
 		st.Output.File = x.word(st.Output.File)
+		st.Ready = x.probe(st.Ready)
 		return st, x.err
 	case Dir, Port, Object, Need:
 		return st, nil
@@ -92,6 +94,14 @@ func (x *expander) words(ws []Word) []Word {
 		out[i] = x.word(w)
 	}
 	return out
+}
+
+// probe expands a cmd probe's argv; a tcp or http probe names its port step.
+func (x *expander) probe(p Probe) Probe {
+	if c, ok := p.(ProbeCmd); ok {
+		return ProbeCmd{Argv: x.words(c.Argv)}
+	}
+	return p
 }
 
 func (x *expander) env(vs []EnvVar) []EnvVar {
