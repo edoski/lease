@@ -25,9 +25,9 @@ type ReqID uint64
 
 func newLeaseID(name string, k Key) LeaseID { return LeaseID(name + "-" + string(k)) }
 
+//go-sumtype:decl Mark
+
 // Mark is a path for processes and a label for objects, written at birth.
-//
-// go-sumtype:decl Mark
 type Mark interface{ mark() }
 
 // LeaseMark marks what a lease's step runs: TMPDIR=<root>/<key>/tmp/<step>/.
@@ -104,7 +104,8 @@ const (
 
 // ---------- references ----------
 
-// go-sumtype:decl Holder
+//go-sumtype:decl Holder
+
 type Holder interface{ holder() }
 
 // HeldByOwner: another owner ran `lease get <id>`.
@@ -147,7 +148,8 @@ type Added struct {
 	Run  StepRun
 }
 
-// go-sumtype:decl LeaseState
+//go-sumtype:decl LeaseState
+
 type LeaseState interface{ leaseState() }
 
 // Starting: Runs[:Next] are up. Next == len(Steps) means the listener check
@@ -240,7 +242,8 @@ type FrozenPlan struct {
 	SocketMax int               // longest socket tail any step declares (I11)
 }
 
-// go-sumtype:decl Step
+//go-sumtype:decl Step
+
 type Step interface {
 	step()
 	StepName() string
@@ -322,7 +325,8 @@ func (s Job) StepName() string    { return s.Name }
 func (s Object) StepName() string { return s.Name }
 func (s Need) StepName() string   { return s.Name }
 
-// go-sumtype:decl NeedTarget
+//go-sumtype:decl NeedTarget
+
 type NeedTarget interface{ needTarget() }
 
 // NeedRecipe: another recipe of the same lease.toml.
@@ -353,7 +357,8 @@ type OutputSpec struct {
 	File Word
 }
 
-// go-sumtype:decl Probe
+//go-sumtype:decl Probe
+
 type Probe interface{ probe() }
 
 type ProbeNone struct{}
@@ -368,7 +373,8 @@ func (ProbeCmd) probe()  {}
 
 // ---------- live state of each step ----------
 
-// go-sumtype:decl StepRun
+//go-sumtype:decl StepRun
+
 type StepRun interface{ stepRun() }
 
 type NotYet struct{}
@@ -445,7 +451,8 @@ type Call struct {
 	Quiet    QuietState
 }
 
-// go-sumtype:decl QuietState
+//go-sumtype:decl QuietState
+
 type QuietState interface{ quietState() }
 
 type NoQuiet struct{}

@@ -95,7 +95,8 @@ func encode(e core.Effect) []byte {
 		w.C = callOut(&e.Call)
 	case core.Tombstone:
 		w.TL, w.TC = e.Lease, e.Call
-	default:
+	case core.AskOwners, core.StartStep, core.StopStep, core.DeleteStep, core.RemoveLease, core.Lower,
+		core.CheckListeners, core.StartAdded, core.StopAdded, core.StartExec, core.StopCall, core.Reply:
 		panic(fmt.Sprintf("journal: %T is not a record", e))
 	}
 	b, err := json.Marshal(w)

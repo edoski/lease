@@ -2,10 +2,10 @@ package core
 
 // ---------- inputs ----------
 
+//go-sumtype:decl Input
+
 // Input is everything the reducer reacts to: requests from CLIs and clients,
 // owner answers, and the completions of effects it asked for.
-//
-// go-sumtype:decl Input
 type Input interface{ input() }
 
 // Get makes or resumes Owner's lease Name and waits until it is ready.
@@ -77,7 +77,8 @@ type Client struct {
 	Method ClientMethod
 }
 
-// go-sumtype:decl ClientMethod
+//go-sumtype:decl ClientMethod
+
 type ClientMethod interface{ clientMethod() }
 
 type ClientPort struct{ Name string }
@@ -211,10 +212,10 @@ func (CallStopped) input()  {}
 
 // ---------- effects ----------
 
+//go-sumtype:decl Effect
+
 // Effect is what the executor does. Effects on one lease run in order, one at
 // a time; each lease effect is answered by exactly one completion input.
-//
-// go-sumtype:decl Effect
 type Effect interface{ effect() }
 
 // JournalLease appends the lease's whole resulting state. Sync: fsync before
