@@ -156,6 +156,9 @@ type shimMsg struct {
 // through the user manager, then lets it execve: the program is in its
 // scope before its first instruction (E2).
 func (p *Linux) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.ProcHandle, error) {
+	if err := os.MkdirAll(string(core.TmpDir(p.cfg.Root, k, step)), 0o700); err != nil {
+		return core.ProcHandle{}, err // TMPDIR must exist before the step's first instruction
+	}
 	goR, goW, err := os.Pipe()
 	if err != nil {
 		return core.ProcHandle{}, err

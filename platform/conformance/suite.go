@@ -158,6 +158,9 @@ func (s *suite) marks(t *testing.T) {
 	if !slices.Contains(env, "KEEP=1") {
 		t.Errorf("env %q lost KEEP=1", env)
 	}
+	if fi, err := os.Stat(string(core.TmpDir(root, k, "web"))); err != nil || !fi.IsDir() {
+		t.Errorf("the step's TMPDIR is no folder: %v", err) // a runtime's temporary files would fail
+	}
 	m, got, ok := p.MemberOf(h.Pid)
 	if !ok || m != (core.LeaseMark{ID: ID(k), Step: "web"}) || !h.Same(got) {
 		t.Errorf("MemberOf(%d) = %v %v %v, want %s/web", h.Pid, m, got, ok, ID(k))

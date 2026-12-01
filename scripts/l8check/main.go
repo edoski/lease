@@ -96,6 +96,7 @@ func main() {
 		if err := f(t); err != nil {
 			t.fail(leg, err.Error())
 			fmt.Printf("FAIL %s (%s): %v\n", leg, time.Since(t0).Round(time.Millisecond), err)
+			t.daemonLog()
 		} else {
 			fmt.Printf("ok %s (%s)\n", leg, time.Since(t0).Round(time.Millisecond))
 		}
@@ -132,6 +133,20 @@ var legs = map[string]func(*h) error{
 }
 
 func (t *h) fail(leg, why string) { t.failed = append(t.failed, leg+": "+why) }
+
+// daemonLog prints the daemon's last lines after a failure: its log file on
+// the Mac, the user journal on Linux.
+func (t *h) daemonLog() {
+	var out []byte
+	if runtime.GOOS == "linux" {
+		out, _ = exec.Command("journalctl", "--user", "-u", t.label+".service", "-n", "60", "--no-pager", "-o", "cat").CombinedOutput()
+	} else {
+		b, _ := os.ReadFile(filepath.Join(t.root, "daemon.log"))
+		ls := strings.Split(strings.TrimSpace(string(b)), "\n")
+		out = []byte(strings.Join(ls[max(0, len(ls)-60):], "\n"))
+	}
+	fmt.Printf("  daemon log:\n%s\n", out)
+}
 
 // ---------- install ----------
 
