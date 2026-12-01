@@ -1,0 +1,387 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/platform"
+	"github.com/edoski/lease/wire"
+)
+
+// context is where the agent stands: its checkout's lease.toml as the
+// working tree has it, HEAD, and its PATH (§5.2). It runs no git.
+func context() *wire.Context {
+	cwd, _ := os.Getwd()
+	home, _ := os.UserHomeDir()
+	ctx := &wire.Context{Cwd: cwd, PATH: os.Getenv("PATH"), Home: home, Login: map[string]string{}}
+	for _, k := range wire.LoginVars {
+		if v, ok := os.LookupEnv(k); ok {
+			ctx.Login[k] = v
+		}
+	}
+	for dir := cwd; ; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			ctx.Checkout = dir
+			break
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	if ctx.Checkout == "" {
+		return ctx
+	}
+	file := filepath.Join(ctx.Checkout, "lease.toml")
+	if b, err := os.ReadFile(file); err == nil {
+		ctx.File, ctx.Bytes = file, b
+	}
+	ctx.Head = gitHead(ctx.Checkout)
+	return ctx
+}
+
+// gitHead reads HEAD's commit from the checkout's git folder, a worktree's
+// included, without running git; "" when it cannot.
+func gitHead(checkout string) string {
+	gitdir := filepath.Join(checkout, ".git")
+	if b, err := os.ReadFile(gitdir); err == nil {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir: "); ok {
+			gitdir = rest
+			if !filepath.IsAbs(gitdir) {
+				gitdir = filepath.Join(checkout, gitdir)
+			}
+		}
+	}
+	head, err := os.ReadFile(filepath.Join(gitdir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	h := strings.TrimSpace(string(head))
+	ref, isRef := strings.CutPrefix(h, "ref: ")
+	if !isRef {
+		return h
+	}
+	common := gitdir
+	if b, err := os.ReadFile(filepath.Join(gitdir, "commondir")); err == nil {
+		common = strings.TrimSpace(string(b))
+		if !filepath.IsAbs(common) {
+			common = filepath.Join(gitdir, common)
+		}
+	}
+	for _, dir := range []string{gitdir, common} {
+		if b, err := os.ReadFile(filepath.Join(dir, ref)); err == nil {
+			return strings.TrimSpace(string(b))
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(common, "packed-refs")); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if sha, name, ok := strings.Cut(line, " "); ok && name == ref {
+				return sha
+			}
+		}
+	}
+	return ""
+}
+
+func printJSON(v any) {
+	b, _ := json.Marshal(v)
+	os.Stdout.Write(append(b, '\n'))
+}
+
+// admitted is the call whose folder the caller's TMPDIR lies in, if any:
+// the call tree it belongs to (§4.4).
+func admitted(root core.AbsPath) string {
+	_, _, call, ok := platform.MarkOfTmp(root, os.Getenv("TMPDIR"))
+	if ok && call != "" {
+		return string(call)
+	}
+	return ""
+}
+
+// ---------- lease run ----------
+
+func run(args []string) int {
+	var pre, cmd []string
+	for i, a := range args {
+		if a == "--" {
+			pre, cmd = args[:i], args[i+1:]
+			break
+		}
+	}
+	if len(cmd) == 0 {
+		fail(wire.ExitRefused, "refused: bad params: no command; next: lease run <recipe> -- <cmd…>", nil)
+	}
+	var targets, ports []string
+	params := map[string]string{}
+	var passed []string
+	quiet := false
+	max := 0.0
+	for i := 0; i < len(pre); i++ {
+		a := pre[i]
+		switch {
+		case a == "--quiet":
+			quiet = true
+		case a == "--ports" && i+1 < len(pre):
+			i++
+			ports = append(ports, strings.Split(pre[i], ",")...)
+		case strings.HasPrefix(a, "--ports="):
+			ports = append(ports, strings.Split(strings.TrimPrefix(a, "--ports="), ",")...)
+		case a == "--max" && i+1 < len(pre):
+			i++
+			max, _ = strconv.ParseFloat(pre[i], 64)
+		case strings.HasPrefix(a, "--max="):
+			max, _ = strconv.ParseFloat(strings.TrimPrefix(a, "--max="), 64)
+		case strings.HasPrefix(a, "-") && len(targets) > 0:
+			passed = append(passed, a)
+		case strings.HasPrefix(a, "-"):
+			fail(wire.ExitRefused, "refused: bad params: no flag "+a+" before the target", nil)
+		case strings.Contains(a, "=") && len(targets) > 0:
+			k, v, _ := strings.Cut(a, "=")
+			params[k] = v
+		case len(targets) == 0:
+			targets = strings.Split(a, ",")
+		default:
+			fail(wire.ExitRefused, "refused: bad params: unexpected word "+a, nil)
+		}
+	}
+	c := newClient()
+	owner := c.owner()
+	start := time.Now()
+	load0 := ""
+	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Max: max, Admitted: admitted(c.root)}
+	reattach := func() error {
+		rep := c.do(open, nil, nil)
+		if rep.Code != wire.ExitOK {
+			return fmt.Errorf("%s", rep.Line)
+		}
+		return nil
+	}
+	rep := c.do(open, nil, nil)
+	if rep.Code != wire.ExitOK {
+		failLine(rep.Line, rep.Log)
+		return rep.Code
+	}
+	load0 = rep.Load
+	env := os.Environ()
+	set := func(k, v string) {
+		for i, kv := range env {
+			if strings.HasPrefix(kv, k+"=") {
+				env[i] = k + "=" + v
+				return
+			}
+		}
+		env = append(env, k+"="+v)
+	}
+	for i, name := range ports {
+		if i < len(rep.Ports) {
+			set(name, strconv.Itoa(int(rep.Ports[i])))
+		}
+	}
+	set("TMPDIR", rep.Tmp)
+	ctx := context()
+	for _, t := range targets {
+		g := c.do(&wire.Request{Op: wire.OpGet, Owner: owner, Target: t, Params: params, Args: passed, Max: max, Ctx: ctx, InCall: true}, nil, reattach)
+		if g.Code != wire.ExitOK {
+			failLine(g.Line, g.Log)
+			c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
+			if g.Code == wire.ExitWaiting {
+				return g.Code
+			}
+			return wire.ExitRunFailed
+		}
+		for _, kv := range g.Exports {
+			set(kv[0], kv[1])
+		}
+		for _, w := range g.Warn {
+			fmt.Fprintln(os.Stderr, "WARN="+w)
+		}
+	}
+	if c.conn != nil {
+		c.conn.Close() // the call lives with this process, not its connection (I12)
+		c.conn = nil
+	}
+	code := runChild(cmd, env, rep.Tmp)
+	end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
+	reportStopped(end.Stopped)
+	fmt.Fprintf(os.Stderr, "lease: exit=%d %s load=%s→%s\n", code, dur(time.Since(start)), strings.Split(load0, "/")[0], end.Load)
+	return code
+}
+
+func dur(d time.Duration) string {
+	if d < 10*time.Second {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	return fmt.Sprintf("%ds", int(d.Seconds()))
+}
+
+func reportStopped(stopped []string) {
+	if len(stopped) == 0 {
+		return
+	}
+	s := ""
+	if len(stopped) > 1 {
+		s = "es"
+	}
+	fmt.Fprintf(os.Stderr, "lease: stopped %d leftover process%s (%s) that the call started; to keep one, use lease get or the client API's spawn\n", len(stopped), s, strings.Join(stopped, "; "))
+}
+
+// runChild runs the command as this CLI's child, in the caller's tree,
+// passing on the signals a terminal or harness sends.
+func runChild(argv []string, env []string, tmp string) int {
+	path, err := exec.LookPath(argv[0])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lease: refused: %s: %v\n", argv[0], err)
+		return 127
+	}
+	cmd := exec.Command(path, argv[1:]...)
+	cmd.Args[0] = argv[0]
+	cmd.Env = env
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	// its own group, which the daemon stops at the call's end: on macOS a
+	// leftover whose env is hidden and whose parent exited carries no
+	// readable mark, but keeps its group
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(sigs)
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "lease: refused: %v\n", err)
+		return 126
+	}
+	writePgid(tmp, cmd.Process.Pid)
+	go func() {
+		for s := range sigs {
+			syscall.Kill(-cmd.Process.Pid, s.(syscall.Signal))
+		}
+	}()
+	err = cmd.Wait()
+	return exitCode(cmd.ProcessState, err)
+}
+
+func writePgid(dir string, pgid int) {
+	if dir == "" {
+		return
+	}
+	tmp := filepath.Join(dir, ".pgid.tmp")
+	if os.WriteFile(tmp, []byte(strconv.Itoa(pgid)), 0o600) == nil {
+		os.Rename(tmp, filepath.Join(dir, ".pgid"))
+	}
+}
+
+func exitCode(ps *os.ProcessState, err error) int {
+	if ps == nil {
+		return 125
+	}
+	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return ps.ExitCode()
+}
+
+// ---------- lease exec ----------
+
+func execVerb(args []string) int {
+	var target string
+	var cmd []string
+	for i, a := range args {
+		if a == "--" {
+			if i >= 1 {
+				target = args[0]
+			}
+			cmd = args[i+1:]
+			break
+		}
+	}
+	if target == "" || len(cmd) == 0 {
+		fail(wire.ExitRefused, "refused: bad params; next: lease exec <lease> -- <cmd…>", nil)
+	}
+	exe := cmd[0]
+	if !filepath.IsAbs(exe) {
+		p, err := exec.LookPath(exe)
+		if err != nil {
+			fail(wire.ExitRefused, fmt.Sprintf("refused: %s is not on your PATH", exe), nil)
+		}
+		if exe, err = filepath.Abs(p); err != nil {
+			fail(wire.ExitRefused, "refused: "+err.Error(), nil)
+		}
+	}
+	argv := append([]string{exe}, cmd[1:]...)
+	c := newClient()
+	open := &wire.Request{Op: wire.OpOpen, Owner: c.owner(), Exec: target, Argv: argv, Ctx: context(), Admitted: admitted(c.root)}
+	stdio := []int{0, 1, 2}
+	signal.Ignore(syscall.SIGPIPE)
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		<-sigs
+		os.Exit(130) // the daemon sees this CLI exit and stops the command (I12)
+	}()
+	for {
+		rep := c.do(open, stdio, nil)
+		if rep.Code != wire.ExitOK {
+			failLine(rep.Line, rep.Log)
+			return rep.Code
+		}
+		if rep.Exit != nil {
+			end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
+			reportStopped(end.Stopped)
+			return *rep.Exit
+		}
+		for {
+			var r wire.Reply
+			if err := c.conn.Read(&r); err != nil {
+				c.conn.Close()
+				c.conn = nil
+				break // the daemon restarted: re-attach, by the same call (I13)
+			}
+			if r.ID == open.ID && r.Exit != nil {
+				end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
+				reportStopped(end.Stopped)
+				return *r.Exit
+			}
+		}
+	}
+}
+
+// execWrap is `lease exec-wrap <status> -- <cmd…>`: the exec step's root in
+// the lease's unit. It runs the command on the CLI's stdio and records its
+// exit code where a restarted daemon finds it.
+func execWrap(args []string) int {
+	if len(args) < 3 || args[1] != "--" {
+		return 125
+	}
+	status, argv := args[0], args[2:]
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "lease: exec: %v\n", err)
+		writeStatus(status, 127)
+		return 127
+	}
+	go func() {
+		for s := range sigs {
+			cmd.Process.Signal(s)
+		}
+	}()
+	err := cmd.Wait()
+	code := exitCode(cmd.ProcessState, err)
+	writeStatus(status, code)
+	return code
+}
+
+func writeStatus(path string, code int) {
+	tmp := path + ".tmp"
+	if os.WriteFile(tmp, []byte(strconv.Itoa(code)+"\n"), 0o600) == nil {
+		os.Rename(tmp, path)
+	}
+}

@@ -1,0 +1,139 @@
+// Package config is lease's machine config, <root>/config.toml, and the
+// root itself: ~/.lease, or $LEASE_ROOT for a test install. The daemon
+// reads it once per activation; the CLI reads [owner] from.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/edoski/lease/core"
+)
+
+// Config is the machine config (docs/design.md §2.3, §5.1, §5.3, §6).
+type Config struct {
+	Owner struct {
+		// From lists owner templates; the first whose variables are all set
+		// and non-empty wins (§2.3).
+		From []string `toml:"from"`
+		// Sources are owner sources, each an absolute path to a program
+		// speaking lease-owner/1 on its stdio (§5.3).
+		Sources []string `toml:"sources"`
+		// Acting lists the schemes whose answers decide grades. A source's
+		// scheme not listed runs in shadow mode: its answers are journaled
+		// in <root>/shadow.jsonl and the core reads its owners as unknown.
+		Acting []string `toml:"acting"`
+	} `toml:"owner"`
+	Spawn struct {
+		DropEnv []string `toml:"drop_env"`
+	} `toml:"spawn"`
+	Members struct {
+		Skip []string `toml:"skip"`
+	} `toml:"members"`
+	// PG maps a major to its packaged bin folder: [pg.bin] 17 = "…".
+	PG struct {
+		Bin map[string]string `toml:"bin"`
+	} `toml:"pg"`
+	Container struct {
+		CPUs   int    `toml:"cpus"`
+		Memory string `toml:"memory"`
+	} `toml:"container"`
+	Linux struct {
+		SliceWeight int `toml:"slice_weight"`
+	} `toml:"linux"`
+}
+
+// DefaultFrom is [owner] from when the config names none.
+var DefaultFrom = []string{"$LEASE_OWNER"}
+
+// Root is lease's root: $LEASE_ROOT if set, else ~/.lease.
+func Root() (core.AbsPath, error) {
+	if r := os.Getenv("LEASE_ROOT"); r != "" {
+		if !filepath.IsAbs(r) {
+			return "", fmt.Errorf("LEASE_ROOT %q is not absolute", r)
+		}
+		return core.AbsPath(filepath.Clean(r)), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return core.AbsPath(filepath.Join(home, ".lease")), nil
+}
+
+// Path is the config file under root.
+func Path(root core.AbsPath) string { return filepath.Join(string(root), "config.toml") }
+
+// Socket is the daemon's socket under root (§5.4).
+func Socket(root core.AbsPath) string { return filepath.Join(string(root), "d.sock") }
+
+// Load reads root's config; a missing file is the empty config.
+func Load(root core.AbsPath) (*Config, error) {
+	c := &Config{}
+	b, err := os.ReadFile(Path(root))
+	if errors.Is(err, os.ErrNotExist) {
+		c.Owner.From = DefaultFrom
+		return c, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	md, err := toml.Decode(string(b), c)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %v", Path(root), err)
+	}
+	if un := md.Undecoded(); len(un) > 0 {
+		return nil, fmt.Errorf("%s: unknown key %s", Path(root), un[0])
+	}
+	if c.Owner.From == nil {
+		c.Owner.From = DefaultFrom
+	}
+	for _, p := range append(slices.Clone(c.Owner.Sources), c.Members.Skip...) {
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("%s: %q is not an absolute path", Path(root), p)
+		}
+	}
+	for m, b := range c.PG.Bin {
+		if !filepath.IsAbs(b) {
+			return nil, fmt.Errorf("%s: [pg.bin] %s = %q is not absolute", Path(root), m, b)
+		}
+	}
+	return c, nil
+}
+
+// Skip is [members] skip as the platforms take it.
+func (c *Config) Skip() []core.AbsPath {
+	out := make([]core.AbsPath, len(c.Members.Skip))
+	for i, s := range c.Members.Skip {
+		out[i] = core.AbsPath(s)
+	}
+	return out
+}
+
+// Acts reports whether scheme's answers decide grades.
+func (c *Config) Acts(scheme string) bool { return slices.Contains(c.Owner.Acting, scheme) }
+
+// OwnerFrom expands [owner] from against lookup: the first template whose
+// variables are all set and non-empty, or "" when none is.
+func OwnerFrom(from []string, lookup func(string) (string, bool)) string {
+	for _, t := range from {
+		ok := true
+		out := os.Expand(t, func(k string) string {
+			v, set := lookup(k)
+			if !set || v == "" {
+				ok = false
+			}
+			return v
+		})
+		if ok && strings.TrimSpace(out) != "" {
+			return out
+		}
+	}
+	return ""
+}

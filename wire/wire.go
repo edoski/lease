@@ -1,0 +1,209 @@
+// Package wire is what the lease CLI and the daemon say over the daemon's
+// socket: one JSON object per line each way. A request carries an id that
+// every reply to it echoes. lease-client/1 travels on the same socket as
+// requests whose op is "api".
+package wire
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"syscall"
+)
+
+// Ops.
+const (
+	OpGet    = "get"    // make, resume or hold a lease and wait until ready
+	OpStop   = "stop"   // shed a lease now
+	OpRm     = "rm"     // delete a lease now
+	OpOpen   = "open"   // open (or re-attach) the peer's call: lease run, lease exec
+	OpEnd    = "end"    // the peer's call is done; answered once its leftovers are stopped
+	OpLs     = "ls"     // list leases
+	OpWhy    = "why"    // explain a lease, pid, port or path
+	OpLogs   = "logs"   // a lease's step logs
+	OpOwns   = "owns"   // the kill guard's lookup: which leased pids belong to whom
+	OpAPI    = "api"    // lease-client/1, from a member of a lease
+	OpPing   = "ping"   // activation check
+	OpState  = "state"  // the daemon's own view, for the test suite
+	OpDoctor = "doctor" // what lease doctor needs from the daemon
+)
+
+// Request is one CLI or client request.
+type Request struct {
+	ID uint64 `json:"id"`
+	Op string `json:"op"`
+
+	// get, stop, rm, open
+	Owner  string            `json:"owner,omitempty"`   // the caller's owner, from [owner] from
+	For    string            `json:"for,omitempty"`     // get: "parent" or "root"
+	Target string            `json:"target,omitempty"`  // a recipe, a kind, a lease id or a lease's name
+	Params map[string]string `json:"params,omitempty"`  // k=v words
+	Args   []string          `json:"args,omitempty"`    // flags passed through as ${args}
+	Max    float64           `json:"max,omitempty"`     // --max, seconds; 0 is the default
+	Ctx    *Context          `json:"ctx,omitempty"`     // the caller's checkout and toolchain
+	InCall bool              `json:"in_call,omitempty"` // get: part of the peer's open call (lease run)
+
+	// open
+	Ports    []string `json:"ports,omitempty"`    // --ports NAME,…
+	Quiet    bool     `json:"quiet,omitempty"`    // --quiet
+	Exec     string   `json:"exec,omitempty"`     // exec: the lease whose unit runs Argv
+	Argv     []string `json:"argv,omitempty"`     // exec: the command; argv[0] absolute
+	Admitted string   `json:"admitted,omitempty"` // the call whose TMPDIR the caller carried
+
+	// ls, why, logs, owns
+	All  bool     `json:"all,omitempty"`
+	What string   `json:"what,omitempty"`
+	Step string   `json:"step,omitempty"`
+	Tail int      `json:"tail,omitempty"`
+	Grep string   `json:"grep,omitempty"`
+	Pids []int    `json:"pids,omitempty"`
+	Keys []string `json:"keys,omitempty"`
+
+	// api
+	Method string          `json:"method,omitempty"`
+	Body   json.RawMessage `json:"body,omitempty"`
+}
+
+// Context is what the CLI read where the agent stands: the checkout's
+// lease.toml as the working tree has it, HEAD, and the caller's PATH.
+type Context struct {
+	Cwd      string            `json:"cwd"`
+	Checkout string            `json:"checkout,omitempty"` // the git top level; "" outside a checkout
+	Head     string            `json:"head,omitempty"`
+	File     string            `json:"file,omitempty"`  // <checkout>/lease.toml when it exists
+	Bytes    []byte            `json:"bytes,omitempty"` // its contents
+	PATH     string            `json:"path"`
+	Home     string            `json:"home"`
+	Login    map[string]string `json:"login,omitempty"` // HOME, USER, LOGNAME, SHELL, LANG, LC_ALL, TZ
+}
+
+// LoginVars are the caller's variables every step gets, frozen at get (§5.2).
+var LoginVars = []string{"HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ"}
+
+// Exit codes (§4.1).
+const (
+	ExitOK          = 0
+	ExitRefused     = 2
+	ExitWaiting     = 3
+	ExitStartFailed = 4
+	ExitForeign     = 5
+	ExitMismatch    = 6
+	ExitUnavailable = 7
+	ExitRunFailed   = 125 // run and exec: the lease failed before the command
+)
+
+// Reply answers a request. A request may get more than one: an exec's open
+// is answered when its command starts and again with Exit when it ends.
+type Reply struct {
+	ID      uint64          `json:"id"`
+	Code    int             `json:"code"`
+	Lease   string          `json:"lease,omitempty"`
+	Line    string          `json:"line,omitempty"` // the error line after "lease: ", or a status
+	Exports [][2]string     `json:"exports,omitempty"`
+	Warn    []string        `json:"warn,omitempty"`
+	Ready   string          `json:"ready,omitempty"` // how the lease became ready
+	Load    string          `json:"load,omitempty"`  // <1-min load>/<cores>
+	Ports   []uint16        `json:"ports,omitempty"`
+	Call    string          `json:"call,omitempty"` // open: the call's id
+	Tmp     string          `json:"tmp,omitempty"`  // open: the call's TMPDIR
+	Exit    *int            `json:"exit,omitempty"` // exec: the command's exit code
+	Stopped []string        `json:"stopped,omitempty"`
+	Log     []string        `json:"log,omitempty"` // up to eight log lines after a failure
+	Text    string          `json:"text,omitempty"`
+	Body    json.RawMessage `json:"body,omitempty"` // api
+}
+
+// Conn is one socket connection. Reads collect file descriptors passed by
+// SCM_RIGHTS, in arrival order, for a request that announces them.
+type Conn struct {
+	c   *net.UnixConn
+	buf []byte
+	fds []int
+}
+
+func NewConn(c *net.UnixConn) *Conn { return &Conn{c: c} }
+
+func (c *Conn) Close() error       { return c.c.Close() }
+func (c *Conn) Raw() *net.UnixConn { return c.c }
+
+// Read returns the next line's object decoded into v.
+func (c *Conn) Read(v any) error {
+	for {
+		if i := indexNL(c.buf); i >= 0 {
+			line := c.buf[:i]
+			c.buf = c.buf[i+1:]
+			return json.Unmarshal(line, v)
+		}
+		b := make([]byte, 64<<10)
+		oob := make([]byte, syscall.CmsgSpace(3*4))
+		n, oobn, _, _, err := c.c.ReadMsgUnix(b, oob)
+		if oobn > 0 {
+			if msgs, perr := syscall.ParseSocketControlMessage(oob[:oobn]); perr == nil {
+				for _, m := range msgs {
+					if fds, err := syscall.ParseUnixRights(&m); err == nil {
+						for _, fd := range fds {
+							syscall.CloseOnExec(fd)
+						}
+						c.fds = append(c.fds, fds...)
+					}
+				}
+			}
+		}
+		c.buf = append(c.buf, b[:n]...)
+		if err != nil {
+			if n > 0 {
+				continue
+			}
+			if errors.Is(err, io.EOF) || n == 0 {
+				return io.EOF
+			}
+			return err
+		}
+		if n == 0 {
+			return io.EOF
+		}
+	}
+}
+
+// TakeFds removes and returns the first n descriptors received.
+func (c *Conn) TakeFds(n int) ([]int, bool) {
+	if len(c.fds) < n {
+		return nil, false
+	}
+	out := c.fds[:n:n]
+	c.fds = c.fds[n:]
+	return out, true
+}
+
+// CloseFds closes every descriptor received and not taken.
+func (c *Conn) CloseFds() {
+	for _, fd := range c.fds {
+		syscall.Close(fd)
+	}
+	c.fds = nil
+}
+
+// Write sends v as one line, with fds attached when given.
+func (c *Conn) Write(v any, fds ...int) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	if len(fds) == 0 {
+		_, err = c.c.Write(b)
+		return err
+	}
+	_, _, err = c.c.WriteMsgUnix(b, syscall.UnixRights(fds...), nil)
+	return err
+}
+
+func indexNL(b []byte) int {
+	for i, c := range b {
+		if c == '\n' {
+			return i
+		}
+	}
+	return -1
+}

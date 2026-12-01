@@ -1,0 +1,499 @@
+// Package daemon is lease's daemon (docs/design.md §1, §3, §4, §5.4): it
+// owns the executor, runs the core's effects on the platform and the kinds,
+// serves the CLI and lease-client/1 on its socket, asks owner sources, and
+// exits when it supervises nothing. Everything that touches the core's
+// state runs on one goroutine, the loop.
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/edoski/lease/config"
+	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/journal"
+	"github.com/edoski/lease/kinds/container"
+	"github.com/edoski/lease/kinds/pg"
+	"github.com/edoski/lease/platform"
+	"github.com/edoski/lease/wire"
+	"github.com/edoski/lease/world"
+)
+
+// Daemon is one activation of lease's daemon.
+type Daemon struct {
+	root     core.AbsPath
+	cfg      *config.Config
+	p        platform.Platform
+	ctr      *container.Kind
+	store    *pg.Store
+	exe      *world.Executor
+	self     string
+	launched time.Time
+	ln       *net.UnixListener
+	errw     io.Writer
+	fault    *faults
+
+	loop chan func()
+
+	// loop only
+	nextReq   core.ReqID
+	pend      map[core.ReqID]*pending
+	conns     int
+	inflight  int // effects running that no queue tracks
+	lowering  int // gets being frozen or lowered off the loop
+	calls     map[core.CallID]*callConn
+	ends      map[core.CallID][]*pending
+	stoppedOf map[core.CallID][]string
+	execRoots map[core.CallID][]core.ProcHandle
+	until     []*pending // stop and rm, answered once done
+	owners    *owners
+	recipes   map[core.Hash]*core.RecipeFile
+	members   map[core.Key][]core.ProcHandle // the last scan's members, for I8
+	exiting   bool
+
+	inputs *inputCache
+	pgMu   sync.Mutex
+	pgBins map[string]pg.Toolchain
+
+	mu       sync.Mutex // guards ids and objPorts, read by the platform and the I8 check
+	ids      map[core.Key]core.LeaseID
+	objPorts map[uint16]core.LeaseMark
+}
+
+// callConn is what the daemon holds for an open call's CLI: where to send
+// an exec's exit, and the exec's command and stdio.
+type callConn struct {
+	conn    *wire.Conn
+	req     uint64
+	fds     []int
+	argv    []string
+	cwd     string
+	exports []core.EnvVar
+}
+
+// pending is a request waiting on the core's reply.
+type pending struct {
+	conn   *wire.Conn
+	req    *wire.Request
+	t0     time.Time
+	reused bool
+	timer  *time.Timer
+	lease  core.LeaseID
+	until  string // "shed" or "gone": stop and rm answer once their lease is
+	call   core.CallID
+	freed  int64
+	head   string // the caller's HEAD, for the drift warning
+	hold   *core.Lease
+}
+
+// Options are the daemon's knobs besides machine config.
+type Options struct {
+	Listener *net.UnixListener // nil: the OS's activation socket
+	Stderr   io.Writer
+}
+
+// Main runs the daemon until it is idle, then returns nil; the process
+// should exit. An error means it could not start or a record could not be
+// written: exit non-zero, and the next activation replays the journal.
+func Main(opt Options) error {
+	launched := time.Now()
+	root, err := config.Root()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(string(root), 0o700); err != nil {
+		return err
+	}
+	cfg, err := config.Load(root)
+	if err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	d := &Daemon{
+		root: root, cfg: cfg, self: self, launched: launched, errw: opt.Stderr,
+		loop: make(chan func(), 4096),
+		pend: map[core.ReqID]*pending{}, calls: map[core.CallID]*callConn{},
+		ends: map[core.CallID][]*pending{}, stoppedOf: map[core.CallID][]string{},
+		execRoots: map[core.CallID][]core.ProcHandle{}, recipes: map[core.Hash]*core.RecipeFile{},
+		members: map[core.Key][]core.ProcHandle{},
+		ids:     map[core.Key]core.LeaseID{}, objPorts: map[uint16]core.LeaseMark{},
+		inputs: newInputCache(), fault: newFaults(),
+	}
+	if d.errw == nil {
+		d.errw = os.Stderr
+	}
+	d.ln = opt.Listener
+	if d.ln == nil {
+		if d.ln, err = activation(); err != nil {
+			return err
+		}
+	}
+	if d.p, err = newPlatform(root, cfg, d.idOf); err != nil {
+		return err
+	}
+	d.ctr = newContainerKind(root, cfg)
+	d.store = pg.NewStore(d.p)
+	log, leases, calls, err := journal.Open(filepath.Join(string(root), "journal"))
+	if err != nil {
+		return err
+	}
+	if log.Dropped() > 0 {
+		d.logf("journal: dropped a %d-byte torn tail", log.Dropped())
+	}
+	d.exe = world.New(&faultLog{log: log, f: d.fault}, world.Dirs{Root: root}, d, d)
+	for _, l := range leases {
+		d.setID(l.Key, l.ID)
+	}
+	d.owners = startOwners(d)
+	scan := &scanner{d: d}
+	t0 := time.Now()
+	if err := d.exe.Recover(leases, calls, scan); err != nil {
+		return err
+	}
+	d.probeBusy(16) // before a recovered start claims its next port
+	d.afterRecover()
+	d.logf("activated: %d leases, %d calls, recovered in %v", len(d.exe.State().Leases), len(d.exe.State().Calls), time.Since(t0).Round(time.Microsecond))
+	go d.accept()
+	for f := range d.loop {
+		f()
+		if err := d.exe.Err(); err != nil {
+			return err
+		}
+		if d.exiting {
+			d.owners.close()
+			return nil
+		}
+	}
+	return nil
+}
+
+func (d *Daemon) post(f func()) { d.loop <- f }
+
+func (d *Daemon) logf(format string, a ...any) {
+	fmt.Fprintf(d.errw, "%s lease[%d] %s\n", time.Now().Format("15:04:05.000"), os.Getpid(), fmt.Sprintf(format, a...))
+}
+
+func now() core.Instant { return core.Instant(time.Now().UnixMicro()) }
+
+// deliver hands one input to the executor; a failed write stops the loop.
+func (d *Daemon) deliver(in core.Input) {
+	d.fault.at("deliver")
+	if err := d.exe.Deliver(in); err != nil {
+		d.logf("executor: %v", err)
+	}
+	d.afterReduce()
+}
+
+// ---------- ids, for the platform ----------
+
+func (d *Daemon) setID(k core.Key, id core.LeaseID) {
+	d.mu.Lock()
+	d.ids[k] = id
+	d.mu.Unlock()
+}
+
+func (d *Daemon) dropID(k core.Key) {
+	d.mu.Lock()
+	delete(d.ids, k)
+	d.mu.Unlock()
+}
+
+// idOf names a key's lease: from the state, then from plan.json, so that a
+// lease whose records are lost is still seen (docs/linux.md).
+func (d *Daemon) idOf(k core.Key) (core.LeaseID, bool) {
+	d.mu.Lock()
+	id, ok := d.ids[k]
+	d.mu.Unlock()
+	if ok {
+		return id, true
+	}
+	b, ok, err := world.Dirs{Root: d.root}.ReadPlan(k)
+	if err != nil || !ok {
+		return "", false
+	}
+	l, err := journal.DecodeLease(b)
+	if err != nil || l.Key != k {
+		return "", false
+	}
+	d.setID(k, l.ID)
+	return l.ID, true
+}
+
+// ---------- recovery ----------
+
+// scanner is the reconcile pass's view of the machine (docs/world.md).
+type scanner struct{ d *Daemon }
+
+func (s *scanner) Same(h core.ProcHandle) bool { return s.d.p.Same(h) }
+func (s *scanner) ReadPlan(k core.Key) ([]byte, bool, error) {
+	return world.Dirs{Root: s.d.root}.ReadPlan(k)
+}
+func (s *scanner) Leftovers() (world.Leftovers, error) {
+	folders, err := world.Dirs{Root: s.d.root}.Folders()
+	if err != nil {
+		return folders, err
+	}
+	for k := range folders.Leases {
+		s.d.idOf(k)
+	}
+	left, err := platform.Leftovers(s.d.p, folders)
+	if err != nil || s.d.ctr == nil {
+		return left, err
+	}
+	return s.d.ctr.Leftovers(ctxTimeout(30*time.Second), left)
+}
+
+// afterRecover watches what the recovered state says runs: every proc up,
+// every call's CLI, and caches the objects' ports for I8.
+func (d *Daemon) afterRecover() {
+	st := d.exe.State()
+	for _, l := range st.Leases {
+		d.setID(l.Key, l.ID)
+		for i, run := range l.Runs {
+			switch run := run.(type) {
+			case core.ProcUp:
+				d.watchProc(l.ID, l.Plan.Steps[i].StepName(), run.H, d.p.Watch(run.H))
+			case core.ObjectUp:
+				if run.Running {
+					d.cacheObject(core.LeaseMark{ID: l.ID, Step: l.Plan.Steps[i].StepName()}, run)
+				}
+			default:
+			}
+		}
+		for name, a := range l.Added {
+			if up, ok := a.Run.(core.ProcUp); ok {
+				d.watchProc(l.ID, name, up.H, d.p.Watch(up.H))
+			}
+		}
+	}
+	for _, c := range st.Calls {
+		d.watchCall(c.ID, c.CLI)
+	}
+	d.afterReduce()
+}
+
+// watchCall ends the call when its CLI exits, however it dies (I12).
+func (d *Daemon) watchCall(id core.CallID, h core.ProcHandle) {
+	exit := d.p.Watch(h)
+	go func() {
+		<-exit
+		d.post(func() {
+			if d.exe.State().Calls[id] != nil {
+				d.deliver(core.End{Call: id})
+			}
+		})
+	}()
+}
+
+// ---------- the executor's world.Machine and world.Observer ----------
+
+func (d *Daemon) Reduced(core.Input, []core.Effect) {}
+func (d *Daemon) Queued(world.Job)                  {}
+func (d *Daemon) Recovered(r world.Recovery, effs []core.Effect) {
+	if len(r.Strays) > 0 {
+		d.logf("recover: %d stray folders for lease doctor: %v", len(r.Strays), r.Strays)
+	}
+	if len(r.Rebuilt)+len(r.Marked) > 0 {
+		d.logf("recover: rebuilt %v from plan.json, calls %v from their marks", r.Rebuilt, r.Marked)
+	}
+}
+
+func (d *Daemon) Executed(in core.Input, effs []core.Effect) {
+	if cs, ok := in.(core.CallStopped); ok {
+		stopped := d.stoppedOf[cs.Call]
+		delete(d.stoppedOf, cs.Call)
+		delete(d.calls, cs.Call)
+		delete(d.execRoots, cs.Call)
+		for _, p := range d.ends[cs.Call] {
+			p.conn.Write(wire.Reply{ID: p.req.ID, Code: wire.ExitOK, Stopped: stopped, Load: loadText(d.p.Load())})
+		}
+		delete(d.ends, cs.Call)
+	}
+}
+
+// afterReduce answers stop and rm once done, and checks for the idle exit.
+func (d *Daemon) afterReduce() {
+	st := d.exe.State()
+	if st == nil {
+		return
+	}
+	keep := d.until[:0]
+	for _, p := range d.until {
+		l := st.Leases[p.lease]
+		done := l == nil
+		if p.until == "shed" && l != nil {
+			_, shed := l.State.(core.Shed)
+			_, deleting := l.State.(core.Deleting)
+			done = shed || deleting
+		}
+		if !done {
+			keep = append(keep, p)
+			continue
+		}
+		r := wire.Reply{ID: p.req.ID, Code: wire.ExitOK, Lease: string(p.lease)}
+		if p.until == "gone" {
+			r.Text = fmt.Sprintf("REMOVED=%s FREED=%d", p.lease, p.freed)
+		} else {
+			r.Text = "SHED=" + string(p.lease)
+		}
+		p.conn.Write(r)
+	}
+	d.until = keep
+	d.maybeIdle()
+}
+
+// ---------- idle exit (§3, Daemon lifetime) ----------
+
+// idle: no connection, no call, no effect in flight, and no lease with a
+// live process or object or anything queued.
+func (d *Daemon) idle() bool {
+	if d.conns > 0 || d.inflight > 0 || d.lowering > 0 || len(d.until) > 0 {
+		return false
+	}
+	st := d.exe.State()
+	if len(st.Calls) > 0 {
+		return false
+	}
+	for id, l := range st.Leases {
+		if !d.exe.Idle(id) || supervises(l) {
+			return false
+		}
+		switch l.State.(type) {
+		case core.Starting, core.Shedding, core.Deleting:
+			return false
+		case core.Ready, core.Degraded, core.Failed, core.Shed:
+		}
+	}
+	return true
+}
+
+func supervises(l *core.Lease) bool {
+	for _, run := range l.Runs {
+		switch run := run.(type) {
+		case core.ProcUp:
+			return true
+		case core.JobDone:
+			if run.Live {
+				return true // a launcher's leaves, or a job's result kept current
+			}
+		case core.ObjectUp:
+			if run.Running {
+				return true
+			}
+		default:
+		}
+	}
+	for _, a := range l.Added {
+		if _, up := a.Run.(core.ProcUp); up {
+			return true
+		}
+	}
+	return false
+}
+
+// maybeIdle wakes the accepting goroutine when the daemon is idle. No timer
+// but the Mac's 1 s floor.
+func (d *Daemon) maybeIdle() {
+	if d.exiting || !d.idle() {
+		return
+	}
+	if left := floor - time.Since(d.launched); left > 0 {
+		time.AfterFunc(left, func() { d.post(d.maybeIdle) })
+		return
+	}
+	d.ln.SetDeadline(time.Now())
+}
+
+// tryExit runs on the loop when the accept wakes idle: one last
+// non-blocking accept, so no client is lost to the exit (P5).
+func (d *Daemon) tryExit() {
+	if !d.idle() || time.Since(d.launched) < floor {
+		return
+	}
+	c, err := platform.AcceptNow(d.ln)
+	if err != nil {
+		d.logf("accept at idle: %v", err)
+	}
+	if c != nil {
+		d.serve(c.(*net.UnixConn))
+		return
+	}
+	d.logf("idle exit")
+	d.exiting = true
+}
+
+func (d *Daemon) accept() {
+	for {
+		c, err := d.ln.Accept()
+		switch {
+		case err == nil:
+			uc := c.(*net.UnixConn)
+			d.post(func() { d.serve(uc) })
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			d.ln.SetDeadline(time.Time{})
+			done := make(chan bool, 1)
+			d.post(func() { d.tryExit(); done <- d.exiting })
+			if <-done {
+				return
+			}
+		default:
+			d.logf("accept: %v", err)
+			d.post(func() { d.exiting = true })
+			return
+		}
+	}
+}
+
+// ---------- connections ----------
+
+func (d *Daemon) serve(c *net.UnixConn) {
+	d.conns++
+	pid, _ := peerPid(c)
+	conn := wire.NewConn(c)
+	go func() {
+		for {
+			var req wire.Request
+			if err := conn.Read(&req); err != nil {
+				break
+			}
+			r := req
+			fds := []int(nil)
+			if r.Op == wire.OpOpen && r.Exec != "" {
+				fds, _ = conn.TakeFds(3)
+			}
+			d.post(func() { d.handle(conn, pid, &r, fds) })
+		}
+		d.post(func() {
+			conn.CloseFds()
+			conn.Close()
+			for _, cc := range d.calls {
+				if cc.conn == conn {
+					cc.conn = nil
+				}
+			}
+			d.conns--
+			d.maybeIdle()
+		})
+	}()
+}
+
+// ctxTimeout is a context bounded by d; its cancel runs when d passes.
+func ctxTimeout(d time.Duration) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	time.AfterFunc(d, cancel)
+	return ctx
+}
+
+// trimLine is a reply line without a trailing period or newline.
+func trimLine(s string) string { return strings.TrimRight(strings.TrimSpace(s), ".") }
