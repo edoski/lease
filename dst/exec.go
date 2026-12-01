@@ -214,6 +214,26 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			}
 			done(core.Started{ID: e.ID, Index: e.Index, Run: s.w.mkdir(path, e.Key)})
 		})
+	case core.Template:
+		s.at(s.dur(1, 5), true, func() {
+			if *token {
+				return
+			}
+			s.killLeftovers(it, e)
+			into := string(st.Into)
+			if !strings.HasPrefix(into, fmt.Sprintf("%s/%s/", root, e.Key)) {
+				s.violate("I14", "template %s cloned into %s, outside the lease folder", st.Name, into)
+			}
+			// a build on a miss runs in the step's unit, here as one process
+			b := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: st.Name})
+			s.at(s.dur(1, 3000), true, func() {
+				if *token || !b.alive {
+					return
+				}
+				s.w.exit(b)
+				done(core.Started{ID: e.ID, Index: e.Index, Run: core.Cloned{Key: st.Key, Mode: "cow"}})
+			})
+		})
 	case core.Object:
 		s.at(s.dur(1, 50), true, func() {
 			s.o.onDisk(it, "a new object")
@@ -388,6 +408,8 @@ func (s *Sim) kindPlan(t core.NeedKind) (core.FrozenPlan, string, map[string]str
 		plan.Resolved["major"] = major
 		plan.Steps = []core.Step{
 			core.Dir{Name: "scratch"}, core.Dir{Name: "data", Class: core.Data}, core.Port{Name: "pg"},
+			core.Template{Name: "template", Key: "k17", Family: "pg17", Into: "${dir.data}", Kind: "pg",
+				Vars: []core.EnvVar{{Key: "port", Value: "${port.pg}"}}, ReadyWithin: core.DefaultReadyWithin},
 			core.Proc{Name: "postgres", Exe: "/opt/pg/17/bin/postgres", Argv: []core.Word{"/opt/pg/17/bin/postgres", "--port", "${port.pg}"},
 				Ready: core.ProbeTCP{Port: "pg"}, ReadyWithin: core.DefaultReadyWithin, StopSignal: "INT"},
 		}

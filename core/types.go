@@ -311,19 +311,36 @@ type Need struct {
 	Of   NeedTarget
 }
 
-func (Dir) step()    {}
-func (Port) step()   {}
-func (Proc) step()   {}
-func (Job) step()    {}
-func (Object) step() {}
-func (Need) step()   {}
+// Template clones the stored template Key into the folder Into, building it
+// first in the step's unit when the store has none (§5.1). The kind's store
+// reads Spec and Vars; the core expands Into and Vars like a proc's env. A
+// clone references nothing, so shed and delete leave it to its folder.
+type Template struct {
+	Name        string
+	Key         Hash   // content key: what the template holds
+	Family      string // the store keeps the newest three per family
+	Into        Word   // a Data folder of the lease
+	Kind        string
+	Spec        []byte
+	Vars        []EnvVar // runtime values the build needs, such as its port
+	ReadyWithin Seconds  // the clone, or the build when the store has none
+}
 
-func (s Dir) StepName() string    { return s.Name }
-func (s Port) StepName() string   { return s.Name }
-func (s Proc) StepName() string   { return s.Name }
-func (s Job) StepName() string    { return s.Name }
-func (s Object) StepName() string { return s.Name }
-func (s Need) StepName() string   { return s.Name }
+func (Dir) step()      {}
+func (Port) step()     {}
+func (Proc) step()     {}
+func (Job) step()      {}
+func (Object) step()   {}
+func (Need) step()     {}
+func (Template) step() {}
+
+func (s Dir) StepName() string      { return s.Name }
+func (s Port) StepName() string     { return s.Name }
+func (s Proc) StepName() string     { return s.Name }
+func (s Job) StepName() string      { return s.Name }
+func (s Object) StepName() string   { return s.Name }
+func (s Need) StepName() string     { return s.Name }
+func (s Template) StepName() string { return s.Name }
 
 //go-sumtype:decl NeedTarget
 
@@ -406,6 +423,14 @@ type ObjectUp struct {
 }
 type NeedHeld struct{ ID LeaseID }
 
+// Cloned: the template Key was cloned in, by Mode ("cow" or "copy").
+// Cloned{} with no Key is a start a crash cut: its build may have left
+// processes, which a shed, a delete or the next start stops.
+type Cloned struct {
+	Key  Hash
+	Mode CloneMode
+}
+
 func (NotYet) stepRun()      {}
 func (DirMade) stepRun()     {}
 func (PortClaimed) stepRun() {}
@@ -414,6 +439,7 @@ func (ProcDown) stepRun()    {}
 func (JobDone) stepRun()     {}
 func (ObjectUp) stepRun()    {}
 func (NeedHeld) stepRun()    {}
+func (Cloned) stepRun()      {}
 
 // ProcHandle: Unit is a systemd scope, else "".
 type ProcHandle struct {

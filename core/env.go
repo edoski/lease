@@ -65,6 +65,10 @@ func expandStep(s *State, l *Lease, st Step) (Step, error) {
 		st.Output.File = x.word(st.Output.File)
 		st.Ready = x.probe(st.Ready)
 		return st, x.err
+	case Template:
+		st.Into = x.word(st.Into)
+		st.Vars = x.env(st.Vars)
+		return st, x.err
 	case Dir, Port, Object, Need:
 		return st, nil
 	}

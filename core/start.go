@@ -12,6 +12,8 @@ func (r *red) up(l *Lease, i int) bool {
 	switch run := l.Runs[i].(type) {
 	case DirMade, PortClaimed, ProcUp:
 		return true
+	case Cloned:
+		return run.Key != ""
 	case JobDone:
 		return run.Live
 	case ObjectUp:
@@ -98,6 +100,8 @@ func withinOf(st Step) Seconds {
 	case Proc:
 		return st.ReadyWithin
 	case Job:
+		return st.ReadyWithin
+	case Template:
 		return st.ReadyWithin
 	default:
 		return 60
@@ -193,7 +197,7 @@ func (r *red) restartAfter(l *Lease, j int) {
 		case ObjectUp:
 			run.Running = false
 			l.Runs[k] = run
-		case NotYet, DirMade, PortClaimed, ProcDown, NeedHeld:
+		case NotYet, DirMade, PortClaimed, ProcDown, NeedHeld, Cloned:
 		}
 	}
 }
@@ -453,7 +457,7 @@ func runsProcesses(st Step) bool {
 	switch st.(type) {
 	case Proc, Job:
 		return true
-	case Dir, Port, Object, Need:
+	case Dir, Port, Object, Need, Template:
 	}
 	return false
 }

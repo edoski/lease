@@ -98,6 +98,9 @@ func needsStop(l *Lease, j int) bool {
 	case Dir:
 		_, made := l.Runs[j].(DirMade)
 		return made && st.Class == Scratch
+	case Template:
+		c, cut := l.Runs[j].(Cloned)
+		return cut && c.Key == "" // a clone is its folder's content; a cut build may still run
 	case Port, Need:
 		return false
 	}
@@ -151,6 +154,10 @@ func (r *red) stopped(l *Lease, j int) {
 		}
 	case Dir:
 		l.Runs[j] = NotYet{}
+	case Template:
+		if c, ok := l.Runs[j].(Cloned); ok && c.Key == "" {
+			l.Runs[j] = NotYet{}
+		}
 	case Port, Need:
 	}
 	r.touch(l)
@@ -274,6 +281,13 @@ func (r *red) deleteNext(l *Lease, k int) {
 			continue
 		case Port:
 			continue // claims free when the delete ends
+		case Template:
+			if c, cut := l.Runs[j].(Cloned); !cut || c.Key != "" {
+				continue // the clone goes with its Data folder
+			}
+			r.set(l, Deleting{Next: j}) // a cut build's leftovers stop before the folder goes
+			r.emit(l, DeleteStep{ID: l.ID, Key: l.Key, Index: j, Step: st, Run: l.Runs[j], Mark: LeaseMark{l.ID, st.StepName()}})
+			return
 		case Dir, Proc, Job, Object:
 			if _, notYet := l.Runs[j].(NotYet); notYet {
 				continue
