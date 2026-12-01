@@ -59,7 +59,7 @@ The clone does not grow with size. `clonefile(2)` clones the whole folder tree i
 
 ## For E3 (eve's `lease` adapter)
 
-- **Clusters use the `C.UTF-8` locale, not the machine's** (see Defaults and refusals below). eve's old per-repo `initdb` took the machine's locale (`en_US.UTF-8` or the like). Collation and sort order may therefore differ from eve's old clusters: `C` orders by code point, so `ORDER BY` on text puts upper case before lower case and accented letters after `z`, and `lower()`, `upper()` and `ILIKE` on non-ASCII letters follow the builtin provider. E1's parity harness, run at base and candidate, will show any test or seed that depends on it (inferred; not run).
+- **Clusters use the `C.UTF-8` locale, not the machine's** (see Defaults and refusals below). eve's old per-repo `initdb` took the machine's locale (`en_US.UTF-8` or the like). Collation and sort order may therefore differ from eve's old clusters: `C` orders by code point, so `ORDER BY` on text puts upper case before lower case and accented letters after `z`, and `lower()`, `upper()` and `ILIKE` on non-ASCII letters follow the builtin provider. The gap is widest against glibc's locales on Linux; macOS's UTF-8 locales are reported to sort close to code point order already (not run). E1's parity harness, run at base and candidate, will show any test or seed that depends on it (inferred).
 
 ## Beyond the design's text
 
