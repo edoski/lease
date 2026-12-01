@@ -1,45 +1,54 @@
-# amoreg-gtm/lease.toml: how lease runs gtm's sandbox, an agent-only pure client of lease.
-# Its up converges (P3, by code), so the launchers keep the default converges = true.
-# Its seed cache is a need template that up asks for through lease-client/1 (unit G1).
+# How lease runs Iris's sandbox (ADR 0331). The sandbox is agent-only and a pure client of lease: its up takes every
+# port, process and cluster from the lease through lease-client/1, and refuses outside one.
+# Its up converges by construction (each call is idempotent by name), so the launchers keep lease's default, converges = true.
+# Its stop hook is the server's own spawn's (pnpm -s sandbox stop), which lease runs before it stops the server.
 lease = 1
 
-# gtm's sandbox CLI, unchanged. Its root is <state home>/iris-sandbox/<checkout hash>,
-# so a private state home gives each lease its own sandbox in one checkout.
+# The sandbox: the server; the API with --api, Vite too with --web, live code on the dev template with --dev.
+# A step's environment is built from nothing, so the switches a proof asks for are params, part of the lease's
+# identity: lease get sandbox reply_agent=drafts --web is a sandbox of its own.
 [recipe.sandbox]
 summary = "gtm sandbox: server; API, web or dev on request"
 args = "pass"
 dirs = ["home"]
 socket_tail = 40
-env = { XDG_STATE_HOME = "${dir.home}" }
+params = { reply_agent = "", not_now_returns = "", proxy_country_changes = "", alert_wake_url = "", alert_wake_secret = "", sentry_dsn = "" }
+env = { IRIS_REPLY_AGENT = "${param.reply_agent}", IRIS_NOT_NOW_RETURNS = "${param.not_now_returns}", IRIS_PROXY_COUNTRY_CHANGES = "${param.proxy_country_changes}", IRIS_ALERT_WAKE_URL = "${param.alert_wake_url}", IRIS_ALERT_WAKE_SECRET = "${param.alert_wake_secret}", IRIS_SENTRY_DSN = "${param.sentry_dsn}" }
 export = { SERVER = "${out.url}", API = "${out.api_url}", WEB = "${out.web_url}" }
 
 [[recipe.sandbox.step]]
 job = "up"
-run = ["pnpm", "-s", "sandbox", "up", "${args}", "--json"]   # --no-open is --dev's only (gtm launch.ts)
+run = ["pnpm", "-s", "sandbox", "up", "${args}", "--json"]
+ready_within = 1800   # a cold --dev start waits on the dev template's build (rich seed included, which lease bounds at 600 s), then starts every process
 leaves = true
 output = "json"
-stop = ["pnpm", "-s", "sandbox", "stop"]
 
-# WorkOS redirects only to localhost:5173, so one such sandbox runs per machine.
+# WorkOS redirects only to localhost:5173, so one such sandbox runs per machine: this recipe holds the port, and up
+# refuses a WorkOS sign-in under any other. lease get workos --workos-env=<path to .env.workos.local>
 [recipe.workos]
 summary = "gtm sandbox signed in through WorkOS on port 5173"
 args = "pass"
 dirs = ["home"]
 ports = { workos = { fixed = 5173 } }
 socket_tail = 40
-env = { XDG_STATE_HOME = "${dir.home}" }
 export = { WEB = "${out.web_url}", API = "${out.api_url}" }
 
 [[recipe.workos.step]]
 job = "up"
-run = ["pnpm", "-s", "sandbox", "up", "--web", "--workos-env", "${args}", "--json"]
-ready = "tcp:workos"   # gtm binds 5173 itself; the probe makes I8 check its listener
+run = ["pnpm", "-s", "sandbox", "up", "--web", "--workos-port", "${port.workos}", "${args}", "--json"]
 leaves = true
 output = "json"
-stop = ["pnpm", "-s", "sandbox", "stop"]
 
-# The throwaway LinkedIn database that `pnpm verify` checks, on CI's PostgreSQL 18.
+# The release gate's database on CI's PostgreSQL, a cluster of its own, marked by its comment alone: the gate's
+# suites copy it, and a copy carries no comment. lease run gate-db -- pnpm verify (or pnpm golden, pnpm characterize)
 [recipe.gate-db]
-summary = "gtm release-gate database"
-needs = { pg = { use = "pg", major = "18", user = "iris", databases = ["iris_local"], comment = "iris-local-throwaway" } }
-export = { LINKEDIN_DATABASE_URL = "${need.pg.url.iris_local}", LINKEDIN_DB_ENV = "local" }
+summary = "gtm release-gate database: lease run gate-db -- pnpm verify"
+dirs = ["env"]
+# A password, so TCP logins use scram-sha-256 and the gate's role tests check a wrong password, as CI's do; it is no secret.
+needs = { pg = { use = "pg", major = "18", password = "iris-gate-throwaway", databases = ["iris_gate"], comment = "iris-local-throwaway" } }
+export = { LINKEDIN_DB_ENV = "${dir.env}/database.env" }
+
+[[recipe.gate-db.step]]
+job = "env"
+# The env file pnpm verify, golden and characterize take, migrated and bootstrapped as the sandbox's own cluster is.
+run = ["sh", "-c", "umask 077 && printf 'LINKEDIN_DATABASE_MIGRATION_URL=%s\\n' \"$1\" > \"$2\" && LINKEDIN_DB_ENV=\"$2\" pnpm -s db:migrate && LINKEDIN_DB_ENV=\"$2\" pnpm -s roles:bootstrap", "sh", "${need.pg.url.iris_gate}", "${dir.env}/database.env"]
