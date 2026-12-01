@@ -57,6 +57,8 @@ On the OVH box (Ubuntu, kernel 7.0, 24 cores, PGDG PostgreSQL 17 and 18.7 with p
 
 ## For L9
 
+The Mac's install, the window's checker (`scripts/shadowcheck`), the acting switch's exact lines and the OVH install steps are in `docs/l9.md`.
+
 - **Shadow mode.** `lease-t3` runs as the daemon's child and answers every batch. A source whose scheme `[owner] acting` does not list is in shadow mode: its answers go to `<root>/shadow.jsonl`, one line per owner per batch (`at`, `batch`, `owner`, `phase`, `fresh`, `why`, and `leases`, the leases it owns and, as `held:<id>`, holds), and the core reads those owners as unknown. L9's shadow window reads that file: zero `ended` for an open thread, and every settled thread's leases named under an `ended` answer. Grades act once `[owner] acting = ["t3"]`; that is L9's one-line switch.
 - Batches go out on every CLI connection (`ls`, `why` and `logs` included), every `changed` hint and every lease transition, off the command path, and the idle exit waits for a batch in flight. No timer asks anything.
 - `lease owns <pid…>` prints `<pid> <lease-id> <owner>` per leased pid, a call's lease naming its call's owner, and nothing on any failure, as the kill guard expects.
