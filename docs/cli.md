@@ -45,6 +45,16 @@ On this Mac (macOS 27.0, 12 cores, Homebrew 17.11, eve at `origin/dev` 9d1a564, 
 | Zero processes with nothing leased | the daemon exits 1 s after its last work; no process of the install is left |
 | Activation | 25 to 70 ms to recover at each start; a lease `get` relaunching after an idle exit pays it once |
 
+On the OVH box (Ubuntu, kernel 7.0, 24 cores, PGDG PostgreSQL 17 and 18.7 with pgvector 0.8.7, eve at `origin/dev`), `l8check` at e876b1f under `systemd-run --user`, 1 Dec 2026, run while E2's harness lock was held so nothing else benched:
+
+- The platform suite, the kill by a call's mark included: passed, nothing skipped.
+- idle, dropenv, shedport (refused 20/20, slowest 0.09 ms), execkill (cleared in 96 ms), shadow (`ended` for a settled thread on the box): passed.
+- The daemon `SIGKILL`ed at every fault point: 148/148.
+- Daedalus's quiet check: 4m0s, passed.
+- eve's recipe: first start 23.1 s, resumed in 6.3 s on the same ports, recovered in 12.4 s with its data.
+- The ready `get` of eve's sandbox, 3 × 300: p50 4.68 / 4.74 / 4.70 ms, p99 6.24 / 5.76 / 6.40 ms, at load 1.3 to 1.7 of 24. The full run's bench found no recipe, because it ran before the eve leg copied it; the bench leg now copies it itself, and these numbers are from the leg run alone.
+- gtm's recipe: moved to G1's check (decided 1 Dec). Today's gtm finds PostgreSQL 18 only through `--pg-bin`, its recorded cluster, Homebrew's path or `initdb` on `PATH`, not PGDG's `/usr/lib/postgresql/18/bin`; with that on `PATH` it fails with "no job output api_url", since the recipe exports `API` and `WEB` while a plain `sandbox up` starts only the server. Both are in the code G1 deletes, and G1's check runs gtm under `lease` on both machines, as it does on the Mac, where `netstat` stops it.
+
 ## For L9
 
 - **Shadow mode.** `lease-t3` runs as the daemon's child and answers every batch. A source whose scheme `[owner] acting` does not list is in shadow mode: its answers go to `<root>/shadow.jsonl`, one line per owner per batch (`at`, `batch`, `owner`, `phase`, `fresh`, `why`, and `leases`, the leases it owns and, as `held:<id>`, holds), and the core reads those owners as unknown. L9's shadow window reads that file: zero `ended` for an open thread, and every settled thread's leases named under an `ended` answer. Grades act once `[owner] acting = ["t3"]`; that is L9's one-line switch.

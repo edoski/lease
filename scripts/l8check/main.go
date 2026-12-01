@@ -849,6 +849,11 @@ func legBench(t *h) error {
 	dir, target := t.co, "web"
 	if *eveDir != "" {
 		dir, target = *eveDir, "sandbox"
+		// The bench may run before the eve leg, which copies the recipe too
+		// (OVH, 1 Dec: a full run's bench found no recipe).
+		if err := copyRecipe("eve.lease.toml", dir); err != nil {
+			return err
+		}
 	}
 	out, err := t.leaseIn(dir, "get", "--max", "900", target)
 	if err != nil {
