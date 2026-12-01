@@ -99,9 +99,13 @@ func withinOf(st Step) Seconds {
 		return st.ReadyWithin
 	case Job:
 		return st.ReadyWithin
+	case Object:
+		if st.ReadyWithin > 0 {
+			return st.ReadyWithin
+		}
 	default:
-		return 60
 	}
+	return 60
 }
 
 func (r *red) need(l *Lease, i int, n Need) {
@@ -386,13 +390,33 @@ func (r *red) served(l *Lease) {
 		case w.Req != 0 && err != nil:
 			r.reply(Reply{Req: w.Req, Lease: l.ID, Code: StartFail, Line: err.Error()})
 		case w.Req != 0:
-			rep := Reply{Req: w.Req, Lease: l.ID, Code: OK, Exports: exports}
+			rep := Reply{Req: w.Req, Lease: l.ID, Code: OK, Exports: exports, Warn: objectWarns(r.s, l, 0)}
 			if w.Warn != "" {
-				rep.Warn = []string{w.Warn}
+				rep.Warn = append([]string{w.Warn}, rep.Warn...)
 			}
 			r.reply(rep)
 		}
 	}
+}
+
+// objectWarns: what the lease's objects, and those of the leases it needs,
+// warn of while they serve, such as a container reached on its own address.
+func objectWarns(s *State, l *Lease, depth int) []string {
+	var out []string
+	for _, run := range l.Runs {
+		switch run := run.(type) {
+		case ObjectUp:
+			if run.Running && run.Warn != "" {
+				out = append(out, run.Warn)
+			}
+		case NeedHeld:
+			if c := s.Leases[run.ID]; c != nil && depth < 8 {
+				out = append(out, objectWarns(s, c, depth+1)...)
+			}
+		default:
+		}
+	}
+	return out
 }
 
 // awaited: a starting lease waits on l as its need.
