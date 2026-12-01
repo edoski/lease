@@ -55,6 +55,10 @@ func (r *red) client(in Client) {
 		}
 		name := c.Proc.Name
 		if a, ok := l.Added[name]; ok {
+			if _, proc := a.Step.(Proc); !proc {
+				r.refuse(in.Req, l.ID, Refused, "conflict: %s is not a proc", name)
+				return
+			}
 			if _, up := a.Run.(ProcUp); up {
 				r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
 				return

@@ -368,3 +368,24 @@ func TestADeadSpawnedProcRerunsItsLauncherAndKeepsItsSiblings(t *testing.T) {
 		t.Errorf("the next get replied %+v, want OK", rep)
 	}
 }
+
+// A spawn under a name that holds a port or a need is a conflict, as a port
+// under a proc's name is; replacing the entry would leak its claim (found by G1).
+func TestASpawnOverAnotherKindOfNameIsAConflict(t *testing.T) {
+	s, l := readyLauncher(t, true)
+	port := replyTo(Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true, Method: ClientPort{Name: "api"}}), 2)
+	if port == nil || port.Code != OK {
+		t.Fatalf("port replied %+v", port)
+	}
+	effs := Reduce(s, Client{Req: 3, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
+		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}}}})
+	if rep := replyTo(effs, 3); rep == nil || rep.Code != Refused || !strings.Contains(rep.Line, "conflict") {
+		t.Errorf("a spawn over a port's name replied %+v, want a conflict", rep)
+	}
+	if a := l.Added["api"]; a.Run != (PortClaimed{Port: port.Ports[0]}) {
+		t.Errorf("the port's entry is now %+v, want its claim kept", a)
+	}
+	if s.Ports[port.Ports[0]].Lease != l.ID {
+		t.Errorf("port %d is no longer claimed by %s", port.Ports[0], l.ID)
+	}
+}
