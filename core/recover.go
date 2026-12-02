@@ -62,6 +62,15 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 			}
 		}
 	}
+	// A call's record is written before its leases' in one append, so a
+	// crash may keep the uses it names and lose the holds they made.
+	for _, id := range sortedCalls(s) {
+		for _, u := range s.Calls[id].Uses {
+			if l := s.Leases[u]; l != nil && !isDeleting(l) {
+				l.Holds[HeldByCall{id}] = struct{}{}
+			}
+		}
+	}
 	for _, l := range sortedLeases(s) {
 		lost(l)
 		r.reissue(l)

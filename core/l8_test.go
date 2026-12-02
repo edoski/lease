@@ -51,3 +51,21 @@ func TestReattachOfARebuiltExecCall(t *testing.T) {
 		t.Errorf("the re-attach was answered %+v", r)
 	}
 }
+
+// A call's holds survive a crash that kept its record and lost its leases':
+// the call's record, written first, names every lease it uses, so a daemon
+// start holds them again before anything sheds (found by the simulation,
+// seed 7962: an exec's lease shed under its running command).
+func TestACallsHoldsSurviveACrashThatLostThem(t *testing.T) {
+	for _, exec := range []bool{false, true} {
+		_, l := readyLauncher(t, true)
+		call := Call{ID: "42@7", CLI: ProcHandle{Pid: 42, StartUs: 7}, Owner: testOwner, Uses: []LeaseID{l.ID}, Quiet: NoQuiet{}}
+		if exec {
+			call.Exec = l.ID
+		}
+		s, _ := Recover([]Lease{l.Clone()}, []Call{call}, Observed{Alive: map[ProcHandle]bool{}, CLIs: map[CallID]bool{call.ID: true}})
+		if _, held := s.Leases[l.ID].Holds[HeldByCall{call.ID}]; !held {
+			t.Errorf("exec=%v: after a daemon start the call's lease holds %v, want the call's hold", exec, s.Leases[l.ID].Holds)
+		}
+	}
+}
