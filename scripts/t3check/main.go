@@ -2,10 +2,12 @@
 // read-only (docs/design.md §14, docs/lease-t3.md):
 //
 //  1. Replay: every thread snapshot in T3's event log goes through lease-t3's
-//     classifier in order, beside the thread's lifecycle (created, settled,
-//     unsettled, deleted). An Ended answer while the lifecycle says open is a
-//     failure. Then every thread in the live projection is read through the
-//     real batch path and compared with the lifecycle the replay ended on.
+//     classifier in order, with the thread's runs as its run events leave
+//     them, beside the thread's lifecycle (created, settled, unsettled,
+//     deleted). An Ended answer while the lifecycle says open, or while the
+//     thread works, is a failure. Then every thread in the live projection
+//     is read through the real batch path and compared with the lifecycle
+//     the replay ended on.
 //
 //  2. Altered schema: the pinned tables, with real rows, are copied into a
 //     scratch database; each alteration must answer unknown for every owner.
@@ -76,6 +78,8 @@ type replayed struct {
 	endedOpen                  []string // Ended for a snapshot whose timestamps say open
 	lifecycleWrong             []string // a settle, reopen or delete event whose own snapshot reads otherwise
 	activeClosed               int      // Active for a snapshot whose timestamps say closed: a lease kept, never lost
+	closedRunning              int      // a settle or delete event with a run in flight: active until the run ends
+	stopRequests               int      // stop requests on a thread that read ended: no run, so no work
 	byType                     map[string]int
 	work                       map[string]int // work events in a thread while it read ended
 	workEx                     []string
@@ -88,6 +92,8 @@ type replayed struct {
 var lifecycleWant = map[string]t3.Phase{"thread.settled": t3.Ended, "thread.unsettled": t3.Active, "thread.deleted": t3.Ended}
 
 // work is an event of a thread doing something: a run, a turn, a message.
+// A stop request (a turn item of type run_interrupt_request) is none: T3
+// records one even against a run that already ended, and runs nothing.
 var work = map[string]bool{"run.created": true, "run.updated": true, "run-attempt.created": true, "run-attempt.updated": true,
 	"message.updated": true, "turn-item.updated": true, "provider-turn.updated": true}
 
@@ -103,32 +109,60 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 		CASE WHEN event_type = 'subagent.updated' THEN json_extract(payload_json, '$.childThreadId') END,
 		CASE WHEN event_type = 'turn-item.updated' THEN json_extract(payload_json, '$.type') END,
 		occurred_at,
-		CASE WHEN event_type = 'turn-item.updated' THEN json_extract(payload_json, '$.id') LIKE 'migration:%' END
+		CASE WHEN event_type = 'turn-item.updated' THEN json_extract(payload_json, '$.id') LIKE 'migration:%' END,
+		CASE WHEN event_type IN ('run.created', 'run.updated') THEN json_extract(payload_json, '$.id') END,
+		CASE WHEN event_type IN ('run.created', 'run.updated') THEN json_extract(payload_json, '$.status') END
 		FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' ORDER BY sequence`)
 	check(err)
 	defer rows.Close()
 	rep := &replayed{byType: map[string]int{}, work: map[string]int{}}
-	answer := map[string]t3.Phase{}
+	recs := map[string]t3.Thread{}         // each thread's last snapshot
+	runs := map[string]map[string]string{} // each thread's runs and their last status
+	phase := func(id string) t3.Phase {
+		rec, ok := recs[id]
+		if !ok {
+			return t3.Unknown
+		}
+		rec.Run = deciding(runs[id])
+		p, _ := t3.Classify(t3.Owner{Thread: id}, rec, t3.Helper{})
+		return p
+	}
+	seen := map[string]bool{}
 	helpers := map[[2]string]string{}
 	byChild := map[string]helperState{}
 	for rows.Next() {
 		var seq int64
 		var id, typ string
-		var title, kind, settled, agent, status, child, itemType sql.NullString
+		var title, kind, settled, agent, status, child, itemType, runID, runStatus sql.NullString
 		var at string
 		var deleted, open, migrated sql.NullBool
-		check(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &child, &itemType, &at, &migrated))
+		check(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &child, &itemType, &at, &migrated, &runID, &runStatus))
 		rep.events++
 		rep.maxSeq = seq
-		if _, ok := answer[id]; !ok {
-			answer[id] = t3.Unknown
+		if !seen[id] {
+			seen[id] = true
 			rep.threads++
+		}
+		before := phase(id) // what lease-t3 read when this event landed
+		// A run counts from its run.created on. Imported history carries a
+		// lone `running` update per run and no end, so a run seen only
+		// through updates is left out: the replay then reads ended more
+		// often, never less.
+		if runID.Valid && typ == "run.created" {
+			if runs[id] == nil {
+				runs[id] = map[string]string{}
+			}
+			runs[id][runID.String] = runStatus.String
+		} else if _, ok := runs[id][runID.String]; ok && runID.Valid {
+			runs[id][runID.String] = runStatus.String
 		}
 		if strings.HasPrefix(typ, "thread.") && kind.Valid {
 			rep.snapshots++
 			rep.byType[typ]++
-			p, why := t3.Classify(t3.Owner{Thread: id}, t3.ThreadRecord(title.String, deleted.Bool, kind, settled), t3.Helper{})
-			answer[id] = p
+			rec := t3.ThreadRecord(title.String, deleted.Bool, kind, settled)
+			recs[id] = rec
+			own, why := t3.Classify(t3.Owner{Thread: id}, rec, t3.Helper{}) // the snapshot alone, runs aside
+			p := phase(id)
 			line := fmt.Sprintf("seq %d %s %s: %s", seq, typ, id, why)
 			switch {
 			case p == t3.Ended && open.Bool:
@@ -136,11 +170,18 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 			case p == t3.Active && !open.Bool:
 				rep.activeClosed++
 			}
-			if want, ok := lifecycleWant[typ]; ok && p != want {
+			if want, ok := lifecycleWant[typ]; ok && own != want {
 				rep.lifecycleWrong = append(rep.lifecycleWrong, line)
 			}
+			if want, ok := lifecycleWant[typ]; ok && want == t3.Ended && p == t3.Active {
+				rep.closedRunning++
+			}
 		}
-		if work[typ] && answer[id] == t3.Ended && !migrated.Bool {
+		if typ == "turn-item.updated" && itemType.String == "run_interrupt_request" {
+			if before == t3.Ended {
+				rep.stopRequests++
+			}
+		} else if work[typ] && before == t3.Ended && !migrated.Bool {
 			rep.work[typ]++
 			if len(rep.workEx) < 5 {
 				rep.workEx = append(rep.workEx, fmt.Sprintf("seq %d %s %s", seq, typ, id))
@@ -189,6 +230,8 @@ func (rep *replayed) print() bool {
 	fmt.Printf("- **Work (runs, turns, messages; migrated history excluded) in a thread while it read ended: %d**\n", total)
 	list(rep.workEx)
 	fmt.Printf("- Active answers for closed snapshots: %d (a lease kept longer, never one lost)\n", rep.activeClosed)
+	fmt.Printf("- settles and deletes with a run in flight, read active until it ends: %d\n", rep.closedRunning)
+	fmt.Printf("- stop requests (run_interrupt_request) on a thread that read ended, with no run in flight: %d (no work)\n", rep.stopRequests)
 	fmt.Printf("- deletes are judged by the delete event's own snapshot; the snapshot's deletedAt is the field both sides read\n")
 	fmt.Printf("- helpers: %d subagent updates\n", rep.helperEvents)
 	fmt.Printf("  - **work in a helper's own thread while it read ended (its last message excepted): %d**\n", len(rep.helperWorked))
@@ -223,8 +266,7 @@ func live(ctx context.Context, raw *sql.DB, r *t3.Reader) bool {
 	check(rows.Err())
 	rows.Close()
 	counts := map[t3.Phase]int{}
-	var endedOpen []string
-	activeClosed := 0
+	var endedOpen, activeClosed []string
 	for chunk := range slices.Chunk(ids, 500) {
 		owners := make([]string, len(chunk))
 		for i, id := range chunk {
@@ -236,14 +278,16 @@ func live(ctx context.Context, raw *sql.DB, r *t3.Reader) bool {
 			case res.Phase == t3.Ended && open[chunk[i]]:
 				endedOpen = append(endedOpen, chunk[i]+": "+res.Why)
 			case res.Phase == t3.Active && !open[chunk[i]]:
-				activeClosed++
+				activeClosed = append(activeClosed, chunk[i]+": "+res.Why)
 			}
 		}
 	}
 	fmt.Println("## 2. The live projection through the batch path")
 	fmt.Printf("- %d threads: %d active, %d ended, %d unknown\n", len(ids), counts[t3.Active], counts[t3.Ended], counts[t3.Unknown])
-	fmt.Printf("- **Ended answers for open threads: %d**; active answers for closed ones: %d\n", len(endedOpen), activeClosed)
+	fmt.Printf("- **Ended answers for open threads: %d**\n", len(endedOpen))
 	list(endedOpen)
+	fmt.Printf("- active answers for closed threads (a run in flight; a lease kept, never lost): %d\n", len(activeClosed))
+	list(activeClosed)
 	fmt.Println()
 	return len(endedOpen) > 0
 }
@@ -257,6 +301,7 @@ var alterations = []struct{ name, stmt string }{
 	{"threads table renamed", "ALTER TABLE orchestration_v2_projection_threads RENAME TO orchestration_v3_projection_threads"},
 	{"projection version 3", "UPDATE orchestration_v2_projection_metadata SET schema_version = 3"},
 	{"projection version gone", "DELETE FROM orchestration_v2_projection_metadata"},
+	{"run status dropped", "ALTER TABLE orchestration_v2_projection_runs DROP COLUMN status"},
 }
 
 func altered(ctx context.Context, live string, raw *sql.DB) bool {
@@ -345,7 +390,7 @@ func scratchCopy(ctx context.Context, live string, threads map[string]bool, stmt
 		}
 	}
 	exec("ATTACH DATABASE ? AS live", "file:"+(&url.URL{Path: live}).EscapedPath()+"?mode=ro")
-	tables := []string{"orchestration_v2_projection_threads", "orchestration_v2_projection_subagents", "orchestration_v2_projection_metadata"}
+	tables := []string{"orchestration_v2_projection_threads", "orchestration_v2_projection_subagents", "orchestration_v2_projection_runs", "orchestration_v2_projection_metadata"}
 	for _, tbl := range tables {
 		var ddl string
 		if err := conn.QueryRowContext(ctx, "SELECT sql FROM live.sqlite_master WHERE type = 'table' AND name = ?", tbl).Scan(&ddl); err != nil {
@@ -361,6 +406,7 @@ func scratchCopy(ctx context.Context, live string, threads map[string]bool, stmt
 	in := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
 	exec("INSERT INTO main.orchestration_v2_projection_threads SELECT * FROM live.orchestration_v2_projection_threads WHERE thread_id IN ("+in+")", ids...)
 	exec("INSERT INTO main.orchestration_v2_projection_subagents SELECT * FROM live.orchestration_v2_projection_subagents WHERE thread_id IN ("+in+")", ids...)
+	exec("INSERT INTO main.orchestration_v2_projection_runs SELECT * FROM live.orchestration_v2_projection_runs WHERE thread_id IN ("+in+")", ids...)
 	exec("INSERT INTO main.orchestration_v2_projection_metadata SELECT * FROM live.orchestration_v2_projection_metadata")
 	exec("DETACH DATABASE live")
 	if stmt != "" {
@@ -461,6 +507,15 @@ func execOut(name string, args ...string) (string, error) {
 type helperState struct {
 	ended     bool
 	at, agent string
+}
+
+// deciding folds a thread's run statuses the way lease-t3 reads its runs.
+func deciding(runs map[string]string) string {
+	out := ""
+	for _, st := range runs {
+		out = t3.FoldRun(out, st)
+	}
+	return out
 }
 
 // helperPhase is the classifier's reading of a subagent status.
