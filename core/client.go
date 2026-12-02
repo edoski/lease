@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -82,7 +83,7 @@ func (r *red) client(in Client) {
 			r.touch(l)
 			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
 		case ProcUp:
-			r.s.Waits[l.ID] = append(r.s.Waits[l.ID], Wait{Req: in.Req, Added: c.Name})
+			r.s.Waits[l.ID] = append(r.s.Waits[l.ID], Wait{Req: in.Req, Added: c.Name, Release: true})
 			r.emit(l, StopAdded{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Name: c.Name, Run: run, Mark: LeaseMark{l.ID, c.Name}, Hook: true, Release: true})
 		case NeedHeld:
 			delete(l.Added, c.Name)
@@ -178,11 +179,7 @@ func (r *red) addedStopped(l *Lease, in AddedStopped) {
 	if !ok {
 		return
 	}
-	released := false
-	for _, w := range r.s.Waits[l.ID] {
-		released = released || w.Added == in.Name && w.Req != 0
-	}
-	if released {
+	if r.releasing(l, in.Name) {
 		delete(l.Added, in.Name)
 	} else {
 		down := ProcDown{Exit: ExitInfo{ByLease: true}}
@@ -214,6 +211,11 @@ func (r *red) addedStopped(l *Lease, in AddedStopped) {
 		r.cleanupNext(l)
 	default:
 	}
+}
+
+// releasing: a client's release of the added proc waits on its stop.
+func (r *red) releasing(l *Lease, name string) bool {
+	return slices.ContainsFunc(r.s.Waits[l.ID], func(w Wait) bool { return w.Added == name && w.Release })
 }
 
 func (r *red) answerAdded(l *Lease, name string, code Code, line string) {

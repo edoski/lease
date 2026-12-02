@@ -369,6 +369,40 @@ func TestADeadSpawnedProcRerunsItsLauncherAndKeepsItsSiblings(t *testing.T) {
 	}
 }
 
+// A released proc's exit is the one its release asked for: when it reaches
+// the core before the release's stop completes, the lease stays ready and its
+// launcher live (found by E3: eve's `restart web` degraded the lease 1 time
+// in 2, and the next get reran the launcher).
+func TestAReleasedProcsExitBeforeItsStopKeepsTheLeaseReady(t *testing.T) {
+	s, l := readyLauncher(t, true)
+	api := ProcHandle{Pid: 500, StartUs: 1}
+	Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
+		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}}}})
+	Reduce(s, AddedUp{ID: l.ID, Name: "api", Run: ProcUp{H: api}})
+
+	effs := Reduce(s, Client{Req: 3, Peer: LeaseMark{l.ID, "up"}, PeerOK: true, Method: ClientRelease{Name: "api"}})
+	if !slices.ContainsFunc(effs, func(e Effect) bool { st, ok := e.(StopAdded); return ok && st.Release }) {
+		t.Fatalf("release emitted %v, want a release's StopAdded", effs)
+	}
+	Reduce(s, Exited{ID: l.ID, Step: "api", H: api, Exit: ExitInfo{Code: 143}})
+	if _, ready := l.State.(Ready); !ready {
+		t.Fatalf("the released proc's exit left the lease %#v, want ready", l.State)
+	}
+	if rel := replyTo(Reduce(s, AddedStopped{ID: l.ID, Name: "api"}), 3); rel == nil || rel.Code != OK {
+		t.Fatalf("release replied %+v", rel)
+	}
+	if _, kept := l.Added["api"]; kept {
+		t.Fatal("the released proc is still added")
+	}
+	effs = drive(t, s, Get{Req: 4, Owner: testOwner, Caller: testOwner, Name: "dev", Ident: "dev", Plan: launcherPlan(true), Key: "k2345"})
+	if slices.ContainsFunc(effs, func(e Effect) bool { _, ok := e.(StartStep); return ok }) {
+		t.Errorf("the get after a release restarted a step: %v", effs)
+	}
+	if rep := replyTo(effs, 4); rep == nil || rep.Code != OK {
+		t.Errorf("the get after a release replied %+v, want OK", rep)
+	}
+}
+
 // A spawn under a name that holds a port or a need is a conflict, as a port
 // under a proc's name is; replacing the entry would leak its claim (found by G1).
 func TestASpawnOverAnotherKindOfNameIsAConflict(t *testing.T) {

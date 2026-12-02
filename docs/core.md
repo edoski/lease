@@ -43,6 +43,7 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 - `lease stop` is refused while anything holds the lease (§8, F12), like `lease rm`.
 - The design's "`Shed{b}`, the epoch moved → `Shed{0}`" needs no code: every epoch move in `Shed` is a use, which resumes the lease, or a hold dropped, which only lowers want.
 - A child of a need is the lease `<parent>.<alias>` of the same owner, held by the parent.
+- The exit of an added proc whose release waits on its stop is the one the release asked for: the lease stays as it is (found by E3: eve's `restart web` degraded the lease 1 time in 2, and the next `get` reran the launcher).
 
 ## Not built here
 

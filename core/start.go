@@ -485,6 +485,10 @@ func (r *red) exited(l *Lease, in Exited) {
 	if a, ok := l.Added[in.Step]; ok {
 		if run, up := a.Run.(ProcUp); up && run.H == in.H {
 			l.Added[in.Step] = Added{Step: a.Step, Run: ProcDown{Last: run.H, Exit: in.Exit}}
+			if r.releasing(l, in.Step) {
+				r.touch(l) // the exit its release asked for, ahead of the stop's answer
+				return
+			}
 			staleLaunchers(l) // a client spawned it; no plan step reads down
 			r.degrade(l, in)
 		}
