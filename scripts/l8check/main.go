@@ -12,6 +12,8 @@
 //   - dropenv: [spawn] drop_env holds for a step, an exec and a client spawn.
 //   - shedport: a shed lease's port refuses at once.
 //   - execkill: a CLI killed mid-exec leaves no process of its call.
+//   - e3: a client's spawn then release of a proc, ten times, leaves the
+//     lease ready; rm of a lease whose only step is a need deletes the child.
 //   - faults: the daemon SIGKILLed at every fault point of a scenario with a
 //     lease run and an exec in flight: leases and calls adopted, no command
 //     killed, nothing left after.
@@ -246,7 +248,7 @@ output = "json"
 stop = [%[1]q, "helper", "stophook", "${dir.home}"]
 
 [recipe.svc]
-summary = "a server whose members call lease-client/1"
+summary = "a server; the e3 leg calls lease-client/1 from an exec in it"
 env = { LEASE_ROOT = %[3]q }
 ports = ["web"]
 

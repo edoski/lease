@@ -300,16 +300,16 @@ func want(s *State, l *Lease) Grade {
 | (none) | `get` with a new (owner, name) | `Starting{0}` | journal the lease, write `plan.json`, make step 0 |
 | `Starting{i}` | step i up | `Starting{i+1}` or `Ready` | at the end: URL check (I8), print exports |
 | `Starting{i}` | step i failed, or not ready within its `ReadyWithin` | `Failed` | stop started steps in reverse (hooks first), keep logs |
-| `Ready` | a step's or added proc's exit, a failed re-probe or URL check | `Degraded` | none; the next use converges |
+| `Ready` | a step's or added proc's exit (not one a client's pending release stopped), a failed re-probe or URL check | `Degraded` | none; the next use converges |
 | `Degraded`, `Failed`, `Shed` | use by owner or holder | `Starting{first not up}` | resume, same folder and claims. A launcher (`Leaves`) that converges reruns over what it left running; only if the rerun fails are its leftovers stopped, hook first, and it runs once more. A launcher with `Converges` false has its `stop` hook run first, then reruns (eve: 8.4 s, data kept, P3). A proc step's leftovers are stopped, hook first, before it restarts |
 | `Starting`, `Ready`, `Degraded`, `Failed` | want ≤ Shed, or `lease stop` | `Shedding{n-1}` | stop added procs; per step in reverse its `stop` hook (the step is journaled down the moment the hook returns), then its procs and objects; remove scratch; release needs |
 | `Shedding{i}` | use by owner or holder | `Shedding{i, Resume}` | none: step i's effect is in flight |
 | `Shedding{i, Resume}` | step i's effect returns | `Starting{first not up}` | remaining shed steps dropped |
 | `Shedding{0}` | done | `Shed{0}`, or `Shed{batch}` if want = Delete | for `Shed{batch}`: journal `ended-seen` |
 | `Shed{0}` | an Ended read, want = Delete | `Shed{batch}` | the same |
-| `Shed{b}` | a fresh Ended read from a batch after `b` that an outside event triggered (§5.3), `Epoch` unchanged | `Deleting{n-1}` | journal and fsync the commit; the (owner, name) pair is free from here (I7) |
+| `Shed{b}` | a fresh Ended read from a batch after `b` that an outside event triggered (§5.3), `Epoch` unchanged | `Deleting{n-1}` | journal and fsync the commit; the (owner, name) pair is free from here (I7); each need's child nothing else holds is deleted with it |
 | `Shed{b}` | any other answer, or the epoch moved | `Shed{0}` | none |
-| any but `Deleting` | `lease rm` by owner, no other holder | `Deleting{n-1}` | stop every step by its stop signal and grace, then `KILL`; no hooks |
+| any but `Deleting` | `lease rm` by owner, no other holder | `Deleting{n-1}` | stop every step by its stop signal and grace, then `KILL`; no hooks; each need's child nothing else holds is deleted with it |
 | `Deleting{i}` | use of its id | `Deleting{i}` | refuse: `gone` (exit 2) |
 | `Deleting{0}` | done | removed | reclaim recorded SysV ids (§5.1); on Linux stop `lease-<key>.slice`, which stays active while empty (P5); free ports and fixed claims; tombstone |
 | `Starting`, `Ready` | a job's `Inputs` hash changed, seen at use, no other call or holder live | `Starting{that job}` | rerun it and every later step. With another user live: serve as is, `WARN=<job> inputs changed; rerun when free` |
