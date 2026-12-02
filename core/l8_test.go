@@ -52,24 +52,6 @@ func TestReattachOfARebuiltExecCall(t *testing.T) {
 	}
 }
 
-// A call's holds survive a crash that kept its record and lost its leases':
-// the call's record, written first, names every lease it uses, so a daemon
-// start holds them again before anything sheds (found by the simulation,
-// seed 7962: an exec's lease shed under its running command).
-func TestACallsHoldsSurviveACrashThatLostThem(t *testing.T) {
-	for _, exec := range []bool{false, true} {
-		_, l := readyLauncher(t, true)
-		call := Call{ID: "42@7", CLI: ProcHandle{Pid: 42, StartUs: 7}, Owner: testOwner, Uses: []LeaseID{l.ID}, Quiet: NoQuiet{}}
-		if exec {
-			call.Exec = l.ID
-		}
-		s, _ := Recover([]Lease{l.Clone()}, []Call{call}, Observed{Alive: map[ProcHandle]bool{}, CLIs: map[CallID]bool{call.ID: true}})
-		if _, held := s.Leases[l.ID].Holds[HeldByCall{call.ID}]; !held {
-			t.Errorf("exec=%v: after a daemon start the call's lease holds %v, want the call's hold", exec, s.Leases[l.ID].Holds)
-		}
-	}
-}
-
 // `get --for` makes the named owner the lease's owner; the caller holds it
 // only for its call, so the owner can stop and rm it once the call ends
 // (§4; found by L10: a logbook lease made --for root could never be removed).
@@ -113,5 +95,39 @@ func TestGetForAnEndedOwnerIsRefused(t *testing.T) {
 	rep := replyTo(Reduce(s, Get{Req: 1, Owner: root, Caller: testOwner, Name: "dev", Ident: "dev", Plan: launcherPlan(true), Key: "k2345"}), 1)
 	if rep == nil || rep.Code != Refused || len(s.Leases) != 0 {
 		t.Errorf("get --for an ended owner replied %+v and made %d leases, want a refusal and none", rep, len(s.Leases))
+	}
+}
+
+// A hold by an owner since read Ended holds nothing: the owner stops and
+// removes its lease (an old --for lease's caller, or a get <id> by an
+// owner that ended).
+func TestAnEndedHolderDoesNotBlockStopOrRm(t *testing.T) {
+	s, l := readyLauncher(t, true)
+	other, _ := ParseOwner("t3:thread/y")
+	drive(t, s, Use{Req: 2, Caller: other, ID: l.ID})
+	if stop := replyTo(Reduce(s, Stop{Req: 3, Caller: testOwner, ID: l.ID}), 3); stop == nil || stop.Code == OK {
+		t.Fatalf("stop while an active owner holds replied %+v, want a refusal", stop)
+	}
+	s.Answers[other] = Answer{Phase: Ended, Known: true, Fresh: true, Batch: 1}
+	if rm := replyTo(Reduce(s, Rm{Req: 4, Caller: testOwner, ID: l.ID}), 4); rm == nil || rm.Code != OK {
+		t.Errorf("rm with an ended holder replied %+v, want OK", rm)
+	}
+}
+
+// A call's holds survive a crash that kept its record and lost its leases':
+// the call's record, written first, names every lease it uses, so a daemon
+// start holds them again before anything sheds (found by the simulation,
+// seed 7962: an exec's lease shed under its running command).
+func TestACallsHoldsSurviveACrashThatLostThem(t *testing.T) {
+	for _, exec := range []bool{false, true} {
+		_, l := readyLauncher(t, true)
+		call := Call{ID: "42@7", CLI: ProcHandle{Pid: 42, StartUs: 7}, Owner: testOwner, Uses: []LeaseID{l.ID}, Quiet: NoQuiet{}}
+		if exec {
+			call.Exec = l.ID
+		}
+		s, _ := Recover([]Lease{l.Clone()}, []Call{call}, Observed{Alive: map[ProcHandle]bool{}, CLIs: map[CallID]bool{call.ID: true}})
+		if _, held := s.Leases[l.ID].Holds[HeldByCall{call.ID}]; !held {
+			t.Errorf("exec=%v: after a daemon start the call's lease holds %v, want the call's hold", exec, s.Leases[l.ID].Holds)
+		}
 	}
 }

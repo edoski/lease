@@ -151,7 +151,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 		}
 		if stop, ok := in.(core.Stop); ok && stop.ID == l.ID && live(prev) && (strings.HasPrefix(now, "shedding") || now == "shed") {
 			o.stopped[l.ID] = true
-			if len(before.holders[l.ID]) > 0 {
+			if o.liveHold(before.holders[l.ID]) {
 				s.violate("I4", "lease stop shed %s while it was held", l.ID)
 			}
 		}
@@ -298,7 +298,7 @@ func (o *oracle) committed(l *core.Lease, in core.Input, prev string, before sna
 	}
 	switch in := in.(type) {
 	case core.Rm:
-		if len(before.holders[l.ID]) > 0 {
+		if o.liveHold(before.holders[l.ID]) {
 			s.violate("I4", "rm deleted %s while it was held", l.ID)
 		}
 		return
@@ -331,6 +331,31 @@ func (o *oracle) committed(l *core.Lease, in core.Input, prev string, before sna
 	default:
 		s.violate("I5", "%s entered Deleting on %T", l.ID, in)
 	}
+}
+
+// liveHold: one of the holders still wants the lease: an owner not read
+// Ended, an open call, a lease not being deleted.
+func (o *oracle) liveHold(hs []core.Holder) bool {
+	st := o.s.st
+	for _, h := range hs {
+		switch h := h.(type) {
+		case core.HeldByOwner:
+			if a := st.Answers[h.URI]; !a.Known || a.Phase != core.Ended {
+				return true
+			}
+		case core.HeldByCall:
+			if st.Calls[h.ID] != nil {
+				return true
+			}
+		case core.HeldByLease:
+			if d := st.Leases[h.ID]; d != nil {
+				if _, del := d.State.(core.Deleting); !del {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // goesWithItsParent: l is held by nothing now, and before this input only

@@ -45,6 +45,7 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 - A child of a need is the lease `<parent>.<alias>` of the same owner, held by the parent. The parent's delete commit deletes it when nothing else holds it, for a need step as for a client's need (found by E3: test-db's child stayed ready 39 minutes after its parent's `rm`).
 - A client-spawned proc found dead at a daemon start marks the launchers stale, as its exit does, so the next use reruns them and they spawn it again (found by E3's review: the get answered ready without it).
 - A daemon start holds every lease an open call's record uses: a crash may keep the call's record, written first, and lose the lease's hold, and the lease would shed under the call's command (found by the simulation, seed 7962).
+- `stop` and `rm` are refused only while a holder still wants the lease: a hold by an owner read Ended, or by a call or lease that is gone, holds nothing.
 - The exit of an added proc whose release waits on its stop is the one the release asked for: the lease stays as it is (found by E3: eve's `restart web` degraded the lease 1 time in 2, and the next `get` reran the launcher).
 
 ## Not built here

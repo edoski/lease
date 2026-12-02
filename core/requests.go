@@ -136,6 +136,17 @@ func (r *red) hold(l *Lease, h Holder) {
 	}
 }
 
+// held: something other than its owner still wants l. A hold by an owner
+// read Ended, or by a call or lease that is gone, holds nothing.
+func held(s *State, l *Lease) bool {
+	for h := range l.Holds {
+		if gradeOfHolder(s, h) > GradeDelete {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *red) unhold(l *Lease, h Holder) {
 	if _, ok := l.Holds[h]; ok {
 		delete(l.Holds, h)
@@ -244,7 +255,7 @@ func (r *red) stop(in Stop) {
 		r.refuse(in.Req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
 		return
 	}
-	if len(l.Holds) > 0 { // guard:I4
+	if held(r.s, l) { // guard:I4
 		r.refuse(in.Req, l.ID, Refused, "refused: %s is held", l.ID)
 		return
 	}
@@ -262,7 +273,7 @@ func (r *red) rm(in Rm) {
 		r.refuse(in.Req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
 		return
 	}
-	if len(l.Holds) > 0 { // guard:I4
+	if held(r.s, l) { // guard:I4
 		r.refuse(in.Req, l.ID, Refused, "refused: %s is held", l.ID)
 		return
 	}
