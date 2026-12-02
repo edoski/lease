@@ -69,3 +69,49 @@ func TestACallsHoldsSurviveACrashThatLostThem(t *testing.T) {
 		}
 	}
 }
+
+// `get --for` makes the named owner the lease's owner; the caller holds it
+// only for its call, so the owner can stop and rm it once the call ends
+// (§4; found by L10: a logbook lease made --for root could never be removed).
+func TestGetForLeavesTheOwnerFreeToStopAndRemove(t *testing.T) {
+	root, _ := ParseOwner("t3:thread/root")
+	for _, inCall := range []bool{false, true} {
+		s := NewState()
+		var call CallID
+		if inCall {
+			call = "42@7"
+			drive(t, s, Open{Req: 1, Call: Call{ID: call, CLI: ProcHandle{Pid: 42, StartUs: 7}, Owner: testOwner, Quiet: NoQuiet{}}})
+		}
+		rep := replyTo(drive(t, s, Get{Req: 2, Owner: root, Caller: testOwner, Call: call, Name: "dev", Ident: "dev", Plan: launcherPlan(true), Key: "k2345"}), 2)
+		if rep == nil || rep.Code != OK {
+			t.Fatalf("inCall=%v: get --for replied %+v", inCall, rep)
+		}
+		l := s.Leases[rep.Lease]
+		if l.Owner != root {
+			t.Fatalf("inCall=%v: get --for made a lease owned by %s, want %s", inCall, l.Owner, root)
+		}
+		if inCall {
+			if stop := replyTo(Reduce(s, Stop{Req: 3, Caller: root, ID: l.ID}), 3); stop == nil || stop.Code == OK {
+				t.Errorf("stop during the caller's call replied %+v, want a refusal", stop)
+			}
+			drive(t, s, End{Call: call})
+		}
+		if stop := replyTo(drive(t, s, Stop{Req: 4, Caller: root, ID: l.ID}), 4); stop == nil || stop.Code != OK {
+			t.Errorf("inCall=%v: the owner's stop replied %+v, want OK (holds %v)", inCall, stop, l.Holds)
+		}
+		if rm := replyTo(Reduce(s, Rm{Req: 5, Caller: root, ID: l.ID}), 5); rm == nil || rm.Code != OK {
+			t.Errorf("inCall=%v: the owner's rm replied %+v, want OK (holds %v)", inCall, rm, l.Holds)
+		}
+	}
+}
+
+// A --for get for an owner read Ended is refused: its lease would only shed.
+func TestGetForAnEndedOwnerIsRefused(t *testing.T) {
+	root, _ := ParseOwner("t3:thread/root")
+	s := NewState()
+	s.Answers[root] = Answer{Phase: Ended, Known: true, Fresh: true, Batch: 1}
+	rep := replyTo(Reduce(s, Get{Req: 1, Owner: root, Caller: testOwner, Name: "dev", Ident: "dev", Plan: launcherPlan(true), Key: "k2345"}), 1)
+	if rep == nil || rep.Code != Refused || len(s.Leases) != 0 {
+		t.Errorf("get --for an ended owner replied %+v and made %d leases, want a refusal and none", rep, len(s.Leases))
+	}
+}

@@ -384,7 +384,7 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 			s.use(l.ID, owner, c.id, body)
 			return
 		}
-		s.get(core.CallOwner(c.id), owner, c.id, names[s.rng.IntN(len(names))], body)
+		s.get(core.CallOwner(c.id), core.CallOwner(c.id), c.id, names[s.rng.IntN(len(names))], body) // a run's own lease, as the daemon asks it
 	})
 }
 
@@ -441,7 +441,11 @@ func (s *Sim) act() {
 	case r < 24:
 		if o, ok := s.pickOwner(true); ok {
 			names := s.recipeNames()
-			s.get(o, o, "", names[s.rng.IntN(len(names))], nil)
+			owner := o
+			if f, ok := s.pickOwner(s.rng.IntN(4) != 0); ok && s.rng.IntN(5) == 0 {
+				owner = f // --for: the lease is f's, asked by o
+			}
+			s.get(owner, o, "", names[s.rng.IntN(len(names))], nil)
 		}
 	case r < 31:
 		if l := s.pickLease(); l != nil {

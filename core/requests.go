@@ -83,6 +83,10 @@ func (r *red) get(in Get) {
 		r.refuse(in.Req, "", Refused, "refused: call %s is not open", in.Call)
 		return
 	}
+	if in.Owner != in.Caller && !in.Caller.IsZero() && phaseOf(s, in.Owner) == Ended {
+		r.refuse(in.Req, "", Refused, "refused: --for %s, which has ended; next: lease get without --for", in.Owner)
+		return
+	}
 	l := r.byName(in.Owner, in.Name)
 	if l == nil {
 		if l = r.create(in.Req, in.Owner, in.Name, in.Ident, in.Plan, in.Asked, in.Key); l == nil {
@@ -92,9 +96,8 @@ func (r *red) get(in Get) {
 		r.refuse(in.Req, l.ID, Refused, "conflict: %s was made with %q", l.ID, l.Ident)
 		return
 	}
-	if !in.Caller.IsZero() && in.Caller != l.Owner {
-		r.hold(l, HeldByOwner{in.Caller})
-	}
+	// A get holds the lease only for its call; past it, the owner alone
+	// keeps it, so the owner --for named can stop and remove it (§4).
 	if in.Call != "" {
 		r.holdByCall(l, in.Call)
 	}

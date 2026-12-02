@@ -143,7 +143,7 @@ func TestReleaseOfANeed(t *testing.T) {
 		c := s.Leases[rep.Lease]
 		if shared {
 			other, _ := ParseOwner("t3:thread/y")
-			drive(t, s, Get{Req: 3, Owner: testOwner, Caller: other, Name: "dev.db", Ident: c.Ident, Plan: pgPlan(), Key: "kzzzz"})
+			drive(t, s, Use{Req: 3, Caller: other, ID: c.ID})
 		}
 		rel := replyTo(drive(t, s, Client{Req: 4, Peer: LeaseMark{l.ID, "up"}, PeerOK: true, Method: ClientRelease{Name: "db"}}), 4)
 		if rel == nil || rel.Code != OK {
@@ -184,7 +184,7 @@ func TestDeletingAParentDeletesItsNeeds(t *testing.T) {
 			c := s.Leases[child]
 			if shared {
 				other, _ := ParseOwner("t3:thread/y")
-				drive(t, s, Get{Req: 3, Owner: testOwner, Caller: other, Name: c.Name, Ident: c.Ident, Plan: pgPlan(), Key: "kzzzz"})
+				drive(t, s, Use{Req: 3, Caller: other, ID: c.ID})
 			}
 			if rm := replyTo(Reduce(s, Rm{Req: 4, Caller: testOwner, ID: parent.ID}), 4); rm == nil || rm.Code != OK {
 				t.Fatalf("rm replied %+v", rm)
