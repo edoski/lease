@@ -43,6 +43,7 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 - `lease stop` is refused while anything holds the lease (§8, F12), like `lease rm`.
 - The design's "`Shed{b}`, the epoch moved → `Shed{0}`" needs no code: every epoch move in `Shed` is a use, which resumes the lease, or a hold dropped, which only lowers want.
 - A child of a need is the lease `<parent>.<alias>` of the same owner, held by the parent. The parent's delete commit deletes it when nothing else holds it, for a need step as for a client's need (found by E3: test-db's child stayed ready 39 minutes after its parent's `rm`).
+- A client-spawned proc found dead at a daemon start marks the launchers stale, as its exit does, so the next use reruns them and they spawn it again (found by E3's review: the get answered ready without it).
 - The exit of an added proc whose release waits on its stop is the one the release asked for: the lease stays as it is (found by E3: eve's `restart web` degraded the lease 1 time in 2, and the next `get` reran the launcher).
 
 ## Not built here

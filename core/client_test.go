@@ -446,3 +446,20 @@ func TestASpawnOverAnotherKindOfNameIsAConflict(t *testing.T) {
 		t.Errorf("port %d is no longer claimed by %s", port.Ports[0], l.ID)
 	}
 }
+
+// A client-spawned proc found dead at a daemon start marks its launcher
+// stale, as its exit does at run time, so the next get reruns the launcher,
+// which spawns it again, rather than serve a ready lease without it.
+func TestASpawnedProcDeadAtRecoverRerunsItsLauncher(t *testing.T) {
+	s, l := readyLauncher(t, true)
+	api := ProcHandle{Pid: 500, StartUs: 1}
+	Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
+		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}}}})
+	Reduce(s, AddedUp{ID: l.ID, Name: "api", Run: ProcUp{H: api}})
+
+	s, _ = Recover([]Lease{l.Clone()}, nil, Observed{Alive: map[ProcHandle]bool{}})
+	effs := drive(t, s, Get{Req: 3, Owner: testOwner, Caller: testOwner, Name: "dev", Ident: "dev", Plan: launcherPlan(true), Key: "k2345"})
+	if !slices.ContainsFunc(effs, func(e Effect) bool { st, ok := e.(StartStep); return ok && st.Step.StepName() == "up" }) {
+		t.Errorf("the get after a daemon start found api dead and did not rerun the launcher: %v", effs)
+	}
+}

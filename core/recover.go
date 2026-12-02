@@ -55,6 +55,7 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 			case ProcUp:
 				if !obs.Alive[run.H] {
 					l.Added[name] = Added{Step: l.Added[name].Step, Run: ProcDown{Last: run.H}}
+					staleLaunchers(&l) // as at its exit: the launcher's rerun spawns it again
 					r.degrade(&l, Exited{Step: name, H: run.H})
 				}
 			default:
