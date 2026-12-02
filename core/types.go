@@ -505,10 +505,11 @@ type Claim struct {
 
 // Wait is a request waiting on a lease: a get until ready, or a call's open.
 type Wait struct {
-	Req   ReqID
-	Call  CallID // set for an exec's open
-	Added string // set for a client's spawn
-	Warn  string // printed with the reply
+	Req     ReqID
+	Call    CallID // set for an exec's open
+	Added   string // set for a client's spawn or release
+	Release bool   // a release of a running proc, answered by its stop
+	Warn    string // printed with the reply
 }
 
 type State struct {

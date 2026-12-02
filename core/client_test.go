@@ -143,7 +143,7 @@ func TestReleaseOfANeed(t *testing.T) {
 		c := s.Leases[rep.Lease]
 		if shared {
 			other, _ := ParseOwner("t3:thread/y")
-			drive(t, s, Get{Req: 3, Owner: testOwner, Caller: other, Name: "dev.db", Ident: c.Ident, Plan: pgPlan(), Key: "kzzzz"})
+			drive(t, s, Use{Req: 3, Caller: other, ID: c.ID})
 		}
 		rel := replyTo(drive(t, s, Client{Req: 4, Peer: LeaseMark{l.ID, "up"}, PeerOK: true, Method: ClientRelease{Name: "db"}}), 4)
 		if rel == nil || rel.Code != OK {
@@ -161,18 +161,41 @@ func TestReleaseOfANeed(t *testing.T) {
 	}
 }
 
-// Deleting a lease deletes the children its client needed, since they live
-// only for it.
+// Deleting a lease deletes the children its client needed and its need
+// steps made, since they live only for it; a child someone else holds stays
+// (found by E3: test-db's child stayed ready 39 minutes after its parent's rm).
 func TestDeletingAParentDeletesItsNeeds(t *testing.T) {
-	s, l := readyLauncher(t, true)
-	lowerings := 0
-	rep := replyTo(driveLowering(t, s, need(l, 2, pgNeed(`{}`)), lowerPG(&lowerings)), 2)
-	c := s.Leases[rep.Lease]
-	if rm := replyTo(Reduce(s, Rm{Req: 3, Caller: testOwner, ID: l.ID}), 3); rm == nil || rm.Code != OK {
-		t.Fatalf("rm replied %+v", rm)
-	}
-	if !isDeleting(c) {
-		t.Fatalf("the parent is deleted and its child is %#v", c.State)
+	needStep := FrozenPlan{Root: "/l", PATH: "/usr/bin", Steps: []Step{pgNeed(`{}`)}}
+	for _, step := range []bool{false, true} {
+		for _, shared := range []bool{false, true} {
+			s, l := readyLauncher(t, true)
+			lowerings := 0
+			parent, child := l, LeaseID("")
+			if step {
+				rep := replyTo(driveLowering(t, s, Get{Req: 2, Owner: testOwner, Caller: testOwner, Name: "test-db", Ident: "test-db", Plan: needStep, Key: "k3456"}, lowerPG(&lowerings)), 2)
+				if rep == nil || rep.Code != OK {
+					t.Fatalf("get of a need step replied %+v", rep)
+				}
+				parent = s.Leases[rep.Lease]
+				child = parent.Runs[0].(NeedHeld).ID
+			} else {
+				child = replyTo(driveLowering(t, s, need(l, 2, pgNeed(`{}`)), lowerPG(&lowerings)), 2).Lease
+			}
+			c := s.Leases[child]
+			if shared {
+				other, _ := ParseOwner("t3:thread/y")
+				drive(t, s, Use{Req: 3, Caller: other, ID: c.ID})
+			}
+			if rm := replyTo(Reduce(s, Rm{Req: 4, Caller: testOwner, ID: parent.ID}), 4); rm == nil || rm.Code != OK {
+				t.Fatalf("rm replied %+v", rm)
+			}
+			if _, held := c.Holds[HeldByLease{parent.ID}]; held {
+				t.Errorf("step=%v shared=%v: the child is still held by its deleted parent", step, shared)
+			}
+			if isDeleting(c) == shared {
+				t.Errorf("step=%v shared=%v: the parent is deleted and its child is %#v", step, shared, c.State)
+			}
+		}
 	}
 }
 
@@ -369,6 +392,40 @@ func TestADeadSpawnedProcRerunsItsLauncherAndKeepsItsSiblings(t *testing.T) {
 	}
 }
 
+// A released proc's exit is the one its release asked for: when it reaches
+// the core before the release's stop completes, the lease stays ready and its
+// launcher live (found by E3: eve's `restart web` degraded the lease 1 time
+// in 2, and the next get reran the launcher).
+func TestAReleasedProcsExitBeforeItsStopKeepsTheLeaseReady(t *testing.T) {
+	s, l := readyLauncher(t, true)
+	api := ProcHandle{Pid: 500, StartUs: 1}
+	Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
+		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}}}})
+	Reduce(s, AddedUp{ID: l.ID, Name: "api", Run: ProcUp{H: api}})
+
+	effs := Reduce(s, Client{Req: 3, Peer: LeaseMark{l.ID, "up"}, PeerOK: true, Method: ClientRelease{Name: "api"}})
+	if !slices.ContainsFunc(effs, func(e Effect) bool { st, ok := e.(StopAdded); return ok && st.Release }) {
+		t.Fatalf("release emitted %v, want a release's StopAdded", effs)
+	}
+	Reduce(s, Exited{ID: l.ID, Step: "api", H: api, Exit: ExitInfo{Code: 143}})
+	if _, ready := l.State.(Ready); !ready {
+		t.Fatalf("the released proc's exit left the lease %#v, want ready", l.State)
+	}
+	if rel := replyTo(Reduce(s, AddedStopped{ID: l.ID, Name: "api"}), 3); rel == nil || rel.Code != OK {
+		t.Fatalf("release replied %+v", rel)
+	}
+	if _, kept := l.Added["api"]; kept {
+		t.Fatal("the released proc is still added")
+	}
+	effs = drive(t, s, Get{Req: 4, Owner: testOwner, Caller: testOwner, Name: "dev", Ident: "dev", Plan: launcherPlan(true), Key: "k2345"})
+	if slices.ContainsFunc(effs, func(e Effect) bool { _, ok := e.(StartStep); return ok }) {
+		t.Errorf("the get after a release restarted a step: %v", effs)
+	}
+	if rep := replyTo(effs, 4); rep == nil || rep.Code != OK {
+		t.Errorf("the get after a release replied %+v, want OK", rep)
+	}
+}
+
 // A spawn under a name that holds a port or a need is a conflict, as a port
 // under a proc's name is; replacing the entry would leak its claim (found by G1).
 func TestASpawnOverAnotherKindOfNameIsAConflict(t *testing.T) {
@@ -387,5 +444,22 @@ func TestASpawnOverAnotherKindOfNameIsAConflict(t *testing.T) {
 	}
 	if s.Ports[port.Ports[0]].Lease != l.ID {
 		t.Errorf("port %d is no longer claimed by %s", port.Ports[0], l.ID)
+	}
+}
+
+// A client-spawned proc found dead at a daemon start marks its launcher
+// stale, as its exit does at run time, so the next get reruns the launcher,
+// which spawns it again, rather than serve a ready lease without it.
+func TestASpawnedProcDeadAtRecoverRerunsItsLauncher(t *testing.T) {
+	s, l := readyLauncher(t, true)
+	api := ProcHandle{Pid: 500, StartUs: 1}
+	Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
+		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}}}})
+	Reduce(s, AddedUp{ID: l.ID, Name: "api", Run: ProcUp{H: api}})
+
+	s, _ = Recover([]Lease{l.Clone()}, nil, Observed{Alive: map[ProcHandle]bool{}})
+	effs := drive(t, s, Get{Req: 3, Owner: testOwner, Caller: testOwner, Name: "dev", Ident: "dev", Plan: launcherPlan(true), Key: "k2345"})
+	if !slices.ContainsFunc(effs, func(e Effect) bool { st, ok := e.(StartStep); return ok && st.Step.StepName() == "up" }) {
+		t.Errorf("the get after a daemon start found api dead and did not rerun the launcher: %v", effs)
 	}
 }

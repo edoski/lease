@@ -83,6 +83,10 @@ func (r *red) get(in Get) {
 		r.refuse(in.Req, "", Refused, "refused: call %s is not open", in.Call)
 		return
 	}
+	if in.Owner != in.Caller && !in.Caller.IsZero() && phaseOf(s, in.Owner) == Ended {
+		r.refuse(in.Req, "", Refused, "refused: --for %s, which has ended; next: lease get without --for", in.Owner)
+		return
+	}
 	l := r.byName(in.Owner, in.Name)
 	if l == nil {
 		if l = r.create(in.Req, in.Owner, in.Name, in.Ident, in.Plan, in.Asked, in.Key); l == nil {
@@ -92,9 +96,8 @@ func (r *red) get(in Get) {
 		r.refuse(in.Req, l.ID, Refused, "conflict: %s was made with %q", l.ID, l.Ident)
 		return
 	}
-	if !in.Caller.IsZero() && in.Caller != l.Owner {
-		r.hold(l, HeldByOwner{in.Caller})
-	}
+	// A get holds the lease only for its call; past it, the owner alone
+	// keeps it, so the owner --for named can stop and remove it (§4).
 	if in.Call != "" {
 		r.holdByCall(l, in.Call)
 	}
@@ -131,6 +134,17 @@ func (r *red) hold(l *Lease, h Holder) {
 		l.Holds[h] = struct{}{}
 		r.bump(l)
 	}
+}
+
+// held: something other than its owner still wants l. A hold by an owner
+// read Ended, or by a call or lease that is gone, holds nothing.
+func held(s *State, l *Lease) bool {
+	for h := range l.Holds {
+		if gradeOfHolder(s, h) > GradeDelete {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *red) unhold(l *Lease, h Holder) {
@@ -241,7 +255,7 @@ func (r *red) stop(in Stop) {
 		r.refuse(in.Req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
 		return
 	}
-	if len(l.Holds) > 0 { // guard:I4
+	if held(r.s, l) { // guard:I4
 		r.refuse(in.Req, l.ID, Refused, "refused: %s is held", l.ID)
 		return
 	}
@@ -259,7 +273,7 @@ func (r *red) rm(in Rm) {
 		r.refuse(in.Req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
 		return
 	}
-	if len(l.Holds) > 0 { // guard:I4
+	if held(r.s, l) { // guard:I4
 		r.refuse(in.Req, l.ID, Refused, "refused: %s is held", l.ID)
 		return
 	}

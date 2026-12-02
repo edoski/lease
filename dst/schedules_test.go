@@ -56,7 +56,7 @@ func TestFsyncsPerVerb(t *testing.T) {
 	want := map[string]int{
 		"get, new lease": 0, "get, ready": 0, "get <id> by another owner, ready": 0,
 		"exec, whole call": 0, "run <id>, whole call": 0, "get, new lease with a container": 1,
-		"stop (shed)": 4, "get, resume from shed": 2, "rm": 7, "owner settles: shed, then delete on the confirm": 6,
+		"stop (shed)": 4, "get, resume from shed": 2, "rm": 7, "owner settles: shed, then delete on the confirm": 5,
 	}
 	for _, c := range counts {
 		t.Logf("%-48s %d fsyncs (reply code %d)", c.Verb, c.Fsyncs, c.Reply)

@@ -55,9 +55,19 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 			case ProcUp:
 				if !obs.Alive[run.H] {
 					l.Added[name] = Added{Step: l.Added[name].Step, Run: ProcDown{Last: run.H}}
+					staleLaunchers(&l) // as at its exit: the launcher's rerun spawns it again
 					r.degrade(&l, Exited{Step: name, H: run.H})
 				}
 			default:
+			}
+		}
+	}
+	// A call's record is written before its leases' in one append, so a
+	// crash may keep the uses it names and lose the holds they made.
+	for _, id := range sortedCalls(s) {
+		for _, u := range s.Calls[id].Uses {
+			if l := s.Leases[u]; l != nil && !isDeleting(l) {
+				l.Holds[HeldByCall{id}] = struct{}{}
 			}
 		}
 	}

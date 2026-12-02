@@ -52,7 +52,7 @@ fsyncs per verb, over the real executor and the race recipe (`TestFsyncsPerVerb`
 | `stop`, the shed | 4 |
 | `get`, resume from shed (two procs restart over their stopped runs) | 2 |
 | `rm` | 7 |
-| the owner settles: shed, then delete at the confirm | 6 |
+| the owner settles: shed, then delete at the confirm (a need's child goes with its parent) | 5 |
 
 Journal append plus fsync, measured (benchmark-checklist applied: limiter is the device flush, load recorded, three runs each):
 
