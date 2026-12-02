@@ -161,18 +161,41 @@ func TestReleaseOfANeed(t *testing.T) {
 	}
 }
 
-// Deleting a lease deletes the children its client needed, since they live
-// only for it.
+// Deleting a lease deletes the children its client needed and its need
+// steps made, since they live only for it; a child someone else holds stays
+// (found by E3: test-db's child stayed ready 39 minutes after its parent's rm).
 func TestDeletingAParentDeletesItsNeeds(t *testing.T) {
-	s, l := readyLauncher(t, true)
-	lowerings := 0
-	rep := replyTo(driveLowering(t, s, need(l, 2, pgNeed(`{}`)), lowerPG(&lowerings)), 2)
-	c := s.Leases[rep.Lease]
-	if rm := replyTo(Reduce(s, Rm{Req: 3, Caller: testOwner, ID: l.ID}), 3); rm == nil || rm.Code != OK {
-		t.Fatalf("rm replied %+v", rm)
-	}
-	if !isDeleting(c) {
-		t.Fatalf("the parent is deleted and its child is %#v", c.State)
+	needStep := FrozenPlan{Root: "/l", PATH: "/usr/bin", Steps: []Step{pgNeed(`{}`)}}
+	for _, step := range []bool{false, true} {
+		for _, shared := range []bool{false, true} {
+			s, l := readyLauncher(t, true)
+			lowerings := 0
+			parent, child := l, LeaseID("")
+			if step {
+				rep := replyTo(driveLowering(t, s, Get{Req: 2, Owner: testOwner, Caller: testOwner, Name: "test-db", Ident: "test-db", Plan: needStep, Key: "k3456"}, lowerPG(&lowerings)), 2)
+				if rep == nil || rep.Code != OK {
+					t.Fatalf("get of a need step replied %+v", rep)
+				}
+				parent = s.Leases[rep.Lease]
+				child = parent.Runs[0].(NeedHeld).ID
+			} else {
+				child = replyTo(driveLowering(t, s, need(l, 2, pgNeed(`{}`)), lowerPG(&lowerings)), 2).Lease
+			}
+			c := s.Leases[child]
+			if shared {
+				other, _ := ParseOwner("t3:thread/y")
+				drive(t, s, Get{Req: 3, Owner: testOwner, Caller: other, Name: c.Name, Ident: c.Ident, Plan: pgPlan(), Key: "kzzzz"})
+			}
+			if rm := replyTo(Reduce(s, Rm{Req: 4, Caller: testOwner, ID: parent.ID}), 4); rm == nil || rm.Code != OK {
+				t.Fatalf("rm replied %+v", rm)
+			}
+			if _, held := c.Holds[HeldByLease{parent.ID}]; held {
+				t.Errorf("step=%v shared=%v: the child is still held by its deleted parent", step, shared)
+			}
+			if isDeleting(c) == shared {
+				t.Errorf("step=%v shared=%v: the parent is deleted and its child is %#v", step, shared, c.State)
+			}
+		}
 	}
 }
 

@@ -260,17 +260,25 @@ func (r *red) dropped(e Effect) {
 
 // commitDelete is the only way into Deleting (I5): a confirmed second Ended
 // read, or `lease rm`. The (owner, name) pair is free from here (I7).
+// Its children, from need steps and a client's needs, go with it unless
+// something else holds them.
 func (r *red) commitDelete(l *Lease) {
+	r.set(l, Deleting{Next: len(l.Plan.Steps) - 1})
+	r.commit[l.ID] = true
+	r.answerWaits(l, Refused, fmt.Sprintf("gone: %s is being deleted", l.ID))
+	r.failDependents(l)
+	for j, run := range l.Runs {
+		if h, ok := run.(NeedHeld); ok {
+			l.Runs[j] = NotYet{}
+			r.dropNeed(l, h.ID)
+		}
+	}
 	for _, name := range sortedAdded(l) {
 		if h, ok := l.Added[name].Run.(NeedHeld); ok {
 			delete(l.Added, name)
 			r.dropNeed(l, h.ID)
 		}
 	}
-	r.set(l, Deleting{Next: len(l.Plan.Steps) - 1})
-	r.commit[l.ID] = true
-	r.answerWaits(l, Refused, fmt.Sprintf("gone: %s is being deleted", l.ID))
-	r.failDependents(l)
 	r.deleteNext(l, len(l.Plan.Steps)-1)
 }
 
@@ -278,13 +286,7 @@ func (r *red) deleteNext(l *Lease, k int) {
 	for j := k; j >= 0; j-- {
 		switch st := l.Plan.Steps[j].(type) {
 		case Need:
-			if h, ok := l.Runs[j].(NeedHeld); ok {
-				if c := r.s.Leases[h.ID]; c != nil {
-					r.unhold(c, HeldByLease{l.ID})
-				}
-				l.Runs[j] = NotYet{}
-			}
-			continue
+			continue // its child went at the commit
 		case Port:
 			continue // claims free when the delete ends
 		case Template:

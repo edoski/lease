@@ -326,7 +326,7 @@ func (r *red) addedLowered(l *Lease, in Lowered) {
 	r.use(c, Wait{Req: in.Req}, nil, OwnerURI{}, "")
 }
 
-// dropNeed lets go of a child a client added: its hold goes, and with no
+// dropNeed lets go of a child l made: its hold goes, and with no
 // other holder it is deleted, since it lives only for what added it.
 func (r *red) dropNeed(l *Lease, id LeaseID) {
 	c := r.s.Leases[id]

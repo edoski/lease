@@ -46,16 +46,18 @@ func newOracle(s *Sim) *oracle {
 }
 
 type snap struct {
-	kinds map[core.LeaseID]string
-	holds map[core.LeaseID]int
-	shed  map[core.LeaseID]uint64
+	kinds   map[core.LeaseID]string
+	holders map[core.LeaseID][]core.Holder
+	shed    map[core.LeaseID]uint64
 }
 
 func (o *oracle) snapshot() snap {
-	sn := snap{kinds: map[core.LeaseID]string{}, holds: map[core.LeaseID]int{}, shed: map[core.LeaseID]uint64{}}
+	sn := snap{kinds: map[core.LeaseID]string{}, holders: map[core.LeaseID][]core.Holder{}, shed: map[core.LeaseID]uint64{}}
 	for _, l := range sortedLeases(o.s.st) {
 		sn.kinds[l.ID] = kindOf(l.State)
-		sn.holds[l.ID] = len(l.Holds)
+		for h := range l.Holds {
+			sn.holders[l.ID] = append(sn.holders[l.ID], h)
+		}
 		if st, ok := l.State.(core.Shed); ok {
 			sn.shed[l.ID] = st.EndedSeen
 		}
@@ -129,6 +131,12 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 			}
 		}
 	}
+	commits := map[core.LeaseID]bool{} // the delete commits of this input
+	for _, l := range sortedLeases(st) {
+		if prev, existed := before.kinds[l.ID]; existed && !strings.HasPrefix(prev, "deleting") && strings.HasPrefix(kindOf(l.State), "deleting") {
+			commits[l.ID] = true
+		}
+	}
 	for _, l := range sortedLeases(st) {
 		prev, existed := before.kinds[l.ID]
 		now := kindOf(l.State)
@@ -143,7 +151,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 		}
 		if stop, ok := in.(core.Stop); ok && stop.ID == l.ID && live(prev) && (strings.HasPrefix(now, "shedding") || now == "shed") {
 			o.stopped[l.ID] = true
-			if before.holds[l.ID] > 0 {
+			if len(before.holders[l.ID]) > 0 {
 				s.violate("I4", "lease stop shed %s while it was held", l.ID)
 			}
 		}
@@ -160,7 +168,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 			s.violate("I4", "%s shed (%s→%s) while wanted: core want %d, owner %s %v, holds %s", l.ID, prev, now, core.Want(st, l), l.Owner, st.Answers[l.Owner], o.holds(l))
 		}
 		if strings.HasPrefix(now, "deleting") && !strings.HasPrefix(prev, "deleting") && existed {
-			o.committed(l, in, prev, before)
+			o.committed(l, in, prev, before, commits)
 		}
 	}
 	for id := range before.kinds {
@@ -280,13 +288,17 @@ func (o *oracle) created(l *core.Lease, in core.Input) {
 	}
 }
 
-// committed checks a delete commit (I4 for rm, I5 for an owner's end).
-func (o *oracle) committed(l *core.Lease, in core.Input, prev string, before snap) {
+// committed checks a delete commit (I4 for rm, I5 for an owner's end), or
+// a need's child going with the lease that made it.
+func (o *oracle) committed(l *core.Lease, in core.Input, prev string, before snap, commits map[core.LeaseID]bool) {
 	s := o.s
 	o.deleting[l.ID] = true
+	if goesWithItsParent(l, before, commits) {
+		return
+	}
 	switch in := in.(type) {
 	case core.Rm:
-		if before.holds[l.ID] > 0 {
+		if len(before.holders[l.ID]) > 0 {
 			s.violate("I4", "rm deleted %s while it was held", l.ID)
 		}
 		return
@@ -319,6 +331,20 @@ func (o *oracle) committed(l *core.Lease, in core.Input, prev string, before sna
 	default:
 		s.violate("I5", "%s entered Deleting on %T", l.ID, in)
 	}
+}
+
+// goesWithItsParent: l is held by nothing now, and before this input only
+// leases held it, each of which committed its own delete in this input.
+func goesWithItsParent(l *core.Lease, before snap, commits map[core.LeaseID]bool) bool {
+	if len(l.Holds) > 0 || len(before.holders[l.ID]) == 0 {
+		return false
+	}
+	for _, h := range before.holders[l.ID] {
+		if p, ok := h.(core.HeldByLease); !ok || !commits[p.ID] {
+			return false
+		}
+	}
+	return true
 }
 
 // unique checks I7: one claim per port, one live lease per (owner, name).
