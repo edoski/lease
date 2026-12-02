@@ -91,15 +91,9 @@ func (s *Sim) exec(it item) {
 	case core.StopAdded:
 		s.o.onDisk(it, "an added proc's stop")
 		s.at(s.dur(1, 30), true, func() {
-			if up, ok := e.Run.(core.ProcUp); ok {
-				var ps []*wproc
-				for _, p := range s.w.members(e.ID, e.Name) {
-					if up.H.Same(s.w.handle(p)) || p.step == e.Name {
-						ps = append(ps, p)
-					}
-				}
-				s.w.kill(ps, "stop")
-			}
+			// by mark, as the daemon stops it, so it also covers a proc whose
+			// start a crash cut off and a restart adopted down
+			s.w.kill(s.w.members(e.ID, e.Name), "stop")
 			it.done(core.AddedStopped{ID: e.ID, Name: e.Name})
 		})
 	case core.StartExec:
