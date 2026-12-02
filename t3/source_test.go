@@ -30,8 +30,39 @@ func TestSourceAnswersFresh(t *testing.T) {
 	}
 }
 
+// readChanged reads the next changed hint off the source's pipe.
+func readChanged(r *bufio.Reader) <-chan []string {
+	got := make(chan []string, 1)
+	go func() {
+		var n struct {
+			Method string
+			Params owner.ChangedParams
+		}
+		line, _ := r.ReadBytes('\n')
+		json.Unmarshal(line, &n)
+		if n.Method == "changed" {
+			got <- n.Params.Owners
+		}
+	}()
+	return got
+}
+
+func expectChanged(t *testing.T, got <-chan []string, want []string, after string) {
+	t.Helper()
+	select {
+	case owners := <-got:
+		if !slices.Equal(owners, want) {
+			t.Fatalf("changed %v, want %v", owners, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no changed hint within 5 s of %s", after)
+	}
+}
+
 // A settle that T3 writes reaches the daemon as a changed hint naming the
-// thread, through the watch on T3's database folder.
+// thread, through the watch on T3's database folder; so does a run starting
+// in the settled thread, which moves it back to active before a second ended
+// read can confirm the first.
 func TestWatchSendsChanged(t *testing.T) {
 	f := newFixture(t)
 	f.thread("a", "A", nil, false, "")
@@ -45,25 +76,15 @@ func TestWatchSendsChanged(t *testing.T) {
 	defer cancel()
 	go src.Watch(ctx, conn)
 	time.Sleep(200 * time.Millisecond) // let the watch start before the write
+	br := bufio.NewReader(pr)
 
 	f.thread("a", "A", "settled", false, "")
-	got := make(chan owner.Notification, 1)
-	go func() {
-		var n struct {
-			Method string
-			Params owner.ChangedParams
-		}
-		line, _ := bufio.NewReader(pr).ReadBytes('\n')
-		json.Unmarshal(line, &n)
-		got <- owner.Notification{Method: n.Method, Params: n.Params}
-	}()
-	select {
-	case n := <-got:
-		if n.Method != "changed" || !slices.Equal(n.Params.(owner.ChangedParams).Owners, []string{"t3:thread/a"}) {
-			t.Fatalf("got %+v", n)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no changed hint within 5 s of the settle")
+	expectChanged(t, readChanged(br), []string{"t3:thread/a"}, "the settle")
+
+	f.run("a", 1, "queued")
+	expectChanged(t, readChanged(br), []string{"t3:thread/a"}, "the run starting")
+	if got := src.Phase(phaseParams("t3:thread/a"))[0]; got.Phase != "active" {
+		t.Fatalf("settled thread with a queued run: %+v", got)
 	}
 }
 

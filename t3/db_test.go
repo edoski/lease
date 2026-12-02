@@ -87,6 +87,8 @@ func TestAlteredSchemaIsUnknown(t *testing.T) {
 		"projection version moved": "UPDATE orchestration_v2_projection_metadata SET schema_version = 3",
 		"projection version gone":  "DELETE FROM orchestration_v2_projection_metadata",
 		"metadata table gone":      "DROP TABLE orchestration_v2_projection_metadata",
+		"run status dropped":       "ALTER TABLE orchestration_v2_projection_runs DROP COLUMN status",
+		"runs table renamed":       "ALTER TABLE orchestration_v2_projection_runs RENAME TO orchestration_v3_projection_runs",
 	}
 	for name, stmt := range alter {
 		t.Run(name, func(t *testing.T) {
@@ -161,5 +163,65 @@ func TestReadOnly(t *testing.T) {
 	phases(t, r, "t3:thread/t")
 	if _, err := r.db.Exec("UPDATE orchestration_v2_projection_threads SET title = 'x'"); err == nil {
 		t.Fatal("a write through the reader succeeded")
+	}
+}
+
+// A thread with a run in flight is active whatever its settled state, should
+// T3 ever start a run without reopening the thread first. It reads ended
+// again only once nothing runs.
+func TestRunningThreadIsActive(t *testing.T) {
+	f := newFixture(t)
+	for _, st := range []string{"queued", "preparing", "starting", "running", "waiting"} {
+		f.thread("settled-"+st, "S", "settled", false, "")
+		f.run("settled-"+st, 1, "completed")
+		f.run("settled-"+st, 2, st)
+	}
+	f.thread("deleted-running", "D", nil, true, "")
+	f.run("deleted-running", 1, "running")
+	f.thread("settled-done", "Done", "settled", false, "")
+	for i, st := range []string{"completed", "failed", "cancelled", "interrupted", "rolled_back"} {
+		f.run("settled-done", i+1, st)
+	}
+	f.thread("settled-odd", "Odd", "settled", false, "")
+	f.run("settled-odd", 1, "paused")
+	f.thread("open-odd", "Open odd", nil, false, "")
+	f.run("open-odd", 1, "paused")
+	f.thread("settled-mixed", "Mixed", "settled", false, "")
+	f.run("settled-mixed", 1, "paused")
+	f.run("settled-mixed", 2, "running")
+	f.run("settled-mixed", 3, "")
+	f.thread("settled-empty", "Empty", "settled", false, "")
+	f.run("settled-empty", 1, "")
+	f.helper("settled-running", "arun", "running")
+	f.helper("settled-running", "adone", "completed")
+
+	want := map[string]Phase{
+		"t3:thread/settled-queued":              Active,
+		"t3:thread/settled-preparing":           Active,
+		"t3:thread/settled-starting":            Active,
+		"t3:thread/settled-running":             Active,
+		"t3:thread/settled-waiting":             Active,
+		"t3:thread/deleted-running":             Active,
+		"t3:thread/settled-done":                Ended,
+		"t3:thread/settled-odd":                 Unknown,
+		"t3:thread/open-odd":                    Unknown,
+		"t3:thread/settled-mixed":               Active,
+		"t3:thread/settled-empty":               Unknown,
+		"t3:thread/settled-running/agent/arun":  Active,
+		"t3:thread/settled-running/agent/adone": Ended,
+		"t3:thread/settled-done/agent/arun":     Ended,
+	}
+	var owners []string
+	for o := range want {
+		owners = append(owners, o)
+	}
+	got := phases(t, f.reader(), owners...)
+	for o, p := range want {
+		if got[o].Phase != p {
+			t.Errorf("%s: %s (%s), want %s", o, got[o].Phase, got[o].Why, p)
+		}
+	}
+	if w := got["t3:thread/settled-running"].Why; w != `settled thread "S" with a run running` {
+		t.Errorf("why = %q", w)
 	}
 }

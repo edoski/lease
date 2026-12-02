@@ -3,12 +3,14 @@ package t3
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 )
 
 // T3's own CREATE statements for the pinned tables (statev2.sqlite,
-// T3 Code 0.1.10-nightly.20261113, read 30 Nov 2026).
+// T3 Code 0.1.10-nightly.20261113, read 30 Nov 2026; the runs table read
+// 2 Dec 2026).
 const t3Schema = `
 CREATE TABLE orchestration_v2_projection_threads (
       thread_id TEXT PRIMARY KEY,
@@ -39,6 +41,17 @@ CREATE TABLE orchestration_v2_projection_subagents (
       updated_at TEXT NOT NULL,
       payload_json TEXT NOT NULL
     , driver TEXT, provider_instance_id TEXT, completion_delivery_state TEXT);
+CREATE TABLE orchestration_v2_projection_runs (
+      run_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      ordinal INTEGER NOT NULL,
+      provider TEXT NOT NULL,
+      provider_thread_id TEXT,
+      status TEXT NOT NULL,
+      requested_at TEXT NOT NULL,
+      completed_at TEXT,
+      payload_json TEXT NOT NULL
+    , provider_instance_id TEXT);
 CREATE TABLE orchestration_v2_projection_metadata (
       projection_name TEXT PRIMARY KEY,
       schema_version INTEGER NOT NULL,
@@ -99,6 +112,16 @@ func (f *fixture) helper(thread, agent, status string) {
 		(subagent_id, thread_id, parent_node_id, provider, origin, status, updated_at, payload_json)
 		VALUES (?, ?, 'n', 'claudeAgent', 'provider_native', ?, 'now', ?)`,
 		"node:provider:claudeAgent:native-item:task%3A"+agent, thread, status, string(b))
+}
+
+// run writes a thread's run row the way T3 does, at the given ordinal.
+func (f *fixture) run(thread string, ordinal int, status string) {
+	f.t.Helper()
+	id := fmt.Sprintf("run:thread:%s:ordinal:%d", thread, ordinal)
+	b, _ := json.Marshal(map[string]any{"id": id, "threadId": thread, "ordinal": ordinal, "status": status})
+	f.exec(`INSERT OR REPLACE INTO orchestration_v2_projection_runs
+		(run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+		VALUES (?, ?, ?, 'claudeAgent', ?, 'now', ?)`, id, thread, ordinal, status, string(b))
 }
 
 func nilIfEmpty(s string) any {

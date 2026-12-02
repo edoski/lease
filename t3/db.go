@@ -31,6 +31,7 @@ func DefaultDB() string {
 const (
 	threadsTable     = "orchestration_v2_projection_threads"
 	subagentsTable   = "orchestration_v2_projection_subagents"
+	runsTable        = "orchestration_v2_projection_runs"
 	metadataTable    = "orchestration_v2_projection_metadata"
 	projectionName   = "thread-projections"
 	projectionSchema = 2
@@ -39,6 +40,7 @@ const (
 var pinnedColumns = map[string]map[string]string{
 	threadsTable:   {"thread_id": "TEXT", "title": "TEXT", "deleted_at": "TEXT", "payload_json": "TEXT"},
 	subagentsTable: {"thread_id": "TEXT", "status": "TEXT", "payload_json": "TEXT"},
+	runsTable:      {"thread_id": "TEXT", "status": "TEXT"},
 	metadataTable:  {"projection_name": "TEXT", "schema_version": "INTEGER"},
 }
 
@@ -120,6 +122,9 @@ func (r *Reader) read(ctx context.Context, threads, agents []string) (map[string
 	}
 	recs, err := readThreads(ctx, tx, threads)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := readRuns(ctx, tx, threads, recs); err != nil {
 		return nil, nil, err
 	}
 	helpers := map[[2]string]Helper{}
@@ -210,6 +215,35 @@ func ThreadRecord(title string, deleted bool, kind, settled sql.NullString) Thre
 		t.Settled = &s
 	}
 	return t
+}
+
+// readRuns sets each thread's deciding run status. Only runs outside the
+// pinned ended statuses are read, through T3's (thread_id, status) index.
+func readRuns(ctx context.Context, q querier, ids []string, recs map[string]Thread) error {
+	var ended []string
+	for st, inFlight := range runInFlight {
+		if !inFlight {
+			ended = append(ended, st)
+		}
+	}
+	rows, err := q.QueryContext(ctx, `SELECT thread_id, status FROM `+runsTable+`
+		WHERE thread_id IN (`+marks(len(ids))+`) AND status NOT IN (`+marks(len(ended))+`)`,
+		append(anys(ids), anys(ended)...)...)
+	if err != nil {
+		return unreachable(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, status string
+		if err := rows.Scan(&id, &status); err != nil {
+			return unreachable(err)
+		}
+		if t, ok := recs[id]; ok {
+			t.Run = FoldRun(t.Run, status)
+			recs[id] = t
+		}
+	}
+	return rows.Err()
 }
 
 func readHelpers(ctx context.Context, q querier, threads, agents []string) (map[[2]string]Helper, error) {

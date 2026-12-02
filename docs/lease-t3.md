@@ -18,15 +18,18 @@ T3's state database, `$T3CODE_HOME/userdata/statev2.sqlite` (`~/.t3`), opened re
 |---|---|
 | `orchestration_v2_projection_threads` | `thread_id`, `title`, `deleted_at`, `payload_json` (`$.settledOverride`, `$.lineage.parentThreadId`) |
 | `orchestration_v2_projection_subagents` | `thread_id`, `status`, `payload_json` (`$.nativeTaskRef.nativeId`) |
+| `orchestration_v2_projection_runs` | `thread_id`, `status` |
 | `orchestration_v2_projection_metadata` | `thread-projections` at `schema_version` 2 |
 
-Any column missing or retyped, or another projection version, answers `unknown` for every owner. A value outside the pin's domains answers `unknown` for that owner: `settledOverride` other than null, `"settled"` or `"active"`, or a missing key; a subagent status other than `running`, `completed`, `failed`, `cancelled`, `interrupted`. Columns T3 adds elsewhere do not move the pin.
+Any column missing or retyped, or another projection version, answers `unknown` for every owner. A value outside the pin's domains answers `unknown` for that owner: `settledOverride` other than null, `"settled"` or `"active"`, or a missing key; a subagent status other than `running`, `completed`, `failed`, `cancelled`, `interrupted`; a run status other than `queued`, `preparing`, `starting`, `running`, `waiting` (in flight: T3's own set, from its run recovery index) or `completed`, `failed`, `cancelled`, `interrupted`, `rolled_back`. Columns T3 adds elsewhere do not move the pin.
 
 ## Answers
 
 | Owner | Record | Phase |
 |---|---|---|
-| `t3:thread/<id>` | `deleted_at` set (T3 deletes softly and keeps the row) | ended |
+| `t3:thread/<id>` | a run in flight, whatever the rows below say | active |
+| | a run whose status is outside the pin | unknown |
+| | `deleted_at` set (T3 deletes softly and keeps the row) | ended |
 | | `settledOverride` `"settled"` | ended |
 | | `settledOverride` null (never settled) or `"active"` (reopened) | active |
 | | no row | unknown |
@@ -38,7 +41,7 @@ Any column missing or retyped, or another projection version, answers `unknown` 
 
 A helper's `<agent-id>` is Claude Code's agent id: the hook input's `agent_id`, the Agent tool's returned id and the row's `nativeTaskRef.nativeId` are one value (measured on this thread's own helper). §5.3 names the parent's `pendingBackgroundTasks` as the helper's record; T3's v2 projection has no such field any more, and its `orchestration_v2_projection_subagents` row is the durable record that replaced it, covered by the same `thread-projections` version (the only projection T3 versions). Archiving is not read (§5.3). Every answer read from the record carries `fresh: true`; an unknown one carries `fresh: false`.
 
-Both ended answers can come back: a settled thread can be reopened, and a resumed subagent runs again (one case in T3's history). Either then reads active again, so the confirm that a delete needs never comes, and a lease shed meanwhile resumes at its next use; a request from the owner also voids an Ended read already held (`docs/core.md`).
+Both ended answers can come back: a settled thread can be reopened, and a resumed subagent runs again (one case in T3's history). A run in flight keeps a thread active even when it is settled or deleted, so a thread that works never reads ended. A parent's follow-up to a settled child unsettles it first: no run in T3's log starts in a thread that reads ended (`t3check`, 2 Dec 2026). The run rule holds the line should T3 ever start one without. Either then reads active again, so the confirm that a delete needs never comes, and a lease shed meanwhile resumes at its next use; a request from the owner also voids an Ended read already held (`docs/core.md`).
 
 ## The protocol, as built
 
@@ -57,7 +60,7 @@ One JSON object per line each way. The §5.3 sketch plus a request `id`, echoed 
 
 `owner.Answers(batch, result)` turns a `phase` result into `core.Answers`: `active` and `ended` are known, anything else is in `Got` with `Known` false and its `why`, so `lease why` can show it.
 
-`changed`: `lease-t3` watches T3's database folder (kqueue or inotify), rereads the last `phase` request's owners after each write, and names those whose answer moved. Writes during a reread fold into one more.
+`changed`: `lease-t3` watches T3's database folder (kqueue or inotify), rereads the last `phase` request's owners after each write, and names those whose answer moved. Writes during a reread fold into one more. A run starting in a thread that read ended moves it to active, so the hint reaches the daemon before a second ended read could confirm a delete.
 
 ## For L8
 
