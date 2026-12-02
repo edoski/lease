@@ -5,7 +5,7 @@
 // everything it made. It touches no process, cluster, container or port it
 // did not start.
 //
-//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,faults,quiet,bench,eve,gtm] [-eve DIR] [-gtm DIR]
+//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,bench,eve,gtm] [-eve DIR] [-gtm DIR]
 //
 // Legs:
 //   - idle: with nothing leased, an activation exits and leaves zero processes.
@@ -46,7 +46,7 @@ import (
 )
 
 var (
-	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,shadow,faults,quiet,bench", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
+	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,bench", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
 	rootFlag  = flag.String("root", "", "the test root; default ~/.lx/l8c (short, for socket paths)")
 	labelFlag = flag.String("label", "", "the activation's label; default dev.lease.test.l8c (Mac), leasel8c (Linux)")
 	eveDir    = flag.String("eve", "", "a scratch checkout of amoreg-eve with apps/server installed")
@@ -124,6 +124,7 @@ var legs = map[string]func(*h) error{
 	"dropenv":  legDropEnv,
 	"shedport": legShedPort,
 	"execkill": legExecKill,
+	"e3":       legE3,
 	"faults":   legFaults,
 	"quiet":    legQuiet,
 	"bench":    legBench,
@@ -244,6 +245,21 @@ converges = false
 output = "json"
 stop = [%[1]q, "helper", "stophook", "${dir.home}"]
 
+[recipe.svc]
+summary = "a server whose members call lease-client/1"
+env = { LEASE_ROOT = %[3]q }
+ports = ["web"]
+
+[[recipe.svc.step]]
+proc = "srv"
+run = [%[1]q, "helper", "serve", "${port.web}", %[2]q]
+ready = "tcp:web"
+
+[recipe.pair]
+summary = "a lease whose only step is a need"
+needs = { srv = { recipe = "web" } }
+export = { WEB = "${need.srv.WEB}" }
+
 [recipe.env]
 summary = "dumps its environment"
 dirs = ["data"]
@@ -252,7 +268,7 @@ env = { T3CODE_THREAD_ID = "from-recipe", L8C_DROP = "from-recipe", L8C_KEEP = "
 [[recipe.env.step]]
 proc = "dump"
 run = [%[1]q, "helper", "envdump", "${dir.data}/env", %[2]q]
-`, t.self, t.token)
+`, t.self, t.token, t.root)
 }
 
 func (t *h) teardown() {
@@ -517,6 +533,78 @@ func legExecKill(t *h) error {
 		return fmt.Errorf("calls left: %v", s.Calls)
 	}
 	return nil
+}
+
+// legE3 checks what eve's E3 found. A client's release of a running proc
+// leaves the lease ready, however its exit and its stop's answer race (eve
+// saw a degrade 1 time in 2). A lease's rm deletes its need's child, which
+// nothing else holds (eve's test-db child stayed ready for 39 minutes).
+func legE3(t *h) error {
+	out, err := t.lease("get", "svc")
+	if err != nil {
+		return fmt.Errorf("get svc: %v: %s", err, out)
+	}
+	id := kv(out, "LEASE")
+	api := func(method, body string) (string, error) {
+		return t.lease("exec", id, "--", t.bin, "api", method, body)
+	}
+	out, err = api("port", `{"name":"x"}`)
+	var port struct{ Port int }
+	if err != nil || json.Unmarshal([]byte(lastLine(out)), &port) != nil || port.Port == 0 {
+		return fmt.Errorf("api port: %v: %s", err, out)
+	}
+	argv, _ := json.Marshal([]string{t.self, "helper", "serve", strconv.Itoa(port.Port), t.token})
+	const rounds = 10
+	for i := 1; i <= rounds; i++ {
+		if out, err := api("spawn", fmt.Sprintf(`{"name":"xs","argv":%s,"ready":"tcp:%d"}`, argv, port.Port)); err != nil {
+			return fmt.Errorf("round %d: api spawn: %v: %s", i, err, out)
+		}
+		if out, err := api("release", `{"name":"xs"}`); err != nil {
+			return fmt.Errorf("round %d: api release: %v: %s", i, err, out)
+		}
+		if st := t.leaseState(id); st != "ready" {
+			return fmt.Errorf("round %d of %d: after a release the lease is %s, want ready", i, rounds, st)
+		}
+	}
+	fmt.Printf("  %d spawns and releases of a proc: the lease stayed ready\n", rounds)
+
+	out, err = t.lease("get", "pair")
+	if err != nil {
+		return fmt.Errorf("get pair: %v: %s", err, out)
+	}
+	parent := kv(out, "LEASE")
+	if st := t.leaseState(""); st != "ready" {
+		return fmt.Errorf("the child pair.srv is %q after get pair, want ready", st)
+	}
+	if out, err := t.lease("rm", parent); err != nil {
+		return fmt.Errorf("rm %s: %v: %s", parent, err, out)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		st := t.leaseState("")
+		if st == "" || st == "deleting" {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the child pair.srv is %s 10 s after rm %s, want deleted", st, parent)
+		}
+	}
+	fmt.Printf("  rm %s deleted its need's child pair.srv\n", parent)
+	return nil
+}
+
+// leaseState is the state of the lease with this id, or with id "" of the
+// child pair.srv; "" when there is none.
+func (t *h) leaseState(id string) string {
+	s, err := t.state()
+	if err != nil {
+		return "unreadable: " + err.Error()
+	}
+	for _, l := range s.Leases {
+		if l.ID == id || id == "" && l.Name == "pair.srv" {
+			return l.State
+		}
+	}
+	return ""
 }
 
 // ---------- faults ----------

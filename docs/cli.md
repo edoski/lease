@@ -9,7 +9,7 @@
 | The core, journal, executor and simulation, with L8's core changes (`need`, `Busy`, plan env and login, a rebuilt call's re-attach) | `go test ./core/... ./journal/... ./world/... -count=1`, `DST_SEEDS=10000 go test ./dst/`, `go run ./scripts/guards` |
 | The CLI's, daemon's, config's and wire's units | `go test ./cmd/... ./daemon/... ./config/... ./wire/... ./probe/...` |
 | The kill by a call's mark, in the shared platform suite | `go test ./platform/...` (Linux: under the user manager, as CI runs it) |
-| The real-OS suite: idle exit, `drop_env`, a shed port, a CLI killed mid-exec, shadow mode, the daemon `SIGKILL`ed at every fault point, Daedalus's quiet check, the ready `get` bench; eve and gtm with their checkouts | `go run ./scripts/l8check` (`-legs …`, `-eve DIR`, `-gtm DIR`; on Linux as a user service) |
+| The real-OS suite: idle exit, `drop_env`, a shed port, a CLI killed mid-exec, E3's two (a release keeps the lease ready, `rm` deletes a need's child), shadow mode, the daemon `SIGKILL`ed at every fault point, Daedalus's quiet check, the ready `get` bench; eve and gtm with their checkouts | `go run ./scripts/l8check` (`-legs …`, `-eve DIR`, `-gtm DIR`; on Linux as a user service) |
 | A machine's state, read-only | `lease doctor [--strays]` |
 
 `l8check` builds `lease` and `lease-t3` into `~/.lx/l8c-bin`, installs them under the root `~/.lx/l8c` and the label `dev.lease.test.l8c` (Linux: units `leasel8c.socket`, scopes under `leasel8c.slice`), and removes all of it at the end. Every helper it starts carries the run's token, so it finds and stops only its own processes.
