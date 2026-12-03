@@ -225,3 +225,20 @@ func TestRunningThreadIsActive(t *testing.T) {
 		t.Errorf("why = %q", w)
 	}
 }
+
+// A NULL run status is outside the pin like an empty one, never "no run":
+// T3 declares the column NOT NULL today, and the pin does not check that.
+func TestNullRunStatusIsUnknown(t *testing.T) {
+	f := newFixture(t)
+	f.exec(`DROP TABLE orchestration_v2_projection_runs`)
+	f.exec(`CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
+		ordinal INTEGER NOT NULL, provider TEXT NOT NULL, status TEXT, requested_at TEXT NOT NULL, payload_json TEXT NOT NULL)`)
+	f.thread("settled-null", "S", "settled", false, "")
+	f.run("settled-null", 1, "completed")
+	f.exec(`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+		VALUES ('r2', 'settled-null', 2, 'claudeAgent', NULL, 'now', '{}')`)
+	got := phases(t, f.reader(), "t3:thread/settled-null")["t3:thread/settled-null"]
+	if got.Phase != Unknown {
+		t.Fatalf("settled thread with a NULL run status: %s (%s), want unknown", got.Phase, got.Why)
+	}
+}

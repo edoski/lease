@@ -21,7 +21,7 @@ T3's state database, `$T3CODE_HOME/userdata/statev2.sqlite` (`~/.t3`), opened re
 | `orchestration_v2_projection_runs` | `thread_id`, `status` |
 | `orchestration_v2_projection_metadata` | `thread-projections` at `schema_version` 2 |
 
-Any column missing or retyped, or another projection version, answers `unknown` for every owner. A value outside the pin's domains answers `unknown` for that owner: `settledOverride` other than null, `"settled"` or `"active"`, or a missing key; a subagent status other than `running`, `completed`, `failed`, `cancelled`, `interrupted`; a run status other than `queued`, `preparing`, `starting`, `running`, `waiting` (in flight: T3's own set, from its run recovery index) or `completed`, `failed`, `cancelled`, `interrupted`, `rolled_back`. Columns T3 adds elsewhere do not move the pin.
+Any column missing or retyped, or another projection version, answers `unknown` for every owner. A value outside the pin's domains answers `unknown` for that owner: `settledOverride` other than null, `"settled"` or `"active"`, or a missing key; a subagent status other than `running`, `completed`, `failed`, `cancelled`, `interrupted`; a run status (NULL included) other than `queued`, `preparing`, `starting`, `running`, `waiting` (in flight: T3's own set, from its run recovery index) or `completed`, `failed`, `cancelled`, `interrupted`, `rolled_back`. Columns T3 adds elsewhere do not move the pin.
 
 ## Answers
 
