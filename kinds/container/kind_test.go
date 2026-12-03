@@ -3,7 +3,6 @@ package container
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -303,45 +302,5 @@ func TestDestroyLease(t *testing.T) {
 	}
 	if !slices.Equal(f.destroyed, []string{"lease-aaaaa-ctr"}) {
 		t.Fatalf("destroyed %v", f.destroyed)
-	}
-}
-
-// A forwarder whose connection to the container failed accepts, then closes
-// at once: that is no answer. A server that keeps the connection open, or
-// speaks first, answers.
-func TestAnswers(t *testing.T) {
-	serve := func(f func(net.Conn)) string {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { l.Close() })
-		go func() {
-			for {
-				c, err := l.Accept()
-				if err != nil {
-					return
-				}
-				go f(c)
-			}
-		}()
-		return l.Addr().String()
-	}
-	k := Kind{}
-	ctx := context.Background()
-	closes := serve(func(c net.Conn) { c.Close() })
-	if err := k.answers(ctx, closes, ""); err == nil {
-		t.Fatal("an at-once close answered")
-	}
-	waits := serve(func(c net.Conn) { buf := make([]byte, 1); c.Read(buf); c.Close() })
-	if err := k.answers(ctx, waits, ""); err != nil {
-		t.Fatalf("a server waiting for its client: %v", err)
-	}
-	speaks := serve(func(c net.Conn) { c.Write([]byte("+OK\r\n")); c.Close() })
-	if err := k.answers(ctx, speaks, ""); err != nil {
-		t.Fatalf("a server that speaks first: %v", err)
-	}
-	if err := k.answers(ctx, "127.0.0.1:1", ""); err == nil {
-		t.Fatal("a refused connection answered")
 	}
 }

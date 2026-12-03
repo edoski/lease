@@ -2,10 +2,9 @@ package machine
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net"
 	"strconv"
-	"time"
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/platform"
@@ -15,7 +14,7 @@ import (
 // ready waits for the step's probe, bounded by ctx; an exit first fails it.
 // port is the one a tcp or http probe dials, as the core resolved it.
 func (m *Machine) ready(ctx context.Context, k core.Key, step string, pr core.Probe, port uint16, vars []core.EnvVar, exit <-chan core.ExitInfo) error {
-	try := func() bool { return false }
+	var try probe.Try
 	switch pr := pr.(type) {
 	case core.ProbeNone:
 		return nil
@@ -23,54 +22,48 @@ func (m *Machine) ready(ctx context.Context, k core.Key, step string, pr core.Pr
 		if port == 0 {
 			return &causeErr{core.Cause{Kind: core.KindProbe, Line: "ready names no port " + pr.Port}}
 		}
-		try = func() bool { return dialOK(ctx, int(port)) }
+		try = probe.TCP(nil, loopback(port), 0)
 	case core.ProbeHTTP:
 		if port == 0 {
 			return &causeErr{core.Cause{Kind: core.KindProbe, Line: "ready names no port " + pr.Port}}
 		}
-		try = func() bool { return httpOK(ctx, int(port), pr.Path) }
+		try = probe.HTTP(nil, loopback(port), pr.Path)
 	case core.ProbeCmd:
-		argv := words(pr.Argv)
-		try = func() bool {
-			if len(argv) == 0 {
-				return false
-			}
-			h, err := m.p.Spawn(k, step, platform.SpawnSpec{Exe: core.AbsPath(argv[0]), Argv: argv, Env: env(vars), Dir: core.AbsPath(m.leaseDir(k))})
-			if err != nil {
-				return false
-			}
-			select {
-			case x := <-m.p.Watch(h):
-				return x.Code == 0
-			case <-ctx.Done():
-				return false
-			}
-		}
+		try = m.cmdProbe(k, step, pr, vars)
 	}
-	for wait := 10 * time.Millisecond; ; wait = min(wait*2, 250*time.Millisecond) {
-		if try() {
-			return nil
+	err := probe.Until(ctx, exit, try)
+	var x *probe.Exited
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &x):
+		return &causeErr{core.Cause{Kind: core.KindExit, Line: fmt.Sprintf("%s exited %d before ready", step, x.X.Code)}}
+	}
+	return &causeErr{core.Cause{Kind: core.KindNotReady, Line: fmt.Sprintf("%s not ready within its bound", step)}}
+}
+
+// cmdProbe runs the probe's command in the step's unit: ready when it
+// exits 0.
+func (m *Machine) cmdProbe(k core.Key, step string, pr core.ProbeCmd, vars []core.EnvVar) probe.Try {
+	argv := words(pr.Argv)
+	return func(ctx context.Context) error {
+		if len(argv) == 0 {
+			return errors.New("no command")
+		}
+		h, err := m.p.Spawn(k, step, platform.SpawnSpec{Exe: core.AbsPath(argv[0]), Argv: argv, Env: env(vars), Dir: core.AbsPath(m.leaseDir(k))})
+		if err != nil {
+			return err
 		}
 		select {
-		case x := <-exit:
-			return &causeErr{core.Cause{Kind: core.KindExit, Line: fmt.Sprintf("%s exited %d before ready", step, x.Code)}}
+		case x := <-m.p.Watch(h):
+			if x.Code != 0 {
+				return fmt.Errorf("exited %d", x.Code)
+			}
+			return nil
 		case <-ctx.Done():
-			return &causeErr{core.Cause{Kind: core.KindNotReady, Line: fmt.Sprintf("%s not ready within its bound", step)}}
-		case <-time.After(wait): // the readiness bound's retry, not a lifecycle timer
+			return ctx.Err()
 		}
 	}
 }
 
-func dialOK(ctx context.Context, port int) bool {
-	var dl net.Dialer
-	c, err := dl.DialContext(ctx, "tcp", "127.0.0.1:"+strconv.Itoa(port))
-	if err != nil {
-		return false
-	}
-	c.Close()
-	return true
-}
-
-func httpOK(ctx context.Context, port int, path string) bool {
-	return probe.HTTP(nil, "127.0.0.1:"+strconv.Itoa(port), path)(ctx) == nil
-}
+func loopback(port uint16) string { return "127.0.0.1:" + strconv.Itoa(int(port)) }

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -395,9 +394,9 @@ func (k Kind) serve(ctx context.Context, key core.Key, m core.LeaseMark, s Spec,
 
 	// Ready: every port answers on the container's own address, the probe's
 	// by its HTTP path when it has one.
-	probe, path, _ := probeOf(s)
+	ready, path, _ := probeOf(s)
 	pathOf := func(p Port) string {
-		if probe != nil && probe.Name == p.Name {
+		if ready != nil && ready.Name == p.Name {
 			return path
 		}
 		return ""
@@ -417,7 +416,7 @@ func (k Kind) serve(ctx context.Context, key core.Key, m core.LeaseMark, s Spec,
 	up := core.ObjectUp{H: h, Running: true, Out: map[string]string{"id": o.Name}}
 	for _, p := range s.Ports {
 		addr, _ := loop(p)
-		err := k.answers(ctx, addr, pathOf(p))
+		err := k.answers(addr, pathOf(p))(ctx)
 		switch {
 		case err == nil:
 			up.Out["addr."+p.Name] = addr
@@ -446,62 +445,37 @@ func (k Kind) running(ctx context.Context, key core.Key, m core.LeaseMark) (Obje
 	return o, nil
 }
 
-func (k Kind) dial(ctx context.Context, addr string) (net.Conn, error) {
-	if k.Dial != nil {
-		return k.Dial(ctx, "tcp", addr)
-	}
-	var d net.Dialer
-	return d.DialContext(ctx, "tcp", addr)
-}
-
-// wait polls addr until it answers, the object stops running, or ctx ends.
+// wait tries addr until it answers, the object stops running (read once a
+// second), or ctx ends.
 func (k Kind) wait(ctx context.Context, key core.Key, m core.LeaseMark, addr, path string) error {
-	checked := time.Now()
-	for {
-		err := k.answers(ctx, addr, path)
-		if err == nil {
-			return nil
+	answers, checked := k.answers(addr, path), time.Now()
+	err := probe.Until(ctx, nil, func(ctx context.Context) error {
+		err := answers(ctx)
+		if err == nil || time.Since(checked) < time.Second {
+			return err
 		}
-		if time.Since(checked) >= time.Second {
-			if _, err := k.running(ctx, key, m); err != nil {
-				return err
-			}
-			checked = time.Now()
+		checked = time.Now()
+		if _, rerr := k.running(ctx, key, m); rerr != nil {
+			return probe.Final(rerr)
 		}
-		select {
-		case <-ctx.Done():
-			return refuse(core.KindNotReady, "%s: %s does not answer: %v", Name(key, m.Step), addr, err)
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-}
-
-// answers: an HTTP GET of path gets a 2xx or 3xx (probe.HTTP), or, for TCP, the connection
-// stays open, or sends, for 300 ms. A forwarder whose own connection to the
-// container failed accepts and then closes at once ("No route to host").
-func (k Kind) answers(ctx context.Context, addr, path string) error {
-	if path != "" {
-		return probe.HTTP(k.Dial, addr, path)(ctx)
-	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	conn, err := k.dial(ctx, addr)
-	if err != nil {
 		return err
-	}
-	defer conn.Close()
-	conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-	_, err = conn.Read(make([]byte, 1))
-	if err == nil {
-		return nil
-	}
-	if ne, ok := err.(net.Error); ok && ne.Timeout() {
-		return nil
-	}
-	if errors.Is(err, io.EOF) {
-		return errors.New("closed at once")
+	})
+	var nr *probe.NotReady
+	if errors.As(err, &nr) {
+		return refuse(core.KindNotReady, "%s: %s does not answer: %v", Name(key, m.Step), addr, nr.Last)
 	}
 	return err
+}
+
+// answers is one attempt on addr: an HTTP GET of path gets a 2xx or 3xx,
+// or, for TCP, the connection stays open, or sends, for 300 ms, since a
+// forwarder whose own connection to the container failed accepts and then
+// closes at once ("No route to host").
+func (k Kind) answers(addr, path string) probe.Try {
+	if path != "" {
+		return probe.HTTP(k.Dial, addr, path)
+	}
+	return probe.TCP(k.Dial, addr, 300*time.Millisecond)
 }
 
 // StopObject is a StopStep's object stop: the object is kept, its data with
