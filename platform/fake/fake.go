@@ -99,6 +99,17 @@ func (f *Platform) Start(env ...string) *Proc {
 	return f.add(platform.SpawnSpec{Env: env})
 }
 
+// Outside makes h, a real process outside the fake (the test's own, say,
+// as the CLI of a call it opens), one the fake watches as live until its
+// Exit.
+func (f *Platform) Outside(h core.ProcHandle) *Proc {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := &Proc{H: h, f: f}
+	f.procs[h.Pid] = p
+	return p
+}
+
 func (f *Platform) add(s platform.SpawnSpec) *Proc {
 	f.next++
 	p := &Proc{H: core.ProcHandle{Pid: f.next, StartUs: int64(f.next)}, Spec: s, f: f}
