@@ -589,6 +589,7 @@ var lineCases = []lineCase{
 	{name: "no owner, the default [owner] from", steps: []func(*lines){as(""), run("get", "dev"), run("stop", "dev")}},
 	{name: "a config the CLI cannot read", config: "[frob]\nx = 1\n", down: true, steps: []func(*lines){run("ls")}},
 	{name: "no daemon", down: true, steps: []func(*lines){run("ls")}},
+	{name: "an exec's command cannot start", down: true, steps: []func(*lines){run("exec-wrap", "/dev/null/exit", "--", "/no/such/program")}},
 
 	// ---------- the daemon's own ----------
 	{name: "no lease", steps: []func(*lines){

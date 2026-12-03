@@ -79,6 +79,11 @@ $ lease ls
 lease: unavailable: the daemon at $TMP/r/d.sock: dial unix $TMP/r/d.sock: connect: no such file or directory; next: lease setup
 exit 7
 
+## an exec's command cannot start
+$ lease exec-wrap /dev/null/exit -- /no/such/program
+lease: toolchain: fork/exec /no/such/program: no such file or directory; next: install it, or fix PATH
+exit 127
+
 ## no lease
 $ lease stop nosuch
 lease: gone: no lease nosuch; next: lease ls

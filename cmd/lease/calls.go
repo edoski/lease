@@ -380,7 +380,7 @@ func execWrap(args []string) int {
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "lease: exec: %v\n", err)
+		printRefusal(&core.Refusal{Class: core.ClassToolchain, Cause: err.Error(), Next: "install it, or fix PATH"}, nil)
 		writeStatus(status, 127)
 		return 127
 	}
