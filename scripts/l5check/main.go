@@ -2,7 +2,8 @@
 
 // Command l5check runs unit L5's check (docs/design.md §14, docs/postgres.md)
 // on this machine's packaged PostgreSQL, through the real reducer, executor,
-// platform and pg kind. It touches only clusters it starts, under -root.
+// platform, pg kind and the daemon's machine. It touches only clusters it
+// starts, under -root.
 //
 //  1. The riskiest assumption: two leases started at once beside a stray
 //     cluster, all three SIGKILLed, one deleted: ipcs shows exactly that
@@ -81,20 +82,20 @@ func main() {
 		fmt.Fprintln(os.Stderr, "l5check: needs PostgreSQL 17 with pgvector from the machine's packages")
 		os.Exit(2)
 	}
-	h, err := newHarness(core.AbsPath(*root), newPlatform)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "l5check:", err)
-		os.Exit(2)
-	}
-	co := filepath.Join(*root, "checkout")
-	os.MkdirAll(co, 0o700)
 	config := map[string]pg.Toolchain{} // machine config's [pg.bin]: 17 and 18, as `lease setup` writes them
 	for _, m := range []string{"17", "18"} {
 		if tc, ok := tcs[m]; ok {
 			config[m] = tc
 		}
 	}
-	m := machine{Machine: kind.Machine{
+	h, err := newHarness(core.AbsPath(*root), config, newPlatform)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "l5check:", err)
+		os.Exit(2)
+	}
+	co := filepath.Join(*root, "checkout")
+	os.MkdirAll(co, 0o700)
+	m := requester{Machine: kind.Machine{
 		Root: core.AbsPath(*root), SocketLimit: h.p.Layout().SocketLimit, PATH: os.Getenv("PATH"),
 		Checkout: core.AbsPath(co),
 		Look:     func(n string) (core.AbsPath, error) { p, err := exec.LookPath(n); return core.AbsPath(p), err },
@@ -126,7 +127,7 @@ func main() {
 
 type checks struct {
 	h     *harness
-	m     machine
+	m     requester
 	tcs   map[string]pg.Toolchain
 	root  string
 	base  map[ipcID]bool
@@ -418,7 +419,7 @@ func (c *checks) vector(name string) {
 		fail(name, "psql: %v %q", err, out)
 		return
 	}
-	g := c.h.got[r.Lease]
+	g := c.h.got(r.Lease)
 	pass(name, "%s ready in %s (template %s, clone %s by %s); vector %s answers, max_connections 100", r.Lease,
 		c.h.readyAt[r.Lease].Round(time.Millisecond), map[bool]string{true: "built", false: "stored"}[g.Built], g.Clone.Round(time.Millisecond), g.Mode, got[0])
 }
@@ -507,7 +508,7 @@ func (c *checks) oneBuild(name string) {
 			fail(name, "w%d: %v", i, errs[i])
 			return
 		}
-		g := c.h.got[r.Lease]
+		g := c.h.got(r.Lease)
 		if g.Built {
 			built++
 		}
@@ -612,7 +613,7 @@ func (c *checks) clones(name, sizes string) {
 				fail(name, "%d rows: %v", rows, err)
 				return
 			}
-			g := c.h.got[r.Lease]
+			g := c.h.got(r.Lease)
 			if i == 0 {
 				size = du(filepath.Join(string(c.h.store.Dir), string(templateOf(c.h.lease(r.Lease)).Key), "cluster"))
 				build = c.h.readyAt[r.Lease]

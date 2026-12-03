@@ -74,14 +74,21 @@ func (k *Kind) toolchains() map[string]Toolchain {
 // earlier start left that cannot be stopped fails it as a failed stop;
 // anything else as not ready.
 func (k *Kind) StartTemplate(ctx context.Context, key core.Key, t core.Template, env []string) (core.Cloned, *kind.Failed) {
-	cl, _, err := NewStore(k.Platform).Start(ctx, k.Platform, key, t, env)
+	cl, _, f := k.Serve(ctx, key, t, env)
+	return cl, f
+}
+
+// Serve is StartTemplate, with how the store served the clone: L5's check
+// times it.
+func (k *Kind) Serve(ctx context.Context, key core.Key, t core.Template, env []string) (core.Cloned, Got, *kind.Failed) {
+	cl, got, err := NewStore(k.Platform).Start(ctx, k.Platform, key, t, env)
 	switch {
 	case errors.Is(err, ErrLeftovers):
-		return cl, &kind.Failed{Cause: core.Cause{Kind: core.KindStopFailed, Line: err.Error()}}
+		return cl, got, &kind.Failed{Cause: core.Cause{Kind: core.KindStopFailed, Line: err.Error()}}
 	case err != nil:
-		return cl, &kind.Failed{Cause: core.Cause{Kind: core.KindNotReady, Line: err.Error()}}
+		return cl, got, &kind.Failed{Cause: core.Cause{Kind: core.KindNotReady, Line: err.Error()}}
 	}
-	return cl, nil
+	return cl, got, nil
 }
 
 // StopTemplate stops a build's postmaster by a fast shutdown, INT, and its

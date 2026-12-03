@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,21 +11,29 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/machine"
+	"github.com/edoski/lease/daemon/plan"
 	"github.com/edoski/lease/journal"
 	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/kinds/pg"
 	"github.com/edoski/lease/platform"
+	"github.com/edoski/lease/wire"
 	"github.com/edoski/lease/world"
 )
 
-// harness drives pg leases through the real reducer and executor, with a
-// machine that runs the effects a pg lease needs on the real platform: the
-// part of L8's daemon this check stands in for. Everything the executor
-// touches runs on one goroutine, the loop.
+// harness drives pg leases through the real reducer and executor, and runs
+// every effect on the daemon's own machine (daemon/machine) over the real
+// platform and the pg kind. It stands in only for the daemon's loop: it
+// sends the requests, answers every owner unknown, and answers the
+// listener check (I8). Everything the executor touches runs on one
+// goroutine, the loop.
 type harness struct {
 	root  core.AbsPath
 	p     platform.Platform
-	store *pg.Store
+	store *pg.Store // read only: the check's view of the templates
+	kind  *served
+	m     *machine.Machine
+	ids   *machine.IDs
 	exe   *world.Executor
 	loop  chan func()
 	owner core.OwnerURI
@@ -34,23 +41,44 @@ type harness struct {
 	mu      sync.Mutex
 	req     core.ReqID
 	waits   map[core.ReqID]chan core.Reply
-	ids     map[core.Key]core.LeaseID
-	got     map[core.LeaseID]pg.Got // how each lease's template was served
 	readyAt map[core.LeaseID]time.Duration
 }
 
-func newHarness(root core.AbsPath, mk func(core.AbsPath, func(core.Key) (core.LeaseID, bool)) (platform.Platform, error)) (*harness, error) {
-	h := &harness{
-		root: root, loop: make(chan func(), 1024),
-		waits: map[core.ReqID]chan core.Reply{}, ids: map[core.Key]core.LeaseID{},
-		got: map[core.LeaseID]pg.Got{}, readyAt: map[core.LeaseID]time.Duration{},
-	}
+// served is the pg kind, recording how the store served each lease's
+// template (pg.Kind.Serve).
+type served struct {
+	*pg.Kind
+	mu  sync.Mutex
+	got map[core.Key]pg.Got
+}
+
+func (k *served) StartTemplate(ctx context.Context, key core.Key, t core.Template, env []string) (core.Cloned, *kind.Failed) {
+	cl, got, f := k.Serve(ctx, key, t, env)
+	k.mu.Lock()
+	k.got[key] = got
+	k.mu.Unlock()
+	return cl, f
+}
+
+func newHarness(root core.AbsPath, toolchains map[string]pg.Toolchain, mk func(core.AbsPath, func(core.Key) (core.LeaseID, bool)) (platform.Platform, error)) (*harness, error) {
+	h := &harness{root: root, loop: make(chan func(), 1024), waits: map[core.ReqID]chan core.Reply{}, readyAt: map[core.LeaseID]time.Duration{}}
 	h.owner, _ = core.ParseOwner("l5check:" + fmt.Sprint(os.Getpid()))
-	p, err := mk(root, h.idOf)
+	h.ids = machine.NewIDs(root)
+	p, err := mk(root, h.ids.Of)
 	if err != nil {
 		return nil, err
 	}
 	h.p, h.store = p, pg.NewStore(p)
+	h.kind = &served{Kind: &pg.Kind{Platform: p, Toolchains: toolchains}, got: map[core.Key]pg.Got{}}
+	reg, err := kind.New(h.kind)
+	if err != nil {
+		return nil, err
+	}
+	h.m = machine.New(machine.Deps{
+		Root: root, Platform: p, Kinds: reg, IDs: h.ids,
+		Log:    func(format string, a ...any) { fmt.Fprintf(os.Stderr, "l5check: "+format+"\n", a...) },
+		Events: machine.Events{Exited: func(x core.Exited) { h.post(func() { h.exe.Deliver(x) }) }},
+	})
 	if err := os.MkdirAll(string(root), 0o700); err != nil {
 		return nil, err
 	}
@@ -72,6 +100,7 @@ func newHarness(root core.AbsPath, mk func(core.AbsPath, func(core.Key) (core.Le
 	return h, <-errc
 }
 
+// scan: the root holds no lease of an earlier run (newHarness refuses one).
 type scan struct{}
 
 func (scan) Same(core.ProcHandle) bool               { return false }
@@ -80,23 +109,17 @@ func (scan) ReadPlan(core.Key) ([]byte, bool, error) { return nil, false, nil }
 
 func (h *harness) post(f func()) { h.loop <- f }
 
-func (h *harness) idOf(k core.Key) (core.LeaseID, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	id, ok := h.ids[k]
-	return id, ok
-}
-
 func now() core.Instant { return core.Instant(time.Now().UnixMicro()) }
 
-func newKey() core.Key {
-	const b32 = "abcdefghijklmnopqrstuvwxyz234567"
-	b := make([]byte, 5)
-	rand.Read(b)
-	for i := range b {
-		b[i] = b32[int(b[i])%32]
+// got is how the store served the lease's template.
+func (h *harness) got(id core.LeaseID) pg.Got {
+	l := h.lease(id)
+	if l == nil {
+		return pg.Got{}
 	}
-	return core.Key(b)
+	h.kind.mu.Lock()
+	defer h.kind.mu.Unlock()
+	return h.kind.got[l.Key]
 }
 
 // ---------- requests ----------
@@ -122,27 +145,39 @@ func (h *harness) send(in func(core.ReqID) core.Input, max time.Duration) (core.
 	}
 }
 
-// machine is what the pg kind lowers against: the requester's machine and
-// the toolchains it would probe from [pg.bin].
-type machine struct {
+// requester is what the pg kind lowers against: the requester's machine
+// and the toolchains it would probe from [pg.bin].
+type requester struct {
 	kind.Machine
 	Toolchains map[string]pg.Toolchain
 }
 
 // lower is the pg kind's Lower over m's toolchains.
-func lower(params map[string]any, m machine) (kind.Lowered, *core.Refusal) {
+func lower(params map[string]any, m requester) (kind.Lowered, *core.Refusal) {
 	return (&pg.Kind{Toolchains: m.Toolchains}).Lower(context.Background(), params, m.Machine)
 }
 
+// login is the caller's login variables, as the CLI sends them.
+func login() []core.EnvVar {
+	var out []core.EnvVar
+	for _, k := range wire.LoginVars {
+		if v, ok := os.LookupEnv(k); ok {
+			out = append(out, core.EnvVar{Key: k, Value: core.Word(v)})
+		}
+	}
+	return out
+}
+
 // get is `lease get pg <params> name=<name>`: Lower, then a core.Get.
-func (h *harness) get(name string, params map[string]any, m machine) (core.Reply, error) {
+func (h *harness) get(name string, params map[string]any, m requester) (core.Reply, error) {
 	lw, rf := lower(params, m)
 	if rf != nil {
 		return core.Reply{}, rf
 	}
+	lw.Plan.Login = login()
 	t0 := time.Now()
 	r, err := h.send(func(req core.ReqID) core.Input {
-		return core.Get{Req: req, Now: now(), Owner: h.owner, Caller: h.owner, Name: name, Ident: lw.Ident, Plan: lw.Plan, Asked: lw.Asked, Key: newKey()}
+		return core.Get{Req: req, Now: now(), Owner: h.owner, Caller: h.owner, Name: name, Ident: lw.Ident, Plan: lw.Plan, Asked: lw.Asked, Key: plan.NewKey(h.root)}
 	}, 700*time.Second)
 	if err == nil && r.Refusal == nil {
 		h.mu.Lock()
@@ -218,7 +253,7 @@ func exports(r core.Reply) map[string]string {
 	return out
 }
 
-// ---------- world.Machine ----------
+// ---------- world.Machine: the daemon's loop, over its machine ----------
 
 func (h *harness) Reply(r core.Reply) {
 	h.mu.Lock()
@@ -235,208 +270,53 @@ func (h *harness) Ask(a core.AskOwners) {
 	go h.post(func() { h.exe.Deliver(core.Answers{Batch: a.Batch, Got: map[core.OwnerURI]core.Answer{}}) })
 }
 
+// Run runs each effect on the machine, off the loop, as the daemon does.
 func (h *harness) Run(j world.Job, done func(core.Input)) {
-	finish := func(in core.Input) { h.post(func() { done(in) }) }
+	complete := func(run func() core.Input) {
+		go func() {
+			in := run()
+			h.post(func() { done(in) })
+		}()
+	}
 	switch e := j.Effect.(type) {
 	case core.StartStep:
-		h.mu.Lock()
-		h.ids[e.Key] = e.ID
-		h.mu.Unlock()
-		go func() { finish(h.start(e)) }()
+		h.ids.Set(e.Key, e.ID)
+		complete(func() core.Input { return h.m.Start(e) })
 	case core.StopStep:
-		go func() { h.stop(e.Key, e.Step, false); finish(core.Stopped{ID: e.ID, Index: e.Index}) }()
+		complete(func() core.Input { return h.m.Stop(e) })
 	case core.DeleteStep:
-		go func() { h.destroy(e); finish(core.Deleted{ID: e.ID, Index: e.Index}) }()
+		complete(func() core.Input { return h.m.Delete(e) })
 	case core.RemoveLease:
-		go func() {
-			if err := h.p.Kill(e.Key, "", "TERM", 10*time.Second); err != nil {
-				fmt.Fprintf(os.Stderr, "l5check: remove %s: %v\n", e.ID, err)
-			}
-			os.RemoveAll(filepath.Join(string(h.root), string(e.Key)))
-			finish(core.Deleted{ID: e.ID, Index: -1})
-		}()
+		complete(func() core.Input { return h.m.Remove(e) })
 	case core.CheckListeners:
-		go func() { finish(h.check(e)) }()
+		done(h.check(e))
 	case core.Lower, core.StartAdded, core.StopAdded, core.StartExec, core.StopCall,
 		core.JournalLease, core.JournalCall, core.Tombstone, core.AskOwners, core.Reply:
 		panic(fmt.Sprintf("l5check: a pg lease issued %T", e))
 	}
 }
 
-// env is what the executor gives every process of a step: PATH, then the
-// login variables, then the step's own, TMPDIR last (§5.2).
-func env(vars []core.EnvVar) []string {
-	out := []string{"PATH=" + string(vars[0].Value)}
-	for _, k := range []string{"HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ"} {
-		if v, ok := os.LookupEnv(k); ok {
-			out = append(out, k+"="+v)
-		}
-	}
-	for _, v := range vars[1:] {
-		out = append(out, v.Key+"="+string(v.Value))
-	}
-	return out
-}
-
-func (h *harness) start(e core.StartStep) core.Input {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(e.Within)*time.Second)
-	defer cancel()
-	fail := func(kind core.CauseKind, err error) core.Input {
-		return core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: kind, Line: err.Error()}}
-	}
-	switch st := e.Step.(type) {
-	case core.Dir:
-		path := filepath.Join(string(h.root), string(e.Key), st.Name)
-		if err := os.MkdirAll(path, 0o700); err != nil {
-			return fail(core.KindJob, err)
-		}
-		var fi os.FileInfo
-		fi, _ = os.Stat(path)
-		dev, ino := devIno(fi)
-		return core.Started{ID: e.ID, Index: e.Index, Run: core.DirMade{Path: core.AbsPath(path), Dev: dev, Ino: ino}}
-	case core.Template:
-		cl, got, err := h.store.Start(ctx, h.p, e.Key, st, env(e.Env))
-		h.mu.Lock()
-		h.got[e.ID] = got
-		h.mu.Unlock()
-		if err != nil {
-			return fail(core.KindNotReady, err)
-		}
-		return core.Started{ID: e.ID, Index: e.Index, Run: cl}
-	case core.Proc:
-		if e.Restart {
-			h.stop(e.Key, st, false)
-		}
-		dir := filepath.Join(string(h.root), string(e.Key))
-		logf, err := os.OpenFile(filepath.Join(dir, st.Name+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err != nil {
-			return fail(core.KindJob, err)
-		}
-		defer logf.Close()
-		ph, err := h.p.Spawn(e.Key, st.Name, platform.SpawnSpec{Exe: st.Exe, Argv: words(st.Argv), Env: env(e.Env), Dir: core.AbsPath(dir), Stdio: [3]*os.File{nil, logf, logf}})
-		if err != nil {
-			return fail(core.KindJob, err)
-		}
-		exit := h.p.Watch(ph)
-		if err := h.ready(ctx, e, st, exit); err != nil {
-			h.stop(e.Key, st, false)
-			return fail(core.KindNotReady, err)
-		}
-		ids, err := pg.AtReady(st.Name, core.AbsPath(dir), ph.Pid)
-		if err != nil {
-			h.stop(e.Key, st, false)
-			return fail(core.KindJob, err)
-		}
-		go func() {
-			x := <-exit
-			h.post(func() { h.exe.Deliver(core.Exited{ID: e.ID, Step: st.Name, H: ph, Exit: x}) })
-		}()
-		return core.Started{ID: e.ID, Index: e.Index, Run: core.ProcUp{H: ph, Since: now(), SysV: ids}}
-	default:
-		return fail(core.KindJob, fmt.Errorf("l5check runs no %T", st))
-	}
-}
-
-// ready runs the step's probe command until it exits 0.
-func (h *harness) ready(ctx context.Context, e core.StartStep, st core.Proc, exit <-chan core.ExitInfo) error {
-	probe, ok := st.Ready.(core.ProbeCmd)
-	if !ok {
-		return nil
-	}
-	argv := words(probe.Argv)
-	for {
-		ph, err := h.p.Spawn(e.Key, st.Name, platform.SpawnSpec{Exe: core.AbsPath(argv[0]), Argv: argv, Env: env(e.Env)})
-		if err != nil {
-			return err
-		}
-		x := <-h.p.Watch(ph)
-		if x.Code == 0 {
-			return nil
-		}
-		select {
-		case x := <-exit:
-			return fmt.Errorf("%s exited %d before ready", st.Name, x.Code)
-		case <-ctx.Done():
-			return fmt.Errorf("%s not ready within %ds", st.Name, e.Within)
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-}
-
-// stop stops a step's processes: its stop signal (INT for Postgres) with
-// the kind's grace, then KILL; a scratch folder goes; a template's cut
-// build is stopped by INT.
-func (h *harness) stop(k core.Key, st core.Step, data bool) {
-	switch st := st.(type) {
-	case core.Proc:
-		sig, grace := st.StopSignal, 10*time.Second
-		if sig == "" {
-			sig = "TERM"
-		}
-		if st.StopGrace > 0 {
-			grace = time.Duration(st.StopGrace) * time.Second
-		}
-		if err := h.p.Kill(k, st.Name, sig, grace); err != nil {
-			fmt.Fprintf(os.Stderr, "l5check: stop %s/%s: %v\n", k, st.Name, err)
-		}
-	case core.Template:
-		h.p.Kill(k, st.Name, "INT", pg.StopGrace)
-	case core.Dir:
-		if st.Class == core.Scratch || data {
-			os.RemoveAll(filepath.Join(string(h.root), string(k), st.Name))
-		}
-	default:
-	}
-}
-
-// destroy is a DeleteStep: stop by signal and grace, then KILL; reclaim
-// the SysV ids a KILLed postmaster left (§5.1); remove data.
-func (h *harness) destroy(e core.DeleteStep) {
-	h.stop(e.Key, e.Step, true)
-	var pid int
-	var ids []core.SysVID
-	switch run := e.Run.(type) {
-	case core.ProcUp:
-		pid, ids = run.H.Pid, run.SysV
-	case core.ProcDown:
-		pid, ids = run.Last.Pid, run.SysV
-	default:
-	}
-	if len(ids) > 0 {
-		if _, err := pg.Reclaim(pid, ids); err != nil {
-			fmt.Fprintf(os.Stderr, "l5check: reclaim %s: %v\n", e.ID, err)
-		}
-	}
-}
-
+// check answers CheckListeners on the loop: each port's listener among the
+// members of the lease and the leases it needs, as the daemon's check
+// does without its members cache.
 func (h *harness) check(e core.CheckListeners) core.Input {
-	h.mu.Lock()
-	var key core.Key
-	for k, id := range h.ids {
-		if id == e.ID {
-			key = k
-		}
-	}
-	h.mu.Unlock()
-	ms, _ := h.p.Members(key)
-	members := platform.Handles(ms)
+	st := h.exe.State()
 	out := core.Checked{ID: e.ID, Now: now(), Load: h.p.Load()}
+	l := st.Leases[e.ID]
+	if l == nil {
+		return out
+	}
+	closure := core.NeedClosure(st, l)
 	for _, port := range e.Ports {
-		l := core.Listener{Port: port}
-		if pid, ok := h.p.ListenerOf(port, members); ok {
-			if m, _, ok := h.p.MemberOf(pid); ok {
-				l.Found, l.Owner = true, m
+		lst := core.Listener{Port: port}
+		for _, c := range closure {
+			ms, _ := h.p.Members(c.Key)
+			if _, ok := h.p.ListenerOf(port, platform.Handles(ms)); ok {
+				lst.Found, lst.Owner = true, core.LeaseMark{ID: c.ID}
+				break
 			}
 		}
-		out.Listeners = append(out.Listeners, l)
-	}
-	return out
-}
-
-func words(ws []core.Word) []string {
-	out := make([]string, len(ws))
-	for i, w := range ws {
-		out[i] = string(w)
+		out.Listeners = append(out.Listeners, lst)
 	}
 	return out
 }

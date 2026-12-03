@@ -6,7 +6,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/platform"
@@ -33,11 +32,6 @@ func bins() map[string]string {
 		}
 	}
 	return out
-}
-
-func devIno(fi os.FileInfo) (uint64, uint64) {
-	st := fi.Sys().(*syscall.Stat_t)
-	return uint64(st.Dev), st.Ino
 }
 
 // parseIpcs reads macOS `ipcs -m -s`: rows "m <id> <key> …" and "s <id> <key> …".
