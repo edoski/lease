@@ -922,12 +922,18 @@ func (o *oracle) reply(rep core.Reply, r *req) {
 	if l == nil {
 		return
 	}
+	// the oracle's own statement of "a lease it needs": its need steps' and
+	// its client's needs' children, at any depth (core.NeedClosure is the code's)
 	closure := map[core.LeaseID]bool{l.ID: true}
 	for changed := true; changed; {
 		changed = false
 		for id := range closure {
 			if x := s.st.Leases[id]; x != nil {
-				for _, run := range x.Runs {
+				runs := slices.Clone(x.Runs)
+				for _, a := range x.Added {
+					runs = append(runs, a.Run)
+				}
+				for _, run := range runs {
 					if h, ok := run.(core.NeedHeld); ok && !closure[h.ID] {
 						closure[h.ID], changed = true, true
 					}

@@ -487,3 +487,20 @@ func TestSpawnRefusesAnUnknownStopSignal(t *testing.T) {
 		}
 	}
 }
+
+// A port the launcher's client need serves is the lease's own (I8: a lease
+// it needs): the next use's check finds it in the child and stays ready, as
+// the daemon's check attributes it.
+func TestAClientNeedServesTheLeasesPort(t *testing.T) {
+	s, l := readyLauncher(t, true)
+	lowerings := 0
+	c := replyTo(driveLowering(t, s, need(l, 2, pgNeed(`{}`)), lowerPG(&lowerings)), 2).Lease
+	Reduce(s, Use{Req: 3, Caller: testOwner, ID: l.ID})
+	effs := Reduce(s, Checked{ID: l.ID, Listeners: []Listener{{Port: 20000, Found: true, Owner: LeaseMark{ID: c, Step: "postgres"}}}})
+	if rep := replyTo(effs, 3); rep == nil || rep.Refusal != nil {
+		t.Fatalf("a use whose port the client's need serves replied %+v", rep)
+	}
+	if _, ready := l.State.(Ready); !ready {
+		t.Fatalf("the lease is %#v, want ready", l.State)
+	}
+}

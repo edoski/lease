@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"net"
-	"slices"
 	"strconv"
 	"time"
 
@@ -22,7 +21,7 @@ func (d *Daemon) check(e core.CheckListeners) core.Input {
 	if l == nil {
 		return out
 	}
-	closure := d.closure(st, l)
+	closure := core.NeedClosure(st, l)
 	rescanned := false
 	for _, port := range e.Ports {
 		lst := core.Listener{Port: port}
@@ -48,30 +47,6 @@ func (d *Daemon) check(e core.CheckListeners) core.Input {
 			}
 		}
 		out.Listeners = append(out.Listeners, lst)
-	}
-	return out
-}
-
-// closure is l and every lease it needs, at any depth.
-func (d *Daemon) closure(st *core.State, l *core.Lease) []*core.Lease {
-	out := []*core.Lease{l}
-	for i := 0; i < len(out) && i < 64; i++ {
-		x := out[i]
-		holds := func(id core.LeaseID) {
-			if c := st.Leases[id]; c != nil && !slices.Contains(out, c) {
-				out = append(out, c)
-			}
-		}
-		for _, run := range x.Runs {
-			if h, ok := run.(core.NeedHeld); ok {
-				holds(h.ID)
-			}
-		}
-		for _, a := range x.Added {
-			if h, ok := a.Run.(core.NeedHeld); ok {
-				holds(h.ID)
-			}
-		}
 	}
 	return out
 }

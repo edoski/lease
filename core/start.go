@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 )
 
@@ -399,23 +400,30 @@ func (r *red) mine(l *Lease, lst Listener) bool {
 	if !ok {
 		return false
 	}
-	return slices.Contains(r.closure(l), m.ID)
+	return slices.ContainsFunc(NeedClosure(r.s, l), func(x *Lease) bool { return x.ID == m.ID })
 }
 
-func (r *red) closure(l *Lease) []LeaseID {
-	ids := []LeaseID{l.ID}
-	for i := 0; i < len(ids); i++ {
-		x := r.s.Leases[ids[i]]
-		if x == nil {
-			continue
-		}
-		for _, run := range x.Runs {
-			if h, ok := run.(NeedHeld); ok && !slices.Contains(ids, h.ID) {
-				ids = append(ids, h.ID)
+// NeedClosure is l and every lease it needs, at any depth: through its need
+// steps and through its client's needs (I8, "a lease it needs").
+func NeedClosure(s *State, l *Lease) []*Lease {
+	out := []*Lease{l}
+	held := func(run StepRun) {
+		if h, ok := run.(NeedHeld); ok {
+			if c := s.Leases[h.ID]; c != nil && !slices.Contains(out, c) {
+				out = append(out, c)
 			}
 		}
 	}
-	return ids
+	for i := 0; i < len(out); i++ {
+		x := out[i]
+		for _, run := range x.Runs {
+			held(run)
+		}
+		for _, name := range slices.Sorted(maps.Keys(x.Added)) {
+			held(x.Added[name].Run)
+		}
+	}
+	return out
 }
 
 // served answers every waiter of a ready lease: gets with exports, exec
