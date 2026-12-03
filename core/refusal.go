@@ -56,6 +56,9 @@ type Refusal struct {
 	Port  uint16  `json:"port,omitempty"`
 }
 
+// Line is the line an agent reads (§4.2): "lease: " and Error().
+func (r *Refusal) Line() string { return "lease: " + r.Error() }
+
 // Error is the line after "lease: ".
 func (r *Refusal) Error() string {
 	line := string(r.Class) + ": " + r.Cause

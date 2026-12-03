@@ -98,7 +98,7 @@ func usage() {
 // `lease: <class>: <cause>; next: <command>`, then up to eight log lines.
 // Every failure the CLI reports is printed here.
 func printRefusal(rf *core.Refusal, log []string) {
-	fmt.Fprintln(os.Stderr, "lease: "+rf.Error())
+	fmt.Fprintln(os.Stderr, rf.Line())
 	for i, l := range log {
 		if i == 8 {
 			break

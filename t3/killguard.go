@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/edoski/lease/core"
 )
 
 // Runner runs a read-only command and returns its standard output. The hook
@@ -39,12 +41,9 @@ func KillGuard(in HookInput, caller string, run Runner) HookOutput {
 		if len(f) < 3 || !slices.Contains(args[1:], f[0]) || sameOwner(caller, f[2]) {
 			continue
 		}
-		return HookOutput{&hookSpecific{
-			Event:    "PreToolUse",
-			Decision: "deny",
-			Reason: fmt.Sprintf("lease: refused: this kill would hit pid %s of lease %s, owned by %s; next: lease why %s, or leave it to its owner",
-				f[0], f[1], f[2], f[0]),
-		}}
+		rf := &core.Refusal{Class: core.ClassRefused, Cause: fmt.Sprintf("this kill would hit pid %s of lease %s, owned by %s", f[0], f[1], f[2]),
+			Next: "lease why " + f[0] + ", or leave it to its owner"}
+		return HookOutput{&hookSpecific{Event: "PreToolUse", Decision: "deny", Reason: rf.Line()}}
 	}
 	return HookOutput{}
 }
