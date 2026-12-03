@@ -109,6 +109,8 @@ type pending struct {
 	freed int64
 	head  string // the caller's HEAD, for the drift warning
 	hold  *core.Lease
+	// api: the client method, its body decoded once
+	method core.ClientMethod
 }
 
 // until is what a stop or rm waits for before it answers.

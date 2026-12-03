@@ -1,0 +1,43 @@
+package wire
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/edoski/lease/core"
+)
+
+// Each method's body decodes once into the core's method; a body of
+// another shape is bad params, and a method no daemon serves is contract.
+func TestClientMethod(t *testing.T) {
+	for body, want := range map[string]core.ClientMethod{
+		`port {"name":"web"}`:    core.ClientPort{Name: "web"},
+		`release {"name":"web"}`: core.ClientRelease{Name: "web"},
+		`spawn {"name":"svc","argv":["/bin/sleep","9"],"env":{"B":"2","A":"1"},"ready":"tcp:web","stop":["/bin/kill"],"stop_signal":"INT"}`: core.ClientSpawn{Proc: core.Proc{
+			Name: "svc", Exe: "/bin/sleep", Argv: []core.Word{"/bin/sleep", "9"}, Env: []core.EnvVar{{Key: "A", Value: "1"}, {Key: "B", Value: "2"}},
+			Ready: core.ProbeTCP{Port: "web"}, Stop: core.Hook{Argv: []core.Word{"/bin/kill"}}, StopSignal: "INT"}},
+		`need {"name":"db","kind":"pg","params":{"major":"17","extensions":["vector"]}}`: core.ClientNeed{Need: core.Need{Name: "db",
+			Of: core.NeedKind{Kind: "pg", Params: []byte(`{"extensions":["vector"],"major":"17"}`)}}},
+		`need {"name":"db","recipe":"dev"}`: core.ClientNeed{Need: core.Need{Name: "db", Of: core.NeedRecipe{Recipe: "dev", Params: map[string]string{}}}},
+	} {
+		method, b, _ := strings.Cut(body, " ")
+		got, rf := (&Request{Method: method, Body: []byte(b)}).ClientMethod()
+		if rf != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %#v %v, want %#v", body, got, rf, want)
+		}
+	}
+	for body, class := range map[string]core.Class{
+		`port {"name":5}`: core.ClassRefused, `release []`: core.ClassRefused, `spawn {"argv":"/bin/sleep"}`: core.ClassRefused,
+		`spawn {"name":"s"}`: core.ClassRefused, `spawn {"argv":["/x"],"ready":"udp:web"}`: core.ClassRefused,
+		`need {"name":"db"}`: core.ClassRefused, `need {"name":"db","kind":"pg","recipe":"dev"}`: core.ClassRefused,
+		`need {"name":"db","kind":"pg","params":[1]}`: core.ClassRefused, `need {"name":"db","recipe":"dev","params":{"a":1}}`: core.ClassRefused,
+		`frob {}`: core.ClassContract, `hello {}`: core.ClassContract,
+	} {
+		method, b, _ := strings.Cut(body, " ")
+		got, rf := (&Request{Method: method, Body: []byte(b)}).ClientMethod()
+		if rf == nil || rf.Class != class || (class == core.ClassRefused && !strings.HasPrefix(rf.Cause, "bad params: ")) {
+			t.Errorf("%s: %#v %v, want a %s refusal", body, got, rf, class)
+		}
+	}
+}

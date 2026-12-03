@@ -36,3 +36,16 @@ func TestAClientBodyThatIsNoJSONIsRefused(t *testing.T) {
 		t.Errorf("got\n%s\nwant\n%s", got, want)
 	}
 }
+
+// A body that does not decode as its method's is refused as bad params:
+// port and release ignored their decode errors, so a port's bad body read
+// as an empty name and a release's released nothing and answered ok.
+func TestAClientBodyThatDoesNotDecodeIsRefused(t *testing.T) {
+	calls := [][]string{{"port", `{"name":5}`}, {"release", `{"name":["web"]}`}, {"port", `[]`},
+		{"spawn", `{"name":"svc","argv":"/bin/sleep"}`}, {"need", `{"name":1}`}}
+	for i, got := range clientLines(t, false, calls...) {
+		if !strings.Contains(got, "\nlease: refused: bad params: ") || !strings.HasSuffix(got, "exit 2") {
+			t.Errorf("%s: %s", calls[i], got)
+		}
+	}
+}

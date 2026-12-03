@@ -389,7 +389,7 @@ $ lease api frob
 lease: contract: lease-client/1 has no method frob
 exit 2
 $ lease api spawn {}
-lease: refused: spawn needs argv
+lease: refused: bad params: spawn needs argv
 exit 2
 $ lease api spawn {"name":"svc","argv":["node"]}
 lease: refused: argv[0] "node" is not absolute
@@ -404,7 +404,7 @@ $ lease api port {"name":"exec-x"}
 lease: refused: bad name "exec-x"
 exit 2
 $ lease api need {}
-lease: refused: need takes {name, kind or recipe, params}
+lease: refused: bad params: need takes {name, kind or recipe, params}
 exit 2
 $ lease api need {"name":"db","kind":"frob"}
 lease: refused: no kind frob
@@ -422,7 +422,7 @@ $ lease api need {"name":"db","recipe":"frob"}
 lease: no-recipe: frob
 exit 2
 $ lease api need {"name":"db","recipe":"dev","params":{"flavour":1}}
-lease: refused: a recipe need's params are strings
+lease: refused: bad params: a recipe need's params are strings
 exit 2
 $ lease api port {"name":"p"}
 exit 0

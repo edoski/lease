@@ -444,91 +444,36 @@ func (d *Daemon) exportsOf(l *core.Lease) ([]core.EnvVar, error) {
 
 // ---------- lease-client/1 ----------
 
-// clientMethods is what hello lists.
-var clientMethods = []string{"hello", "port", "spawn", "need", "release"}
-
 func (d *Daemon) api(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 	m, h, ok := d.p.MemberOf(peer.Pid)
 	ok = ok && h.Same(peer) // the member at the peer's pid is the peer, not a process that reused it
-	if r.Method == "hello" {
+	if r.Method == wire.MethodHello {
 		d.hello(c, r, m, ok)
 		return
 	}
-	var method core.ClientMethod
-	switch r.Method {
-	case "port":
-		var b struct{ Name string }
-		json.Unmarshal(r.Body, &b)
-		method = core.ClientPort{Name: b.Name}
-	case "release":
-		var b struct{ Name string }
-		json.Unmarshal(r.Body, &b)
-		method = core.ClientRelease{Name: b.Name}
-	case "spawn":
-		p, err := parseSpawn(r.Body)
-		if err != nil {
-			refuse(c, r, core.Refuse(core.ClassRefused, "%v", err))
-			return
-		}
-		method = core.ClientSpawn{Proc: p}
-	case "need":
-		d.need(c, r, m, ok)
-		return
-	default:
-		refuse(c, r, core.Refuse(core.ClassContract, "lease-client/1 has no method %s", r.Method))
+	method, rf := r.ClientMethod()
+	if rf != nil {
+		refuse(c, r, rf)
 		return
 	}
-	id, _ := d.newReq(c, r)
-	if _, isPort := method.(core.ClientPort); isPort {
+	switch mt := method.(type) {
+	case core.ClientPort:
 		d.probeBusy(8)
+	case core.ClientNeed:
+		if nk, isKind := mt.Need.Of.(core.NeedKind); isKind {
+			if _, ok := d.kinds.Kind(nk.Kind); !ok {
+				refuse(c, r, core.Refuse(core.ClassRefused, "no kind %s", nk.Kind))
+				return
+			}
+		}
+	case core.ClientSpawn, core.ClientRelease:
+	}
+	id, p := d.newReq(c, r)
+	p.method = method
+	if _, isNeed := method.(core.ClientNeed); isNeed {
+		d.arm(id, p, r.Max) // a need waits for its child lease, bounded as a get
 	}
 	d.deliver(core.Client{Req: id, Now: d.now(), Peer: m, PeerOK: ok, Method: method})
-}
-
-// spawnReq is spawn's request body (§5.4).
-type spawnReq struct {
-	Name        string            `json:"name"`
-	Argv        []string          `json:"argv"`
-	Cwd         string            `json:"cwd"`
-	Env         map[string]string `json:"env"`
-	Ready       string            `json:"ready"`
-	ReadyWithin int               `json:"ready_within"`
-	Stop        []string          `json:"stop"`
-	StopWithin  int               `json:"stop_within"`
-	StopSignal  string            `json:"stop_signal"`
-}
-
-func parseSpawn(b []byte) (core.Proc, error) {
-	var s spawnReq
-	if err := json.Unmarshal(b, &s); err != nil {
-		return core.Proc{}, err
-	}
-	if len(s.Argv) == 0 {
-		return core.Proc{}, fmt.Errorf("spawn needs argv")
-	}
-	p := core.Proc{Name: s.Name, Exe: core.AbsPath(s.Argv[0]), Cwd: core.RelPath(s.Cwd),
-		ReadyWithin: core.Seconds(max(s.ReadyWithin, 0)), StopSignal: core.Signal(s.StopSignal)}
-	for _, a := range s.Argv {
-		p.Argv = append(p.Argv, core.Word(a))
-	}
-	keys := make([]string, 0, len(s.Env))
-	for k := range s.Env {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		p.Env = append(p.Env, core.EnvVar{Key: k, Value: core.Word(s.Env[k])})
-	}
-	for _, a := range s.Stop {
-		p.Stop.Argv = append(p.Stop.Argv, core.Word(a))
-	}
-	p.Stop.Within = core.Seconds(max(s.StopWithin, 0))
-	pr, err := core.ParseProbe(s.Ready)
-	if err != nil {
-		return core.Proc{}, err
-	}
-	p.Ready = pr
-	return p, nil
 }
 
 func (d *Daemon) hello(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
@@ -557,7 +502,7 @@ func (d *Daemon) hello(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 		Dirs     map[string]string `json:"dirs"`
 		Methods  []string          `json:"methods"`
 		Added    map[string]added  `json:"added"`
-	}{Protocol: "lease-client/1", Lease: string(l.ID), Step: lm.Step, Dir: d.leaseDir(l.Key), Dirs: map[string]string{}, Methods: clientMethods, Added: map[string]added{}}
+	}{Protocol: "lease-client/1", Lease: string(l.ID), Step: lm.Step, Dir: d.leaseDir(l.Key), Dirs: map[string]string{}, Methods: wire.ClientMethods, Added: map[string]added{}}
 	for i, st := range l.Plan.Steps {
 		if dm, ok := l.Runs[i].(core.DirMade); ok {
 			out.Dirs[st.StepName()] = string(dm.Path)
@@ -589,73 +534,29 @@ func (d *Daemon) stateOf(id core.LeaseID) string {
 }
 
 func (d *Daemon) apiBody(p *pending, rep core.Reply) json.RawMessage {
-	switch p.req.Method {
-	case "port":
+	switch m := p.method.(type) {
+	case core.ClientPort:
 		if len(rep.Ports) > 0 {
 			b, _ := json.Marshal(map[string]uint16{"port": rep.Ports[0]})
 			return b
 		}
-	case "spawn":
-		var s spawnReq
-		json.Unmarshal(p.req.Body, &s)
+	case core.ClientSpawn:
 		if l := d.exe.State().Leases[rep.Lease]; l != nil {
-			if up, ok := l.Added[s.Name].Run.(core.ProcUp); ok {
+			if up, ok := l.Added[m.Proc.Name].Run.(core.ProcUp); ok {
 				b, _ := json.Marshal(map[string]int{"pid": up.H.Pid})
 				return b
 			}
 		}
-	case "need":
+	case core.ClientNeed:
 		ex := map[string]string{}
 		for _, e := range rep.Exports {
 			ex[e.Key] = string(e.Value)
 		}
 		b, _ := json.Marshal(map[string]any{"exports": ex})
 		return b
+	case core.ClientRelease:
 	}
 	return json.RawMessage("{}")
-}
-
-// need is lease-client/1's need: a kind, as a recipe's needs entry gives
-// one, held by the caller's lease and answered with its exports (§5.4).
-func (d *Daemon) need(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
-	var b struct {
-		Name   string          `json:"name"`
-		Kind   string          `json:"kind"`
-		Recipe string          `json:"recipe"`
-		Params json.RawMessage `json:"params"`
-	}
-	if err := json.Unmarshal(r.Body, &b); err != nil || b.Name == "" || (b.Kind == "") == (b.Recipe == "") {
-		refuse(c, r, core.Refuse(core.ClassRefused, "need takes {name, kind or recipe, params}"))
-		return
-	}
-	n := core.Need{Name: b.Name}
-	if b.Kind != "" {
-		if _, ok := d.kinds.Kind(b.Kind); !ok {
-			refuse(c, r, core.Refuse(core.ClassRefused, "no kind %s", b.Kind))
-			return
-		}
-		var params map[string]any
-		if len(b.Params) > 0 {
-			if err := json.Unmarshal(b.Params, &params); err != nil {
-				refuse(c, r, core.Refuse(core.ClassRefused, "params: %v", err))
-				return
-			}
-		}
-		canon, _ := json.Marshal(params) // map keys sorted: the same params give the same bytes
-		n.Of = core.NeedKind{Kind: b.Kind, Params: canon}
-	} else {
-		params := map[string]string{}
-		if len(b.Params) > 0 {
-			if err := json.Unmarshal(b.Params, &params); err != nil {
-				refuse(c, r, core.Refuse(core.ClassRefused, "a recipe need's params are strings"))
-				return
-			}
-		}
-		n.Of = core.NeedRecipe{Recipe: b.Recipe, Params: params}
-	}
-	id, p := d.newReq(c, r)
-	d.arm(id, p, r.Max)
-	d.deliver(core.Client{Req: id, Now: d.now(), Peer: m, PeerOK: ok, Method: core.ClientNeed{Need: n}})
 }
 
 // ---------- the verbs that only read ----------
