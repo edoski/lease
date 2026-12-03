@@ -25,7 +25,7 @@ lease setup container       # Mac: Apple container and its kernel; Linux: checks
 lease doctor
 ```
 
-`lease setup` installs the LaunchAgent `dev.lease` (Mac) or `lease.socket` and `lease.service` (Linux) with P5's settings, writes the machine config if it is missing, and, when `lease-t3` sits beside the binary, runs `lease-t3 install --config` and adds it to `[owner] sources`. `LEASE_ROOT` and `--label` make a test install beside the real one.
+`lease setup` installs the LaunchAgent `dev.lease` (Mac) or `lease.socket` and `lease.service` (Linux) with P5's settings, writes the machine config if it is missing, and, when `lease-t3` sits beside the binary, runs `lease-t3 install --config` and adds it to `[owner] sources`, beside any source already listed. `lease setup pg <major>` sets `[pg.bin] <major>`, replacing a folder an earlier setup recorded. Every edit of machine config, `lease-t3 install`'s included, goes through `config.Edit` (`Add` to a string array, `Put` a string): in place, comments kept, all its changes or none, written atomically (a temp file, fsync, rename) and only when `config.Load` would take the result. `LEASE_ROOT` and `--label` make a test install beside the real one.
 
 `lease doctor --strays` lists a container as a stray when it has no `lease.mark` label, or when its mark names a lease the daemon no longer holds (edoski/lease#13), each with `next: container rm -f <name>` (`docker rm -f` on Linux).
 

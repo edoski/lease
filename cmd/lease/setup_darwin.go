@@ -53,7 +53,7 @@ func setupPG(root core.AbsPath, major string) int {
 	if _, err := os.Stat(filepath.Join(bin, "postgres")); err != nil {
 		refuse(core.Refuse(core.ClassUnsatisfiable, "Homebrew has no postgresql@%s at %s", major, bin))
 	}
-	if err := setConfigLine(root, "pg.bin", fmt.Sprintf("%q", major), fmt.Sprintf("%q", bin)); err != nil {
+	if err := recordPGBin(root, major, bin); err != nil {
 		refused(err.Error(), "")
 	}
 	fmt.Printf("PG=%s BIN=%s\n", major, bin)

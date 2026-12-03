@@ -103,13 +103,11 @@ func labelOr(l string) string {
 // writeConfig makes the machine config if it is missing and adds lease-t3
 // when it sits beside this binary: its installer's two lines, and its path
 // in [owner] sources. Its answers stay in shadow mode until [owner] acting
-// lists "t3" (L9).
+// lists "t3" (L9). Every edit goes through config.Edit.
 func writeConfig(root core.AbsPath, self string) error {
 	path := config.Path(root)
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		if err := os.WriteFile(path, []byte("# lease machine config (docs/design.md §2.3, §5, §6)\n[owner]\nfrom = [\"$LEASE_OWNER\"]\n"), 0o600); err != nil {
-			return err
-		}
+	if _, err := config.Edit(path, config.Add{Table: "owner", Key: "from", Value: "$LEASE_OWNER", Fresh: config.DefaultFrom}); err != nil {
+		return err
 	}
 	t3bin := filepath.Join(filepath.Dir(self), "lease-t3")
 	if _, err := os.Stat(t3bin); err != nil {
@@ -118,73 +116,14 @@ func writeConfig(root core.AbsPath, self string) error {
 	if out, err := exec.Command(t3bin, "install", "--config", path).CombinedOutput(); err != nil {
 		return fmt.Errorf("lease-t3 install: %v: %s", err, out)
 	}
-	c, err := config.Load(root)
-	if err != nil {
-		return err
-	}
-	for _, s := range c.Owner.Sources {
-		if s == t3bin {
-			return nil
-		}
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	text := string(b)
-	line := fmt.Sprintf("sources = [%q]", t3bin)
-	if len(c.Owner.Sources) > 0 {
-		return fmt.Errorf("%s: [owner] sources lists %v; add %q by hand", path, c.Owner.Sources, t3bin)
-	}
-	i := strings.Index(text, "[owner]\n")
-	if i < 0 {
-		text += "\n[owner]\n" + line + "\n"
-	} else {
-		i += len("[owner]\n")
-		text = text[:i] + line + "\n" + text[i:]
-	}
-	return replaceConfig(root, text)
+	_, err := config.Edit(path, config.Add{Table: "owner", Key: "sources", Value: t3bin, Fresh: []string{t3bin}})
+	return err
 }
 
-// replaceConfig writes text as the machine config only if it parses as one.
-func replaceConfig(root core.AbsPath, text string) error {
-	check := filepath.Join(string(root), ".config-check")
-	os.MkdirAll(check, 0o700)
-	defer os.RemoveAll(check)
-	if err := os.WriteFile(config.Path(core.AbsPath(check)), []byte(text), 0o600); err != nil {
-		return err
-	}
-	if _, err := config.Load(core.AbsPath(check)); err != nil {
-		return fmt.Errorf("the edited config would not parse, so it is left as it was: %v", err)
-	}
-	path := config.Path(root)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(text), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-// setConfigLine adds "<key> = <value>" under [table], once.
-func setConfigLine(root core.AbsPath, table, key, value string) error {
-	path := config.Path(root)
-	b, _ := os.ReadFile(path)
-	text := string(b)
-	header := "[" + table + "]\n"
-	entry := key + " = " + value + "\n"
-	if strings.Contains(text, header) {
-		i := strings.Index(text, header) + len(header)
-		if strings.Contains(text[i:], "\n"+entry) || strings.HasPrefix(text[i:], entry) {
-			return nil
-		}
-		text = text[:i] + entry + text[i:]
-	} else {
-		if text != "" && !strings.HasSuffix(text, "\n") {
-			text += "\n"
-		}
-		text += "\n" + header + entry
-	}
-	return replaceConfig(root, text)
+// recordPGBin records major's bin folder in [pg.bin], replacing another.
+func recordPGBin(root core.AbsPath, major, bin string) error {
+	_, err := config.Edit(config.Path(root), config.Put{Table: "pg.bin", Key: major, Value: bin})
+	return err
 }
 
 func runShown(name string, args ...string) error {

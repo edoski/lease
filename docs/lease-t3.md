@@ -65,7 +65,7 @@ One JSON object per line each way. The §5.3 sketch plus a request `id`, echoed 
 ## For L8
 
 - Start `lease-t3` with no arguments as a child, stdio piped; it serves until stdin closes. Its stderr is for logs.
-- Machine config's path is not in the design; `lease-t3 install --config <path>` takes it. It adds `"t3:thread/$T3CODE_THREAD_ID"` to `[owner] from` (writing `["$LEASE_OWNER", …]` when the key is absent) and `"T3CODE_THREAD_ID"` to `[spawn] drop_env`. It edits in place, keeps comments, is idempotent, and refuses a layout it cannot edit safely (dotted keys, inline tables, a comment inside the array) without touching the file.
+- Machine config's path is not in the design; `lease-t3 install --config <path>` takes it. It adds `"t3:thread/$T3CODE_THREAD_ID"` to `[owner] from` (writing `["$LEASE_OWNER", …]` when the key is absent) and `"T3CODE_THREAD_ID"` to `[spawn] drop_env`. It edits through `config.Edit`, lease's one editor of machine config: in place, keeping comments, idempotent, both lines or neither, written atomically (a temp file, fsync, rename) and only when `config.Load` would take the result; it refuses a layout it cannot edit safely (dotted keys, inline tables, a comment inside the array) without touching the file.
 - The kill guard calls `lease owns <pid…>` and expects one line per leased pid, `<pid> <lease-id> <owner>` (`wire.Owned`, read with `wire.ParseOwned`), nothing for an unleased pid, exit 0. For a lease owned by `call:<id>`, print the call's own owner. A failure or no `lease` on `PATH` lets the kill through.
 
 ## The hooks (enabled at L9)

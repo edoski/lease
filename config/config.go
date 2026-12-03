@@ -76,37 +76,48 @@ func Socket(root core.AbsPath) string { return filepath.Join(string(root), "d.so
 
 // Load reads root's config; a missing file is the empty config.
 func Load(root core.AbsPath) (*Config, error) {
-	c := &Config{}
 	b, err := os.ReadFile(Path(root))
 	if errors.Is(err, os.ErrNotExist) {
+		c := &Config{}
 		c.Owner.From = DefaultFrom
 		return c, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	md, err := toml.Decode(string(b), c)
+	c, err := parse(b)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %v", Path(root), err)
 	}
+	return c, nil
+}
+
+// parse reads a config's text and checks it as Load does: no unknown key,
+// absolute paths, sizes as the code that uses them reads them.
+func parse(b []byte) (*Config, error) {
+	c := &Config{}
+	md, err := toml.Decode(string(b), c)
+	if err != nil {
+		return nil, err
+	}
 	if un := md.Undecoded(); len(un) > 0 {
-		return nil, fmt.Errorf("%s: unknown key %s", Path(root), un[0])
+		return nil, fmt.Errorf("unknown key %s", un[0])
 	}
 	if c.Owner.From == nil {
 		c.Owner.From = DefaultFrom
 	}
 	for _, p := range append(slices.Clone(c.Owner.Sources), c.Members.Skip...) {
 		if !filepath.IsAbs(p) {
-			return nil, fmt.Errorf("%s: %q is not an absolute path", Path(root), p)
+			return nil, fmt.Errorf("%q is not an absolute path", p)
 		}
 	}
 	for m, b := range c.PG.Bin {
 		if !filepath.IsAbs(b) {
-			return nil, fmt.Errorf("%s: [pg.bin] %s = %q is not absolute", Path(root), m, b)
+			return nil, fmt.Errorf("[pg.bin] %s = %q is not absolute", m, b)
 		}
 	}
 	if err := c.checkSizes(); err != nil {
-		return nil, fmt.Errorf("%s: %v", Path(root), err)
+		return nil, err
 	}
 	return c, nil
 }
