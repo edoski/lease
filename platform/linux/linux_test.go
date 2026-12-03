@@ -62,6 +62,7 @@ func TestConformance(t *testing.T) {
 		},
 		Helper:    self,
 		Listeners: ssListeners,
+		Handle:    HandleOf,
 		Hidden:    []string{self, "conformance-helper", "undumpable"},
 	})
 }

@@ -309,7 +309,7 @@ func (p *Linux) proc(pid int, scopes map[int]scoped) (platform.Proc, bool) {
 	if !ok || st.dead {
 		return platform.Proc{}, false
 	}
-	x := platform.Proc{H: core.ProcHandle{Pid: pid, StartUs: st.startUs}, Parent: st.ppid, Pgid: st.pgrp}
+	x := platform.Proc{H: core.ProcHandle{Pid: pid, StartUs: st.startUs}, Parent: st.ppid, Pgid: st.pgrp, Name: st.comm}
 	sc, in := scopes[pid]
 	if scopes == nil {
 		if k, step, unit, ok := p.unitOf(readCgroup(pid)); ok {
@@ -372,25 +372,29 @@ func (p *Linux) scopes() (map[int]scoped, error) {
 	return out, nil
 }
 
-// scan resolves every live process.
-func (p *Linux) scan() (map[int]platform.Member, error) {
+// scan reads and resolves every live process.
+func (p *Linux) scan() ([]platform.Proc, map[int]platform.Member, error) {
 	scopes, err := p.scopes()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	pids, err := allPids()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	r := p.resolver(scopes)
-	out := map[int]platform.Member{}
+	var procs []platform.Proc
+	found := map[int]platform.Member{}
 	for _, pid := range pids {
 		if m, ok := r.Of(pid); ok {
-			out[pid] = m
+			found[pid] = m
+		}
+		if x, ok := r.Proc(pid); ok {
+			procs = append(procs, x)
 		}
 	}
 	p.remember(r.Closed())
-	return out, nil
+	return procs, found, nil
 }
 
 // remember keeps what the closure found (rule 4) until the process exits,
@@ -435,7 +439,7 @@ func (p *Linux) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
 
 // where is every member whose tag matches, ordered by pid.
 func (p *Linux) where(match func(platform.Tag) bool) ([]platform.Member, error) {
-	found, err := p.scan()
+	_, found, err := p.scan()
 	if err != nil {
 		return nil, err
 	}
@@ -486,16 +490,18 @@ func (p *Linux) Kill(k core.Key, step string, sig core.Signal, grace time.Durati
 	return nil
 }
 
-// KillCall stops everything carrying the call's mark, as Kill a step's. A
-// call's command runs in its caller's tree, under no cgroup of lease's, so
-// every signal goes by pidfd.
-func (p *Linux) KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
-	found, err := platform.Kill{
-		What:    "call " + string(c),
-		Targets: func() ([]platform.Member, error) { return p.where(func(t platform.Tag) bool { return t.Call == c }) },
-		Same:    p.Same, Send: p.signal,
+// KillCall stops what a call left (platform.CallTargets), as Kill a step's.
+// A call's command runs in its caller's tree, under no cgroup of lease's,
+// so every signal goes by pidfd.
+func (p *Linux) KillCall(c core.CallID, groups []core.ProcHandle, sig core.Signal, grace time.Duration) ([]platform.Member, error) {
+	return platform.Kill{
+		What: "call " + string(c),
+		Targets: func() ([]platform.Member, error) {
+			procs, found, err := p.scan()
+			return platform.CallTargets(procs, found, c, groups), err
+		},
+		Same: p.Same, Send: p.signal,
 	}.Run(sig, grace)
-	return platform.Handles(found), err
 }
 
 // HandleOf is pid's handle, its pid and start time since boot; false if it

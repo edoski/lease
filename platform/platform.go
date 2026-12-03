@@ -34,10 +34,12 @@ type Platform interface {
 	// to grace, then kills what is left, until none is left. Every signal is
 	// sent by verified identity (I3).
 	Kill(l core.Key, step string, sig core.Signal, grace time.Duration) error
-	// KillCall is Kill for everything carrying a call's mark: what a
-	// `lease run` or `lease exec` command left when its CLI exits (§2.3).
-	// It returns the processes it found carrying the mark.
-	KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error)
+	// KillCall is Kill for what a `lease run` or `lease exec` command left
+	// when its CLI exits (§2.3): everything carrying the call's mark, and
+	// every process in one of groups, the process groups its command and
+	// its exec's wrap lead, each named by its leader's handle as recorded
+	// (CallTargets). It returns what its first read found.
+	KillCall(c core.CallID, groups []core.ProcHandle, sig core.Signal, grace time.Duration) ([]Member, error)
 	// Watch reports h's exit once; at once if h is no longer that process.
 	// The channel carries that one ExitInfo and is never closed, so a second
 	// receive blocks instead of reading a zero ExitInfo, which is exit 0.

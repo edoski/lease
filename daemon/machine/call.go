@@ -55,9 +55,8 @@ func (m *Machine) startExec(e core.StartExec, x Exec) {
 		return
 	}
 	dir := string(core.TmpDir(m.root, e.Key, e.Mark.Step))
-	if g := readPgid(dir); g.id > 0 {
+	if h, ok := readPgid(dir); ok {
 		// started before a restart: the wrap, its recorded root, still runs
-		h := core.ProcHandle{Pid: g.id, StartUs: g.start}
 		if !m.p.Same(h) {
 			code, ok := readExit(status)
 			if !ok {
@@ -111,7 +110,7 @@ func (m *Machine) startExec(e core.StartExec, x Exec) {
 		m.ev.ExecDone(e.Call, wireRunFailed)
 		return
 	}
-	writePgid(string(core.TmpDir(m.root, e.Key, e.Mark.Step)), group{id: h.Pid, start: h.StartUs}) // the wrap leads its own session
+	writePgid(string(core.TmpDir(m.root, e.Key, e.Mark.Step)), h) // the wrap leads its own session
 	exit := m.p.Watch(h)
 	m.ev.ExecRoots(e.Call, []core.ProcHandle{h})
 	go func() {
@@ -142,32 +141,28 @@ func readExit(path string) (int, bool) {
 // removes the call's folder. It returns what it stopped, for the CLI's line,
 // and an error when something carrying the mark may survive.
 func (m *Machine) stopCall(e core.StopCall) ([]string, error) {
-	var stopped []string
-	seen := map[int]bool{}
-	describe := func(pids []int) {
-		for _, pid := range pids {
-			if !seen[pid] {
-				seen[pid] = true
-				stopped = append(stopped, fmt.Sprintf("%s, pid %d", ProcName(pid), pid))
-			}
+	step := "exec-" + string(e.Call)
+	dirs := []core.AbsPath{core.CallTmpDir(m.root, e.Call)}
+	if e.Exec != "" {
+		dirs = append(dirs, core.TmpDir(m.root, e.Key, step))
+	}
+	var groups []core.ProcHandle // the command's, and the exec wrap's
+	for _, dir := range dirs {
+		if h, ok := readPgid(string(dir)); ok {
+			groups = append(groups, h)
 		}
 	}
-	callDir := string(core.CallTmpDir(m.root, e.Call))
-	describe(groupMembers(readPgid(callDir)))
-	found, kerr := m.p.KillCall(e.Call, "TERM", Grace)
-	for _, h := range found {
-		describe([]int{h.Pid})
+	found, kerr := m.p.KillCall(e.Call, groups, "TERM", Grace)
+	var stopped []string
+	for _, x := range found {
+		stopped = append(stopped, fmt.Sprintf("%s, pid %d", x.Name, x.H.Pid))
 	}
-	killGroup(readPgid(callDir), Grace)
 	if e.Exec != "" {
-		step := "exec-" + string(e.Call)
-		left := m.stepMembers(e.Key, step)
-		if len(left) > 0 {
+		if left := m.stepMembers(e.Key, step); len(left) > 0 {
 			if err := m.p.Kill(e.Key, step, "TERM", Grace); err != nil {
 				kerr = errors.Join(kerr, err)
 			}
 		}
-		killGroup(readPgid(string(core.TmpDir(m.root, e.Key, step))), Grace)
 		os.RemoveAll(string(core.TmpDir(m.root, e.Key, step)))
 		os.Remove(m.logPath(e.Key, step))
 	}

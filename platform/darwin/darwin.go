@@ -162,7 +162,7 @@ func (d *Darwin) of(k core.Key, step string) ([]platform.Member, error) {
 
 // where is every member whose tag matches, ordered by pid.
 func (d *Darwin) where(match func(platform.Tag) bool) ([]platform.Member, error) {
-	all, err := d.scan()
+	_, all, err := d.scan()
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +177,7 @@ func (d *Darwin) where(match func(platform.Tag) bool) ([]platform.Member, error)
 }
 
 func (d *Darwin) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
-	all, err := d.scan()
+	_, all, err := d.scan()
 	if err != nil {
 		return nil, core.ProcHandle{}, false
 	}
@@ -197,13 +197,13 @@ func (d *Darwin) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
 
 // scan reads the process table once, resolves membership, and remembers
 // every member found until its process exits (§6).
-func (d *Darwin) scan() (map[int]platform.Member, error) {
+func (d *Darwin) scan() ([]platform.Proc, map[int]platform.Member, error) {
 	d.mu.Lock()
 	gen := d.seq
 	d.mu.Unlock()
 	procs, err := d.tab.read()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	calls := d.calls()
 	d.mu.Lock()
@@ -219,10 +219,10 @@ func (d *Darwin) scan() (map[int]platform.Member, error) {
 	if stamps, changed := remember(d.stamps, found, procs, gen, d.seq); changed {
 		d.stamps = stamps
 		if err := writeStamps(d.stampsPath(), stamps); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return found, nil
+	return procs, found, nil
 }
 
 // calls lists the open calls by their folders, <root>/c/<call>/.
@@ -244,12 +244,12 @@ func (d *Darwin) Kill(k core.Key, step string, sig core.Signal, grace time.Durat
 	return err
 }
 
-// KillCall stops everything carrying the call's mark, as Kill stops a step's.
-func (d *Darwin) KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
-	found, err := d.kill("call "+string(c), func() ([]platform.Member, error) {
-		return d.where(func(t platform.Tag) bool { return t.Call == c })
+// KillCall stops what a call left (platform.CallTargets), as Kill a step's.
+func (d *Darwin) KillCall(c core.CallID, groups []core.ProcHandle, sig core.Signal, grace time.Duration) ([]platform.Member, error) {
+	return d.kill("call "+string(c), func() ([]platform.Member, error) {
+		procs, found, err := d.scan()
+		return platform.CallTargets(procs, found, c, groups), err
 	}).Run(sig, grace)
-	return platform.Handles(found), err
 }
 
 func (d *Darwin) kill(what string, targets func() ([]platform.Member, error)) platform.Kill {

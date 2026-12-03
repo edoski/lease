@@ -2,8 +2,9 @@
 // L1 and L2, one at a time, and shows a run that fails without it.
 //
 // A guard is an `if` line tagged `// guard:I<n>` or `// guard:L<n>`: in
-// core/ and world/, the simulation's seeded runs check it; in daemon/, the
-// daemon's in-process tests do, each naming the invariant it finds broken
+// core/ and world/, the simulation's seeded runs check it; in daemon/ and
+// platform/ (the rules the fake shares with both backends), the daemon's
+// in-process tests do, each naming the invariant it finds broken
 // as "violates I<n>: …". Removing a guard makes its condition false, so the
 // branch it guards never runs. Each removal is built in a scratch copy of
 // the packages those runs need, and runs until the first violation. It
@@ -50,7 +51,7 @@ var (
 
 // tagged is where guards live, and the run that checks each: the seeded
 // runs for the core and the executor, the daemon's own tests for it.
-var tagged = map[string]string{"core": "seeds", "world": "seeds", "daemon": "daemon"}
+var tagged = map[string]string{"core": "seeds", "world": "seeds", "daemon": "daemon", "platform": "daemon"}
 
 func main() {
 	only := flag.String("only", "", "check only this invariant's guards, e.g. I5")

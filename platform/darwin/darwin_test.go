@@ -55,6 +55,7 @@ func TestConformance(t *testing.T) {
 		},
 		Helper:    self,
 		Listeners: lsofListeners,
+		Handle:    HandleOf,
 		Hidden:    []string{"/bin/sleep", "3600"}, // an Apple binary: macOS 27 hides its environment from a non-root reader
 	})
 }

@@ -8,6 +8,7 @@ package fake
 import (
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,6 +43,7 @@ type Platform struct {
 type Proc struct {
 	H    core.ProcHandle
 	Spec platform.SpawnSpec // as spawned: Env holds its TMPDIR mark
+	Pgid int                // its process group: its own pid, or Group's leader's
 	f    *Platform
 	exit *core.ExitInfo
 	subs []chan core.ExitInfo
@@ -99,20 +101,30 @@ func (f *Platform) Start(env ...string) *Proc {
 	return f.add(platform.SpawnSpec{Env: env})
 }
 
+// Group is a process that no spawn started, live, with env, in leader's
+// process group: what a call's command started, say.
+func (f *Platform) Group(leader *Proc, env ...string) *Proc {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := f.add(platform.SpawnSpec{Env: env})
+	p.Pgid = leader.H.Pid
+	return p
+}
+
 // Outside makes h, a real process outside the fake (the test's own, say,
 // as the CLI of a call it opens), one the fake watches as live until its
 // Exit.
 func (f *Platform) Outside(h core.ProcHandle) *Proc {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	p := &Proc{H: h, f: f}
+	p := &Proc{H: h, Pgid: h.Pid, f: f}
 	f.procs[h.Pid] = p
 	return p
 }
 
 func (f *Platform) add(s platform.SpawnSpec) *Proc {
 	f.next++
-	p := &Proc{H: core.ProcHandle{Pid: f.next, StartUs: int64(f.next)}, Spec: s, f: f}
+	p := &Proc{H: core.ProcHandle{Pid: f.next, StartUs: int64(f.next)}, Spec: s, Pgid: f.next, f: f}
 	f.procs[p.H.Pid] = p
 	return p
 }
@@ -207,7 +219,7 @@ func (f *Platform) Members(k core.Key) ([]platform.Member, error) {
 	var out []platform.Member
 	for _, p := range f.live() {
 		if key, step, call, ok := p.mark(f); ok && call == "" && key == k {
-			out = append(out, platform.Member{H: p.H, Tag: platform.Tag{Key: key, Step: step}})
+			out = append(out, platform.Member{H: p.H, Name: p.Name(), Tag: platform.Tag{Key: key, Step: step}})
 		}
 	}
 	return out, nil
@@ -255,7 +267,9 @@ func (f *Platform) Kill(k core.Key, step string, sig core.Signal, grace time.Dur
 	return nil
 }
 
-func (f *Platform) KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
+// KillCall ends what platform.CallTargets names over the fake's processes:
+// the call's marked ones and those of its recorded groups.
+func (f *Platform) KillCall(c core.CallID, groups []core.ProcHandle, sig core.Signal, grace time.Duration) ([]platform.Member, error) {
 	s, err := platform.SignalOf(sig)
 	if err != nil {
 		return nil, err
@@ -263,19 +277,22 @@ func (f *Platform) KillCall(c core.CallID, sig core.Signal, grace time.Duration)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.kills = append(f.kills, "call "+string(c)+" "+string(sig)+" "+grace.String())
-	var found []core.ProcHandle
+	var procs []platform.Proc
+	marked := map[int]platform.Member{}
 	for _, p := range f.live() {
-		if _, _, call, ok := p.mark(f); ok && call == c {
-			found = append(found, p.H)
+		procs = append(procs, platform.Proc{H: p.H, Pgid: p.Pgid, Name: p.Name()})
+		if key, step, call, ok := p.mark(f); ok {
+			marked[p.H.Pid] = platform.Member{H: p.H, Name: p.Name(), Tag: platform.Tag{Key: key, Step: step, Call: call}}
 		}
 	}
+	found := platform.CallTargets(procs, marked, c, groups)
 	if f.failKill != nil {
 		if err := f.failKill("", "", c); err != nil {
 			return found, err
 		}
 	}
-	for _, h := range found {
-		f.procs[h.Pid].end(core.ExitInfo{Code: 128 + int(s), Signal: sig})
+	for _, m := range found {
+		f.procs[m.H.Pid].end(core.ExitInfo{Code: 128 + int(s), Signal: sig})
 	}
 	return found, nil
 }
@@ -343,6 +360,15 @@ func (f *Platform) live() []*Proc {
 		}
 	}
 	return out
+}
+
+// Name is the process's command name: its program's base name, "fake"
+// for one no spawn started.
+func (p *Proc) Name() string {
+	if p.Spec.Exe == "" {
+		return "fake"
+	}
+	return filepath.Base(string(p.Spec.Exe))
 }
 
 // String names the process for a test's message.

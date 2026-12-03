@@ -37,6 +37,9 @@ type Harness struct {
 	// Listeners is the OS's own answer: the pids with a TCP socket
 	// listening on port (ss on Linux, lsof on macOS).
 	Listeners func(port uint16) ([]int, error)
+	// Handle is a live process's handle, as a call's CLI records its
+	// command's group leader.
+	Handle func(pid int) (core.ProcHandle, bool)
 	// Hidden is the argv of a lasting process of this user whose
 	// environment the OS hides from this user (an Apple binary on macOS,
 	// a non-dumpable process on Linux).
@@ -414,7 +417,9 @@ func (s *suite) lateBorn(t *testing.T) {
 
 // killCall: KillCall takes every process carrying the call's mark, a
 // TERM-ignoring one after the grace and a child it started included, and
-// leaves another call's, a lease's member and a foreign process alone.
+// every process of a recorded group, which carries no mark; it leaves
+// another call's, a lease's member, a foreign process, and a group whose
+// recorded leader is not the process at its pid (I3).
 func (s *suite) killCall(t *testing.T) {
 	p, root, k := s.setup(t)
 	dir := t.TempDir()
@@ -428,6 +433,11 @@ func (s *suite) killCall(t *testing.T) {
 	otherCmd := s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(core.CallTmpDir(root, other))}, "sleep")
 	foreign := s.outside(t, s.h.Helper, []string{"TMPDIR=/tmp"}, "sleep")
 	member := s.spawn(t, p, k, "web", nil, "sleep")
+	grp := s.outside(t, s.h.Helper, []string{"TMPDIR=/tmp/group"}, "spawn", s.h.Helper, filepath.Join(dir, "grpchild"))
+	grpChild := waitPid(t, filepath.Join(dir, "grpchild"))
+	stale := s.outside(t, s.h.Helper, []string{"TMPDIR=/tmp/stale"}, "sleep")
+	groups := []core.ProcHandle{s.handle(t, grp.Process.Pid), s.handle(t, stale.Process.Pid)}
+	groups[1].StartUs++ // the process at the recorded leader's pid is another one now
 	for _, pid := range []int{cmd.Process.Pid, child, stubborn.Process.Pid} {
 		if m, _, ok := p.MemberOf(pid); !ok || m != (core.Mark(core.CallMark{ID: call})) {
 			t.Fatalf("MemberOf(%d) = %v %v, want the call", pid, m, ok)
@@ -435,32 +445,44 @@ func (s *suite) killCall(t *testing.T) {
 	}
 	grace := 300 * time.Millisecond
 	start := time.Now()
-	found, err := p.KillCall(call, "TERM", grace)
+	found, err := p.KillCall(call, groups, "TERM", grace)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := pids(found); !slices.Contains(got, cmd.Process.Pid) || !slices.Contains(got, child) || !slices.Contains(got, stubborn.Process.Pid) || len(got) != 3 {
-		t.Errorf("KillCall found %v, want the command, its child and the stubborn one", got)
+	want := []int{cmd.Process.Pid, child, stubborn.Process.Pid, grp.Process.Pid, grpChild}
+	slices.Sort(want)
+	if got := pids(platform.Handles(found)); !slices.Equal(got, want) {
+		t.Errorf("KillCall found %v, want the command, its child, the stubborn one and the group's two, %v", got, want)
+	}
+	for _, m := range found {
+		if m.Name == "" {
+			t.Errorf("KillCall found pid %d with no name", m.H.Pid)
+		}
 	}
 	if took := time.Since(start); took < grace {
 		t.Errorf("KillCall took %v, under the %v grace a TERM-ignoring member gets", took, grace)
 	}
 	time.Sleep(50 * time.Millisecond)
-	for _, c := range []*exec.Cmd{cmd, stubborn} {
+	for _, c := range []*exec.Cmd{cmd, stubborn, grp} {
 		if !reaped(c) {
 			t.Errorf("pid %d of the call alive after KillCall", c.Process.Pid)
 		}
 	}
-	if alive(child) {
-		t.Errorf("the call's child %d alive after KillCall", child)
+	for _, pid := range []int{child, grpChild} {
+		if alive(pid) {
+			t.Errorf("the call's child %d alive after KillCall", pid)
+		}
 	}
 	if reaped(otherCmd) || reaped(foreign) {
 		t.Error("another call's process or a foreign one died")
 	}
+	if reaped(stale) {
+		t.Error("violates I3: a group whose recorded leader is not the process at its pid was killed")
+	}
 	if !p.Same(member) {
 		t.Error("a lease's member died with the call")
 	}
-	if again, err := p.KillCall(call, "TERM", grace); err != nil || len(again) != 0 {
+	if again, err := p.KillCall(call, groups, "TERM", grace); err != nil || len(again) != 0 {
 		t.Errorf("a second KillCall: %v %v", again, err)
 	}
 }
@@ -508,6 +530,15 @@ func once(t *testing.T, ch <-chan core.ExitInfo) {
 		t.Errorf("a second receive from a watch got %+v (open %v), want nothing", e, open)
 	case <-time.After(50 * time.Millisecond):
 	}
+}
+
+func (s *suite) handle(t *testing.T, pid int) core.ProcHandle {
+	t.Helper()
+	h, ok := s.h.Handle(pid)
+	if !ok {
+		t.Fatalf("no handle of pid %d", pid)
+	}
+	return h
 }
 
 // memberHandle waits for pid to be a member: a process just started still

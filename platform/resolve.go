@@ -15,6 +15,7 @@ import (
 type Proc struct {
 	H            core.ProcHandle // Unit set when Scope is
 	Parent, Pgid int
+	Name         string // its command's name, as ps shows it, for messages
 	Exe          string // the executable's path; "" when unreadable
 	Env          bool   // its initial environment is readable
 	Tmpdir       string // TMPDIR of that environment; "" when unreadable or unset
@@ -30,9 +31,10 @@ type Tag struct {
 	Call core.CallID
 }
 
-// Member is a live process and its tag.
+// Member is a live process, its tag and its command's name.
 type Member struct {
-	H core.ProcHandle
+	H    core.ProcHandle
+	Name string
 	Tag
 }
 
@@ -117,13 +119,22 @@ func (r *Resolver) get(pid int) *Proc {
 	return out
 }
 
-// Of is pid's membership: its handle, as read, and its tag.
+// Of is pid's membership: its handle and name, as read, and its tag.
 func (r *Resolver) Of(pid int) (Member, bool) {
 	t, ok := r.of(pid)
 	if !ok {
 		return Member{}, false
 	}
-	return Member{H: r.read[pid].H, Tag: t}, true
+	p := r.read[pid]
+	return Member{H: p.H, Name: p.Name, Tag: t}, true
+}
+
+// Proc is pid as the resolver read it, reading it if it has not.
+func (r *Resolver) Proc(pid int) (Proc, bool) {
+	if p := r.get(pid); p != nil {
+		return *p, true
+	}
+	return Proc{}, false
 }
 
 // Closed is every member rule 4 found, the ones only the closure names.
@@ -170,7 +181,7 @@ func (r *Resolver) rules(pid int) (Tag, bool) {
 	}
 	t, ok := r.closure(p)
 	if ok {
-		r.closed = append(r.closed, Member{H: p.H, Tag: t})
+		r.closed = append(r.closed, Member{H: p.H, Name: p.Name, Tag: t})
 	}
 	return t, ok
 }

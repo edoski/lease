@@ -3,50 +3,30 @@ package daemon
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
-	"syscall"
 	"testing"
-	"time"
 
+	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/daemon/machine"
+	"github.com/edoski/lease/platform/fake"
 	"github.com/edoski/lease/wire"
 )
 
-// group is a process group as a call's CLI records it: its id and its
-// leader's start time.
-type group struct {
-	id    int
-	start int64
-}
-
-// record writes g in a call's folder as the CLI does (cmd/lease's
-// writePgid): "<id> <start>" in .pgid.
-func (g group) record(t *testing.T, dir string) {
+// record writes a group in a call's folder as the CLI does (cmd/lease's
+// writePgid): its leader's "<pid> <start>" in .pgid.
+func record(t *testing.T, dir string, leader core.ProcHandle) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, ".pgid"), []byte(fmt.Sprintf("%d %d", g.id, g.start)), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".pgid"), []byte(fmt.Sprintf("%d %d", leader.Pid, leader.StartUs)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// groupOf starts a real sleep in a process group of its own, as a call's
-// command runs, reaped as soon as it exits; the test's end kills it.
-func groupOf(t *testing.T) (*exec.Cmd, <-chan struct{}, group) {
-	t.Helper()
-	cmd := exec.Command("sleep", "60")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	exited := make(chan struct{})
-	go func() { cmd.Wait(); close(exited) }()
-	t.Cleanup(func() { cmd.Process.Kill(); <-exited })
-	h, ok := machine.HandleOf(cmd.Process.Pid)
-	if !ok {
-		t.Fatalf("no handle of pid %d", cmd.Process.Pid)
-	}
-	return cmd, exited, group{id: cmd.Process.Pid, start: h.StartUs}
+// groupOf is a call's command as it runs: a leader of its own process
+// group and a child in it, neither carrying a mark.
+func (r *rig) groupOf() (leader, child *fake.Proc) {
+	leader = r.p.Start()
+	return leader, r.p.Group(leader)
 }
 
 // openCall opens a call for the test's own process, as `lease run` does,
@@ -66,26 +46,27 @@ func (r *rig) openCall() string {
 }
 
 // A call's end stops its command's process group, recorded in the call's
-// folder with its leader's start time (daemon/machine/group.go): the group's live
-// members are named in the end's reply, then the group is signalled until
-// it is gone. A process carrying the call's mark is killed by it too.
+// folder with its leader's start time: the daemon hands it to KillCall,
+// whose targets (platform.CallTargets) take the group's processes, named in
+// the end's reply. A process carrying the call's mark is killed by it too.
 func TestACallsEndKillsItsRecordedGroup(t *testing.T) {
 	r := newRig(t)
 	tmp := r.openCall()
-	cmd, exited, g := groupOf(t)
-	g.record(t, tmp)
+	leader, child := r.groupOf()
+	record(t, tmp, leader.H)
 	marked := r.p.Start("TMPDIR=" + tmp)
+	ended := r.p.Watch(leader.H)
 	rep := r.ok(r.do(wire.Request{Op: wire.OpEnd, Owner: r.owner}), "end")
-	select {
-	case <-exited:
-	case <-time.After(5 * time.Second):
+	if leader.Alive() || child.Alive() {
 		t.Fatal("the call's group outlived its end")
 	}
-	if ws := cmd.ProcessState.Sys().(syscall.WaitStatus); !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
-		t.Errorf("the group's leader ended %v, want by TERM", cmd.ProcessState)
+	if x := <-ended; x.Signal != core.SigTERM {
+		t.Errorf("the group's leader ended %+v, want by TERM", x)
 	}
-	if want := fmt.Sprintf("sleep, pid %d", g.id); !slices.Contains(rep.Stopped, want) {
-		t.Errorf("stopped = %q, want %q", rep.Stopped, want)
+	for _, p := range []*fake.Proc{leader, child, marked} {
+		if want := fmt.Sprintf("fake, pid %d", p.H.Pid); !slices.Contains(rep.Stopped, want) {
+			t.Errorf("stopped = %q, want %q", rep.Stopped, want)
+		}
 	}
 	if marked.Alive() {
 		t.Error("a process carrying the call's mark outlived its end")
@@ -101,14 +82,13 @@ func TestACallsEndKillsItsRecordedGroup(t *testing.T) {
 func TestACallsEndSparesAGroupThatIsNotTheRecordedOne(t *testing.T) {
 	r := newRig(t)
 	tmp := r.openCall()
-	_, exited, g := groupOf(t)
-	g.start++ // the pid's process is not the one the call recorded
-	g.record(t, tmp)
+	leader, child := r.groupOf()
+	stale := leader.H
+	stale.StartUs++ // the pid's process is not the one the call recorded
+	record(t, tmp, stale)
 	rep := r.ok(r.do(wire.Request{Op: wire.OpEnd, Owner: r.owner}), "end")
-	select {
-	case <-exited:
-		violates(t, "I3", "the end of a call signalled group %d, whose leader is not the one recorded", g.id)
-	case <-time.After(300 * time.Millisecond):
+	if !leader.Alive() || !child.Alive() {
+		violates(t, "I3", "the end of a call signalled group %d, whose leader is not the one recorded", stale.Pid)
 	}
 	if len(rep.Stopped) > 0 {
 		t.Errorf("stopped = %q, want nothing", rep.Stopped)

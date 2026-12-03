@@ -4,6 +4,7 @@ package darwin
 
 import (
 	"os"
+	"path/filepath"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -13,6 +14,11 @@ import (
 )
 
 const szomb = 5 // p_stat of a zombie: exited, not yet reaped
+
+// comm is the kernel's name for a process, at most 16 bytes.
+func comm(k *unix.KinfoProc) string {
+	return unix.ByteSliceToString(k.Proc.P_comm[:])
+}
 
 // startUs is a process's start time, the second half of its stamp.
 func startUs(k *unix.KinfoProc) int64 {
@@ -110,12 +116,15 @@ func (t *table) read() ([]platform.Proc, error) {
 		}
 		seen[key] = true
 		keys = append(keys, key)
-		out = append(out, platform.Proc{H: key.h, Parent: int(k.Eproc.Ppid), Pgid: int(k.Eproc.Pgid)})
+		out = append(out, platform.Proc{H: key.h, Parent: int(k.Eproc.Ppid), Pgid: int(k.Eproc.Pgid), Name: comm(k)})
 	}
 	t.fill(miss)
 	for i, key := range keys {
 		a := t.got[key]
 		out[i].Exe, out[i].Env, out[i].Tmpdir = a.exe, a.env, a.tmpdir
+		if a.exe != "" {
+			out[i].Name = filepath.Base(a.exe) // ps's comm: p_comm is cut at 16 bytes
+		}
 	}
 	for key := range t.cache {
 		if !seen[key] {

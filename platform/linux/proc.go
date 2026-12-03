@@ -13,6 +13,7 @@ import (
 const ticksUs = 10_000
 
 type stat struct {
+	comm       string // the kernel's name for it, as ps shows it
 	ppid, pgrp int
 	startUs    int64 // since boot: stable across clock changes, unlike btime
 	dead       bool  // a zombie or exiting: no process to signal
@@ -24,7 +25,8 @@ func readStat(pid int) (stat, bool) {
 		return stat{}, false
 	}
 	i := bytes.LastIndexByte(b, ')')
-	if i < 0 {
+	j := bytes.IndexByte(b, '(')
+	if i < 0 || j < 0 || j > i {
 		return stat{}, false
 	}
 	f := strings.Fields(string(b[i+1:]))
@@ -37,7 +39,7 @@ func readStat(pid int) (stat, bool) {
 	if err != nil {
 		return stat{}, false
 	}
-	return stat{ppid: ppid, pgrp: pgrp, startUs: ticks * ticksUs, dead: f[0] == "Z" || f[0] == "X"}, true
+	return stat{comm: string(b[j+1 : i]), ppid: ppid, pgrp: pgrp, startUs: ticks * ticksUs, dead: f[0] == "Z" || f[0] == "X"}, true
 }
 
 // readTmp is the TMPDIR of pid's initial environment. readable is false when
