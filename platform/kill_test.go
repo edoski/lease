@@ -174,3 +174,22 @@ func TestKillOfNoTargetsReturnsAtOnce(t *testing.T) {
 		t.Errorf("Run = %#v %v, want an empty first read", first, err)
 	}
 }
+
+// In the KILL phase the loop reads its targets again on an exit or every
+// 100 ms, as in the grace, not every 5 ms: on macOS each read is a scan of
+// every process and a membership resolve.
+func TestKillRereadsItsTargetsEvery100msWhileKilling(t *testing.T) {
+	w := newProcs(10)
+	until := time.Now().Add(400 * time.Millisecond)
+	w.onSig = func(h core.ProcHandle, s syscall.Signal) {
+		if time.Now().Before(until) {
+			w.alive[h] = true // outlives KILL for 400 ms, as a process in the kernel does
+		}
+	}
+	if _, err := w.kill("aaaaa/web", core.SigTERM, 0); err != nil {
+		t.Fatal(err)
+	}
+	if w.reads > 10 {
+		t.Errorf("%d reads of the targets in 400 ms of KILL, want one each 100 ms and one at the exit", w.reads)
+	}
+}

@@ -15,9 +15,9 @@ const KillCap = 5 * time.Second
 
 // Kill is one kill as both backends run it: sig to each target once, by
 // verified identity, up to grace for them to go, then KILL until none is
-// left. While it waits it checks the targets it knows every 5 ms, and reads
-// them again when one exits or every 100 ms, so a target born during the
-// stop, such as a launcher's late child, gets sig too.
+// left. In both phases it checks the targets it knows every 5 ms, and
+// reads them again when one exits or every 100 ms, so a target born during
+// the stop, such as a launcher's late child, gets sig too, or KILL.
 type Kill struct {
 	What    string                   // what is killed, for the error: "<key>/<step>", "call <id>"
 	Targets func() ([]Member, error) // the targets alive now, by pid
@@ -42,7 +42,7 @@ func (k Kill) Run(sig core.Signal, grace time.Duration) ([]Member, error) {
 	for {
 		now := time.Now()
 		gone := slices.ContainsFunc(ms, func(m Member) bool { return !k.Same(m.H) })
-		if first == nil || gone || now.Sub(read) >= 100*time.Millisecond || !killing.IsZero() {
+		if first == nil || gone || now.Sub(read) >= 100*time.Millisecond {
 			if ms, err = k.Targets(); err != nil {
 				return first, err
 			}
