@@ -165,6 +165,22 @@ func portArg(argv []core.Word) uint16 {
 	return 0
 }
 
+// leftovers is what the daemon does with what an earlier run of a proc or
+// job step left: it stops them only on Restart, and a converging
+// launcher's rerun keeps them. A start without Restart over live members
+// runs a second copy beside them.
+func (s *Sim) leftovers(it item, e core.StartStep, keep bool) {
+	if !e.Restart {
+		if ps := s.w.members(e.ID, e.Mark.Step); len(ps) > 0 {
+			s.violate("restart", "%s step %s started without Restart over pid %d of it", e.ID, e.Mark.Step, ps[0].pid)
+		}
+		return
+	}
+	if !keep {
+		s.killLeftovers(it, e)
+	}
+}
+
 // killLeftovers stops what an earlier run of the step left. Over live
 // processes that is a destroy, so its record must be on disk (I1); a
 // launcher's must have had its hook, unless it converges (P3).
@@ -252,7 +268,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			if *token {
 				return
 			}
-			s.killLeftovers(it, e)
+			s.leftovers(it, e, false)
 			if s.w.toolGone[string(st.Exe)] {
 				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "toolchain", Line: string(st.Exe) + " is gone"}})
 				return
@@ -280,9 +296,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			if *token {
 				return
 			}
-			if !(st.Leaves && st.Converges && e.Restart) {
-				s.killLeftovers(it, e)
-			}
+			s.leftovers(it, e, st.Leaves && st.Converges)
 			if s.w.toolGone[string(st.Exe)] {
 				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "toolchain", Line: string(st.Exe) + " is gone"}})
 				return
