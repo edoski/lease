@@ -378,31 +378,48 @@ func (s *suite) killCall(t *testing.T) {
 }
 
 // exitWatch: a spawned process reports its code, also to a watch that comes
-// after its exit, and its killing signal; a
-// process the platform did not spawn reports its exit; a dead handle
-// reports at once.
+// after its exit, and its killing signal; a process the platform did not
+// spawn reports its exit; a dead handle reports at once. Each channel
+// carries one exit and stays open: a second receive gets nothing.
 func (s *suite) exitWatch(t *testing.T) {
 	p, _, k := s.setup(t)
 	h := s.spawn(t, p, k, "job", nil, "exit", "3")
 	time.Sleep(200 * time.Millisecond) // the executor may watch only after it journals
-	if e := recv(t, p.Watch(h)); e.Code != 3 || e.Signal != "" {
+	ch := p.Watch(h)
+	if e := recv(t, ch); e.Code != 3 || e.Signal != "" {
 		t.Errorf("exit 3 watched as %+v", e)
 	}
+	once(t, ch)
 	h = s.spawn(t, p, k, "web", nil, "sleep")
-	ch := p.Watch(h)
+	ch = p.Watch(h)
 	if err := p.Kill(k, "web", "KILL", 0); err != nil {
 		t.Fatal(err)
 	}
 	if e := recv(t, ch); e.Signal != "KILL" || e.Code != 128+9 { // the shell's rule, which agents read in "exited N"
 		t.Errorf("SIGKILL watched as %+v, want KILL and code 137", e)
 	}
+	once(t, ch)
 	root := p.Layout().Root
 	other := s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(core.TmpDir(root, k, "carrier"))}, "sleep")
 	oh := memberHandle(t, p, other.Process.Pid)
 	ch = p.Watch(oh)
 	other.Process.Kill()
 	recv(t, ch)
-	recv(t, p.Watch(h)) // dead: at once
+	once(t, ch)
+	ch = p.Watch(h) // dead: at once
+	recv(t, ch)
+	once(t, ch)
+}
+
+// once: a watch's channel gave its one exit and gives nothing more; a
+// closed channel would give a zero ExitInfo, which reads as exit 0.
+func once(t *testing.T, ch <-chan core.ExitInfo) {
+	t.Helper()
+	select {
+	case e, open := <-ch:
+		t.Errorf("a second receive from a watch got %+v (open %v), want nothing", e, open)
+	case <-time.After(50 * time.Millisecond):
+	}
 }
 
 // memberHandle waits for pid to be a member: a process just started still

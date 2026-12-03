@@ -692,7 +692,6 @@ func (p *Linux) Watch(h core.ProcHandle) <-chan core.ExitInfo {
 			}
 			p.mu.Unlock()
 			ch <- box.info
-			close(ch)
 		}()
 		return ch
 	}
@@ -708,7 +707,6 @@ func (p *Linux) Watch(h core.ProcHandle) <-chan core.ExitInfo {
 			time.Sleep(50 * time.Millisecond)
 		}
 		ch <- core.ExitInfo{Code: -1, OOM: scope != "" && oomKills(scope) > before}
-		close(ch)
 	}
 	fd, err := unix.PidfdOpen(h.Pid, unix.PIDFD_NONBLOCK)
 	switch {

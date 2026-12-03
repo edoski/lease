@@ -36,6 +36,8 @@ type Platform interface {
 	// It returns the processes it found carrying the mark.
 	KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error)
 	// Watch reports h's exit once; at once if h is no longer that process.
+	// The channel carries that one ExitInfo and is never closed, so a second
+	// receive blocks instead of reading a zero ExitInfo, which is exit 0.
 	Watch(h core.ProcHandle) <-chan core.ExitInfo
 	// Same reports whether h is still this pid with this start time.
 	Same(h core.ProcHandle) bool
