@@ -218,8 +218,7 @@ func (o *owners) ask(a core.AskOwners) {
 			}
 		}
 	}
-	o.d.batches++ // the idle exit waits for it; each source's answer is bounded
-	go func() {
+	o.d.offLoop(func() func() { // the idle exit waits for the batch; each source's answer is bounded
 		got := map[core.OwnerURI]core.Answer{}
 		byScheme := map[string][]string{}
 		for _, ow := range a.Owners {
@@ -239,11 +238,8 @@ func (o *owners) ask(a core.AskOwners) {
 				got[ow] = an
 			}
 		}
-		o.d.post(func() {
-			o.d.batches--
-			o.d.deliver(core.Answers{Batch: a.Batch, Got: got})
-		})
-	}()
+		return func() { o.d.deliver(core.Answers{Batch: a.Batch, Got: got}) }
+	})
 }
 
 // phase asks scheme's source for the phases of list, and keeps only the

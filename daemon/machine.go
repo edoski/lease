@@ -32,57 +32,54 @@ const Grace = 10 * time.Second
 
 func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 	d.fault("effect")
-	d.inflight++
-	finish := func(in core.Input) {
-		d.post(func() {
-			d.inflight--
-			d.fault("done")
-			done(in)
-			d.afterReduce()
+	// complete runs the effect off the loop and answers its completion on it
+	complete := func(run func() core.Input) {
+		d.offLoop(func() func() {
+			in := run()
+			return func() {
+				d.fault("done")
+				done(in)
+				d.afterReduce()
+			}
 		})
 	}
 	switch e := j.Effect.(type) {
 	case core.StartStep:
 		d.ids.set(e.Key, e.ID)
-		go func() { finish(d.startStep(e)) }()
+		complete(func() core.Input { return d.startStep(e) })
 	case core.StopStep:
-		go func() {
-			err := d.stopStep(e)
-			finish(core.Stopped{ID: e.ID, Index: e.Index, Err: d.stopFailed("stop "+string(e.ID), err)})
-		}()
+		complete(func() core.Input {
+			return core.Stopped{ID: e.ID, Index: e.Index, Err: d.stopFailed("stop "+string(e.ID), d.stopStep(e))}
+		})
 	case core.DeleteStep:
-		go func() {
-			err := d.deleteStep(e)
-			finish(core.Deleted{ID: e.ID, Index: e.Index, Err: d.stopFailed("delete "+string(e.ID), err)})
-		}()
+		complete(func() core.Input {
+			return core.Deleted{ID: e.ID, Index: e.Index, Err: d.stopFailed("delete "+string(e.ID), d.deleteStep(e))}
+		})
 	case core.RemoveLease:
-		go func() {
-			err := d.removeLease(e)
-			finish(core.Deleted{ID: e.ID, Index: -1, Err: d.stopFailed("remove "+string(e.ID), err)})
-		}()
+		complete(func() core.Input {
+			return core.Deleted{ID: e.ID, Index: -1, Err: d.stopFailed("remove "+string(e.ID), d.removeLease(e))}
+		})
 	case core.Lower:
-		go func() {
+		complete(func() core.Input {
 			in := d.lower(e)
 			if lw, ok := in.(core.Lowered); ok && lw.Err == nil {
 				n := portSteps(lw.Plan) + 8
 				d.post(func() { d.probeBusy(n) })
 			}
-			finish(in)
-		}()
+			return in
+		})
 	case core.CheckListeners:
 		// answered inline, on the loop: it is the ready get's own path, and
 		// a post from the loop to its own bounded queue could block it
-		d.inflight--
 		d.fault("done")
 		done(d.check(e))
 	case core.StartAdded:
 		d.ids.set(e.Key, e.ID)
-		go func() { finish(d.startAdded(e)) }()
+		complete(func() core.Input { return d.startAdded(e) })
 	case core.StopAdded:
-		go func() {
-			err := d.stopAdded(e)
-			finish(core.AddedStopped{ID: e.ID, Name: e.Name, Err: d.stopFailed("stop "+string(e.ID)+" "+e.Name, err)})
-		}()
+		complete(func() core.Input {
+			return core.AddedStopped{ID: e.ID, Name: e.Name, Err: d.stopFailed("stop "+string(e.ID)+" "+e.Name, d.stopAdded(e))}
+		})
 	case core.StartExec:
 		d.ids.set(e.Key, e.ID)
 		cc := d.calls[e.Call]
@@ -90,14 +87,14 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 		if cc != nil {
 			fds, cc.fds = cc.fds, nil // the start owns them now, taken on the loop
 		}
-		go func() { d.startExec(e, cc, fds); finish(core.ExecStarted{Call: e.Call}) }()
+		complete(func() core.Input { d.startExec(e, cc, fds); return core.ExecStarted{Call: e.Call} })
 	case core.StopCall:
 		d.stopping[e.Call] = true
-		go func() {
+		complete(func() core.Input {
 			stopped, err := d.stopCall(e)
 			d.post(func() { d.stoppedOf[e.Call] = stopped })
-			finish(core.CallStopped{Call: e.Call, Err: d.stopFailed("stop call "+string(e.Call), err)})
-		}()
+			return core.CallStopped{Call: e.Call, Err: d.stopFailed("stop call "+string(e.Call), err)}
+		})
 	case core.JournalLease, core.JournalCall, core.Tombstone, core.AskOwners, core.Reply:
 		panic(fmt.Sprintf("daemon: the executor ran %T as an effect", e)) // the executor writes, replies and asks these itself
 	}

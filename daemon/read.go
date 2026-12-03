@@ -31,8 +31,7 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 		return
 	}
 	st := copyState(d.exe.State())
-	d.lowering++ // the idle exit waits for the reply
-	go func() {
+	d.offLoop(func() func() { // the idle exit waits for the reply
 		var out wire.Reply
 		switch r.Op {
 		case wire.OpLs:
@@ -46,8 +45,8 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 		}
 		out.ID = r.ID
 		c.Write(out)
-		d.post(func() { d.lowering--; d.maybeIdle() })
-	}()
+		return func() {}
+	})
 }
 
 // copyState is a deep copy of what the read verbs use.

@@ -51,7 +51,7 @@ func (d *Daemon) doctor(c *wire.Conn, r *wire.Request) {
 		}
 	}
 	pids := r.Pids
-	go func() {
+	d.offLoop(func() func() {
 		for _, pid := range pids {
 			switch m, _, ok := d.p.MemberOf(pid); m := m.(type) {
 			case core.LeaseMark:
@@ -67,7 +67,8 @@ func (d *Daemon) doctor(c *wire.Conn, r *wire.Request) {
 		}
 		b, _ := json.Marshal(rep)
 		c.Write(wire.Reply{ID: r.ID, Body: b})
-	}()
+		return func() {}
+	})
 }
 
 func sysvOf(run core.StepRun) []core.SysVID {

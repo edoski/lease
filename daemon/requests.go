@@ -111,14 +111,11 @@ func (d *Daemon) get(c *wire.Conn, pid int, r *wire.Request) {
 		call = id
 	}
 	if r.For != "" {
-		d.lowering++
-		go func() {
+		d.offLoop(func() func() {
 			anc, err := d.owners.ancestors(owner)
-			d.post(func() {
-				d.lowering--
+			return func() {
 				if err != nil || len(anc) == 0 {
 					refuse(c, r, &core.Refusal{Class: core.ClassRefused, Cause: fmt.Sprintf("--for %s: %s has no known %s", r.For, owner, r.For), Next: "lease get without --for"})
-					d.maybeIdle()
 					return
 				}
 				to := anc[0]
@@ -126,8 +123,8 @@ func (d *Daemon) get(c *wire.Conn, pid int, r *wire.Request) {
 					to = anc[len(anc)-1]
 				}
 				d.getFor(c, r, to, owner, call)
-			})
-		}()
+			}
+		})
 		return
 	}
 	d.getFor(c, r, owner, owner, call)
@@ -151,14 +148,11 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 	if call != "" && !named {
 		owner, caller = core.CallOwner(call), core.CallOwner(call) // a run's own lease lives for the call
 	}
-	d.lowering++
-	go func() {
+	d.offLoop(func() func() {
 		pl, rf := d.planFor(r, name, params)
-		d.post(func() {
-			d.lowering--
+		return func() {
 			if rf != nil {
 				refuse(c, r, rf)
-				d.maybeIdle()
 				return
 			}
 			if pl.name == "" {
@@ -177,8 +171,8 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 			}
 			d.deliver(core.Get{Req: id, Now: d.now(), Owner: owner, Caller: caller, Call: call, Name: pl.name,
 				Ident: pl.ident, Plan: pl.plan, Asked: pl.asked, Key: newKey(d.root), Inputs: pl.inputs})
-		})
-	}()
+		}
+	})
 }
 
 func isReady(l *core.Lease) bool { _, ok := l.State.(core.Ready); return ok }
@@ -219,19 +213,18 @@ func (d *Daemon) stopOrRm(c *wire.Conn, r *wire.Request) {
 	caller := owner
 	if caller != l.Owner {
 		// the owner's ancestors may stop and remove its leases (§4.1)
-		d.lowering++
 		lid := l.ID
-		go func() {
+		d.offLoop(func() func() {
 			anc, _ := d.owners.ancestors(owner)
-			d.post(func() {
-				d.lowering--
-				if l := d.exe.State().Leases[lid]; l != nil && slices.Contains(anc, l.Owner) {
+			return func() {
+				l := d.exe.State().Leases[lid] // as it is now; nil is gone
+				if l != nil && slices.Contains(anc, l.Owner) {
 					d.stopOrRmAs(c, r, l, l.Owner)
 					return
 				}
 				d.stopOrRmAs(c, r, l, owner)
-			})
-		}()
+			}
+		})
 		return
 	}
 	d.stopOrRmAs(c, r, l, caller)
@@ -251,16 +244,14 @@ func (d *Daemon) stopOrRmAs(c *wire.Conn, r *wire.Request, l *core.Lease, caller
 		return
 	}
 	if r.Op == wire.OpRm {
-		d.lowering++
 		lid, dir := l.ID, d.leaseDir(l.Key)
-		go func() {
+		d.offLoop(func() func() {
 			freed := duBytes(dir) // a folder walk, off the loop
-			d.post(func() {
-				d.lowering--
+			return func() {
 				p.freed = freed
 				d.deliver(core.Rm{Req: id, Caller: caller, ID: lid})
-			})
-		}()
+			}
+		})
 		return
 	}
 	d.deliver(core.Stop{Req: id, Caller: caller, ID: l.ID})

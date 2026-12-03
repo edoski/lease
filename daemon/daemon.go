@@ -66,10 +66,7 @@ type Daemon struct {
 	// loop only
 	nextReq   core.ReqID
 	pend      map[core.ReqID]*pending
-	conns     int
-	inflight  int // effects running that no queue tracks
-	batches   int // owner batches asked and not yet answered
-	lowering  int // gets being frozen or lowered off the loop
+	working   int // work in hand (busy)
 	calls     map[core.CallID]*callConn
 	ends      map[core.CallID][]*pending
 	stoppedOf map[core.CallID][]string
@@ -419,10 +416,41 @@ func (d *Daemon) afterReduce() {
 
 // ---------- idle exit (§3, Daemon lifetime) ----------
 
-// idle: no connection, no call, no effect in flight, and no lease with a
-// live process or object or anything queued.
+// busy marks work in hand, which the idle exit waits for: a connection
+// open, an effect running, an owner batch asked, a request frozen, lowered
+// or read off the loop. done, called on the loop, releases it once and
+// checks for the idle exit; a second call does nothing.
+func (d *Daemon) busy() (done func()) {
+	d.working++
+	released := false
+	return func() {
+		if released {
+			return
+		}
+		released = true
+		d.working--
+		d.maybeIdle()
+	}
+}
+
+// offLoop runs work on a goroutine of its own, then what it returns on the
+// loop; the daemon is busy from the call until that has run. All work off
+// the loop that answers back goes through it, but a connection's (serve).
+func (d *Daemon) offLoop(work func() (then func())) {
+	done := d.busy()
+	go func() {
+		then := work()
+		d.post(func() {
+			defer done()
+			then()
+		})
+	}()
+}
+
+// idle: no work in hand, no call, and no lease with a live process or
+// object, anything queued, or a transition under way.
 func (d *Daemon) idle() bool {
-	if d.conns > 0 || d.inflight > 0 || d.lowering > 0 || d.batches > 0 || len(d.until) > 0 {
+	if d.working > 0 {
 		return false
 	}
 	st := d.exe.State()
@@ -526,7 +554,7 @@ func (d *Daemon) accept() {
 // ---------- connections ----------
 
 func (d *Daemon) serve(c *net.UnixConn) {
-	d.conns++
+	done := d.busy() // until the connection closes
 	pid, _ := peerPid(c)
 	conn := wire.NewConn(c)
 	go func() {
@@ -543,6 +571,7 @@ func (d *Daemon) serve(c *net.UnixConn) {
 			d.post(func() { d.handle(conn, pid, &r, fds) })
 		}
 		d.post(func() {
+			defer done()
 			conn.CloseFds()
 			conn.Close()
 			for _, cc := range d.calls {
@@ -554,8 +583,6 @@ func (d *Daemon) serve(c *net.UnixConn) {
 			for id, ps := range d.ends {
 				d.ends[id] = slices.DeleteFunc(ps, func(p *pending) bool { return p.conn == conn })
 			}
-			d.conns--
-			d.maybeIdle()
 		})
 	}()
 }
