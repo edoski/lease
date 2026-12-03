@@ -71,20 +71,20 @@ func copyState(s *core.State) *core.State {
 	return out
 }
 
-func ago(t core.Instant) string {
+func (d *Daemon) ago(t core.Instant) string {
 	if t == 0 {
 		return "-"
 	}
-	d := time.Since(time.UnixMicro(int64(t)))
+	since := d.clock().Sub(time.UnixMicro(int64(t)))
 	switch {
-	case d < time.Minute:
-		return fmt.Sprintf("%ds", int(d.Seconds()))
-	case d < time.Hour:
-		return fmt.Sprintf("%dm", int(d.Minutes()))
-	case d < 48*time.Hour:
-		return fmt.Sprintf("%dh", int(d.Hours()))
+	case since < time.Minute:
+		return fmt.Sprintf("%ds", int(since.Seconds()))
+	case since < time.Hour:
+		return fmt.Sprintf("%dm", int(since.Minutes()))
+	case since < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(since.Hours()))
 	}
-	return fmt.Sprintf("%dd", int(d.Hours()/24))
+	return fmt.Sprintf("%dd", int(since.Hours()/24))
 }
 
 func sorted(st *core.State) []*core.Lease {
@@ -113,7 +113,7 @@ func (d *Daemon) ls(st *core.State, r *wire.Request) string {
 				head = head[:39] + "…"
 			}
 		}
-		fmt.Fprintf(&b, "%-24s %-16s %-9s %-5s %-40s %s\n", l.ID, l.Name, core.StateName(l.State), ago(l.LastUse), head, l.Owner)
+		fmt.Fprintf(&b, "%-24s %-16s %-9s %-5s %-40s %s\n", l.ID, l.Name, core.StateName(l.State), d.ago(l.LastUse), head, l.Owner)
 		if rf := core.Stuck(l); rf != nil {
 			fmt.Fprintf(&b, "    %s\n", rf.Error())
 		}
@@ -259,7 +259,7 @@ func (d *Daemon) whyLease(st *core.State, l *core.Lease) string {
 			fmt.Fprintf(&b, "deleting, stuck: %s\n", rf.Error())
 		}
 	}
-	fmt.Fprintf(&b, "holders: %s; want: %s; idle %s\n", orNone(holders), gradeText(core.Want(st, l)), ago(l.LastUse))
+	fmt.Fprintf(&b, "holders: %s; want: %s; idle %s\n", orNone(holders), gradeText(core.Want(st, l)), d.ago(l.LastUse))
 	if l.Plan.Source.Checkout != "" {
 		fmt.Fprintf(&b, "source: %s at %s\n", l.Plan.Source.Path, short(l.Plan.Source.Head))
 	}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -156,16 +155,8 @@ func newLines(t *testing.T, bin string, c lineCase) *lines {
 	if err != nil {
 		cfg = &config.Config{}
 	}
-	d := &Daemon{
-		root: core.AbsPath(h.root), cfg: cfg, errw: io.Discard, launched: time.Now().Add(time.Hour),
-		p:    &linesPlatform{h: h},
-		loop: make(chan func(), 4096), pend: map[core.ReqID]*pending{}, calls: map[core.CallID]*callConn{},
-		ends: map[core.CallID][]*pending{}, stoppedOf: map[core.CallID][]string{},
-		execRoots: map[core.CallID][]core.ProcHandle{}, recipes: map[core.Hash]*core.RecipeFile{},
-		members: map[core.Key][]core.ProcHandle{}, stopping: map[core.CallID]bool{},
-		ids: map[core.Key]core.LeaseID{}, objPorts: map[uint16]core.LeaseMark{},
-		inputs: newInputCache(),
-	}
+	d := build(Deps{Root: core.AbsPath(h.root), Config: cfg, Platform: &linesPlatform{h: h}})
+	d.launched = time.Now().Add(time.Hour)
 	d.kinds = h.kinds(container.Kind{Driver: noImage{}, NoEngine: true})
 	h.d = d
 	d.owners = startOwners(d)
@@ -492,7 +483,9 @@ func run(args ...string) func(h *lines) { return func(h *lines) { h.cli(args...)
 
 // script sets the case's script from here on.
 func script(f func(h *lines, e core.Effect) (core.Input, bool)) func(h *lines) {
-	return func(h *lines) { h.script = func(e core.Effect) (core.Input, bool) { return f(h, e) } }
+	return func(h *lines) {
+		h.onLoop(func() { h.script = func(e core.Effect) (core.Input, bool) { return f(h, e) } })
+	}
 }
 
 func as(o string) func(h *lines) { return func(h *lines) { h.owner = o } }
@@ -501,7 +494,7 @@ func as(o string) func(h *lines) { return func(h *lines) { h.owner = o } }
 func memberOf(name string) func(h *lines) {
 	return func(h *lines) {
 		id := h.lease(name)
-		h.member = func() core.Mark { return core.LeaseMark{ID: id, Step: "web"} }
+		h.onLoop(func() { h.member = func() core.Mark { return core.LeaseMark{ID: id, Step: "web"} } })
 	}
 }
 
@@ -741,7 +734,7 @@ run = ["${frob}"]
 		func(h *lines) { h.write(filepath.Join(h.co, "lease.toml"), appToml) },
 		run("get", "app", "name=app2"),
 		func(h *lines) { h.write(filepath.Join(h.co, "lease.toml"), devToml) },
-		func(h *lines) { h.script = nil }, run("get", "dev"), memberOf("dev"),
+		func(h *lines) { h.onLoop(func() { h.script = nil }) }, run("get", "dev"), memberOf("dev"),
 		script(func(h *lines, e core.Effect) (core.Input, bool) {
 			if l, ok := e.(core.Lower); ok {
 				os.Remove(filepath.Join(h.co, "lease.toml"))

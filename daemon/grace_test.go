@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"io"
 	"testing"
 	"time"
 
@@ -25,7 +24,7 @@ func (g *graces) Kill(_ core.Key, step string, sig core.Signal, grace time.Durat
 // Postgres, and waits no 60 s before its KILL.
 func TestAProcWaitsTheGraceItsStepCarries(t *testing.T) {
 	g := &graces{}
-	d := &Daemon{root: core.AbsPath(t.TempDir()), errw: io.Discard, p: g, kinds: registry(t)}
+	d := withKinds(build(Deps{Root: core.AbsPath(t.TempDir()), Platform: g}), registry(t))
 	web := core.Proc{Name: "web", StopSignal: "INT"}
 	pm := core.Proc{Name: "pm", StopSignal: "INT", StopGrace: 60}
 	mark := core.LeaseMark{ID: "dev-k2345", Step: "web"}

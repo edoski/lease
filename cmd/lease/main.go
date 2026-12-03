@@ -28,7 +28,6 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/daemon"
 	"github.com/edoski/lease/wire"
 )
 
@@ -60,7 +59,7 @@ func main() {
 	case "api":
 		os.Exit(api(args))
 	case "daemon":
-		if err := daemon.Main(kinds); err != nil {
+		if err := runDaemon(); err != nil {
 			fmt.Fprintln(os.Stderr, "lease daemon:", err)
 			os.Exit(1)
 		}

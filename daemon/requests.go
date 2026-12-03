@@ -53,7 +53,7 @@ func callOf(pid int) (core.CallID, core.ProcHandle, bool) {
 
 func (d *Daemon) newReq(c *wire.Conn, r *wire.Request) (core.ReqID, *pending) {
 	d.nextReq++
-	p := &pending{conn: c, req: r, t0: time.Now()}
+	p := &pending{conn: c, req: r, t0: d.clock()}
 	d.pend[d.nextReq] = p
 	return d.nextReq, p
 }
@@ -145,7 +145,7 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 		id, p := d.newReq(c, r)
 		p.reused = isReady(l)
 		d.arm(id, p, r.Max)
-		d.deliver(core.Use{Req: id, Now: now(), Caller: caller, Call: call, ID: l.ID, Inputs: d.inputsOf(l)})
+		d.deliver(core.Use{Req: id, Now: d.now(), Caller: caller, Call: call, ID: l.ID, Inputs: d.inputsOf(l)})
 		return
 	}
 	if call != "" && !named {
@@ -175,7 +175,7 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 			if !p.reused {
 				d.probeBusy(portSteps(pl.plan) + 8)
 			}
-			d.deliver(core.Get{Req: id, Now: now(), Owner: owner, Caller: caller, Call: call, Name: pl.name,
+			d.deliver(core.Get{Req: id, Now: d.now(), Owner: owner, Caller: caller, Call: call, Name: pl.name,
 				Ident: pl.ident, Plan: pl.plan, Asked: pl.asked, Key: newKey(d.root), Inputs: pl.inputs})
 		})
 	}()
@@ -317,7 +317,7 @@ func (d *Daemon) open(c *wire.Conn, pid int, r *wire.Request, fds []int) {
 	if len(r.Ports) > 0 {
 		d.probeBusy(len(r.Ports) + 8)
 	}
-	d.deliver(core.Open{Req: rid, Now: now(), Call: call, Ports: r.Ports, Quiet: r.Quiet})
+	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Quiet: r.Quiet})
 	if !known && d.exe.State().Calls[id] != nil {
 		d.watchCall(id, h)
 	}
@@ -398,7 +398,7 @@ func (d *Daemon) Reply(rep core.Reply) {
 		}
 		out.Ready = "reused"
 		if !p.reused {
-			out.Ready = fmt.Sprintf("started %.1fs", time.Since(p.t0).Seconds())
+			out.Ready = fmt.Sprintf("started %.1fs", d.clock().Sub(p.t0).Seconds())
 		}
 		out.Load = loadText(d.p.Load())
 		if l := d.exe.State().Leases[rep.Lease]; l != nil && p.head != "" && l.Plan.Source.Head != "" && l.Plan.Source.Head != p.head {
@@ -499,7 +499,7 @@ func (d *Daemon) api(c *wire.Conn, pid int, r *wire.Request) {
 	if _, isPort := method.(core.ClientPort); isPort {
 		d.probeBusy(8)
 	}
-	d.deliver(core.Client{Req: id, Now: now(), Peer: m, PeerOK: ok, Method: method})
+	d.deliver(core.Client{Req: id, Now: d.now(), Peer: m, PeerOK: ok, Method: method})
 }
 
 // spawnReq is spawn's request body (§5.4).
@@ -672,5 +672,5 @@ func (d *Daemon) need(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 	}
 	id, p := d.newReq(c, r)
 	d.arm(id, p, r.Max)
-	d.deliver(core.Client{Req: id, Now: now(), Peer: m, PeerOK: ok, Method: core.ClientNeed{Need: n}})
+	d.deliver(core.Client{Req: id, Now: d.now(), Peer: m, PeerOK: ok, Method: core.ClientNeed{Need: n}})
 }

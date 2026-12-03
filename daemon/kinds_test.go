@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"io"
 	"testing"
 	"time"
 
@@ -40,7 +39,7 @@ func (spawns) Kill(core.Key, string, core.Signal, time.Duration) error { return 
 // nothing, and a kind's proc of any name records what its kind makes.
 func TestAtReadyIsTheStepsKinds(t *testing.T) {
 	rec := &recorder{}
-	d := &Daemon{root: core.AbsPath(t.TempDir()), errw: io.Discard, p: spawns{}, kinds: registry(t, rec), loop: make(chan func(), 8)}
+	d := withKinds(build(Deps{Root: core.AbsPath(t.TempDir()), Platform: spawns{}}), registry(t, rec))
 	start := func(p core.Proc) []core.SysVID {
 		in := d.startStep(core.StartStep{ID: "dev-k2345", Key: "k2345", Step: p, Cwd: d.root, Within: 5})
 		up, ok := in.(core.Started)

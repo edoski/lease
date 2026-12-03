@@ -12,7 +12,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -26,6 +25,26 @@ import (
 	"github.com/edoski/lease/world"
 )
 
+// Deps is what a daemon runs on, built by its caller: cmd/lease wires the
+// machine's own (the activation socket, this OS's platform, the journal on
+// disk), a test wires a temp root, a socket of its own and a fake platform.
+type Deps struct {
+	Root     core.AbsPath
+	Config   *config.Config
+	Self     string            // the lease binary: an exec's command runs under its exec-wrap
+	Platform platform.Platform // built over IDs.Of
+	IDs      *IDs
+	Kinds    []kind.Kind // built over Platform
+	Journal  world.Journal
+	Leases   []core.Lease // what the journal replayed
+	Calls    []core.Call
+	Listener *net.UnixListener
+	Now      func() time.Time   // the clock of the core's instants; nil is time.Now
+	Floor    time.Duration      // the shortest life of an activation (P5)
+	Log      io.Writer          // the daemon's log; nil is io.Discard
+	Fault    func(point string) // the real-OS suite's fault points; nil: none
+}
+
 // Daemon is one activation of lease's daemon.
 type Daemon struct {
 	root     core.AbsPath
@@ -34,10 +53,13 @@ type Daemon struct {
 	kinds    *kind.Registry
 	exe      *world.Executor
 	self     string
+	clock    func() time.Time
+	floor    time.Duration
 	launched time.Time
 	ln       *net.UnixListener
 	errw     io.Writer
-	fault    *faults
+	fault    func(point string)
+	ids      *IDs
 
 	loop chan func()
 
@@ -61,8 +83,7 @@ type Daemon struct {
 
 	inputs *inputCache
 
-	mu       sync.Mutex // guards ids and objPorts, read by the platform and the I8 check
-	ids      map[core.Key]core.LeaseID
+	mu       sync.Mutex // guards objPorts, read by the I8 check
 	objPorts map[uint16]core.LeaseMark
 }
 
@@ -92,69 +113,69 @@ type pending struct {
 	hold   *core.Lease
 }
 
-// Kinds builds the compiled-in kinds once the daemon has its machine config
-// and its platform (§5.1); logf writes to the daemon's log.
-type Kinds func(cfg *config.Config, p platform.Platform, logf func(format string, a ...any)) []kind.Kind
-
-// Main runs the daemon until it is idle, then returns nil; the process
-// should exit. An error means it could not start or a record could not be
-// written: exit non-zero, and the next activation replays the journal.
-func Main(kinds Kinds) error {
-	launched := time.Now()
-	root, err := config.Root()
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(string(root), 0o700); err != nil {
-		return err
-	}
-	cfg, err := config.Load(root)
-	if err != nil {
-		return err
-	}
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
+// build is a daemon of deps with no executor yet.
+func build(deps Deps) *Daemon {
 	d := &Daemon{
-		root: root, cfg: cfg, self: self, launched: launched, errw: os.Stderr,
+		root: deps.Root, cfg: deps.Config, p: deps.Platform, ids: deps.IDs, self: deps.Self,
+		clock: deps.Now, floor: deps.Floor, ln: deps.Listener, errw: deps.Log, fault: deps.Fault,
 		loop: make(chan func(), 4096),
 		pend: map[core.ReqID]*pending{}, calls: map[core.CallID]*callConn{},
 		ends: map[core.CallID][]*pending{}, stoppedOf: map[core.CallID][]string{},
 		execRoots: map[core.CallID][]core.ProcHandle{}, recipes: map[core.Hash]*core.RecipeFile{},
 		members: map[core.Key][]core.ProcHandle{}, stopping: map[core.CallID]bool{},
-		ids: map[core.Key]core.LeaseID{}, objPorts: map[uint16]core.LeaseMark{},
-		inputs: newInputCache(), fault: newFaults(),
+		objPorts: map[uint16]core.LeaseMark{}, inputs: newInputCache(),
 	}
-	if d.ln, err = activation(); err != nil {
-		return err
+	if d.clock == nil {
+		d.clock = time.Now
 	}
-	if d.p, err = newPlatform(root, cfg, d.idOf); err != nil {
-		return err
+	if d.errw == nil {
+		d.errw = io.Discard
 	}
-	if d.kinds, err = kind.New(kinds(cfg, d.p, d.logf)...); err != nil {
-		return err
+	if d.fault == nil {
+		d.fault = func(string) {}
 	}
-	log, leases, calls, err := journal.Open(filepath.Join(string(root), "journal"))
-	if err != nil {
-		return err
+	if d.ids == nil {
+		d.ids = NewIDs(d.root)
 	}
-	if log.Dropped() > 0 {
-		d.logf("journal: dropped a %d-byte torn tail", log.Dropped())
+	if d.cfg == nil {
+		d.cfg = &config.Config{}
 	}
-	d.exe = world.New(&faultLog{log: log, f: d.fault}, world.Dirs{Root: root}, d, world.Observer{Executed: d.Executed, Recovered: d.Recovered})
-	for _, l := range leases {
-		d.setID(l.Key, l.ID)
+	d.launched = d.clock()
+	return d
+}
+
+// New recovers a daemon from what its journal replayed: the state rebuilt,
+// the machine reconciled with it, every live process watched. Serve then
+// runs it.
+func New(deps Deps) (*Daemon, error) {
+	if deps.Root == "" || deps.Platform == nil || deps.IDs == nil || deps.Journal == nil || deps.Listener == nil {
+		return nil, errors.New("daemon: Root, Platform, IDs, Journal and Listener are required")
+	}
+	d := build(deps)
+	var err error
+	if d.kinds, err = kind.New(deps.Kinds...); err != nil {
+		return nil, err
+	}
+	d.exe = world.New(faultLog{log: deps.Journal, at: d.fault}, world.Dirs{Root: d.root}, d, world.Observer{Executed: d.Executed, Recovered: d.Recovered})
+	for _, l := range deps.Leases {
+		d.ids.set(l.Key, l.ID)
 	}
 	d.owners = startOwners(d)
-	scan := &scanner{d: d}
 	t0 := time.Now()
-	if err := d.exe.Recover(leases, calls, scan); err != nil {
-		return err
+	if err := d.exe.Recover(deps.Leases, deps.Calls, &scanner{d: d}); err != nil {
+		d.owners.close()
+		return nil, err
 	}
 	d.probeBusy(16) // before a recovered start claims its next port
 	d.afterRecover()
 	d.logf("activated: %d leases, %d calls, recovered in %v", len(d.exe.State().Leases), len(d.exe.State().Calls), time.Since(t0).Round(time.Microsecond))
+	return d, nil
+}
+
+// Serve runs the daemon until it is idle, then returns nil; the process
+// should exit. An error means a record could not be written: exit
+// non-zero, and the next activation replays the journal.
+func (d *Daemon) Serve() error {
 	go d.accept()
 	for f := range d.loop {
 		f()
@@ -169,17 +190,36 @@ func Main(kinds Kinds) error {
 	return nil
 }
 
-func (d *Daemon) post(f func()) { d.loop <- f }
-
-func (d *Daemon) logf(format string, a ...any) {
-	fmt.Fprintf(d.errw, "%s lease[%d] %s\n", time.Now().Format("15:04:05.000"), os.Getpid(), fmt.Sprintf(format, a...))
+// faultLog is the journal with a fault point before and after each append.
+type faultLog struct {
+	log world.Journal
+	at  func(point string)
 }
 
-func now() core.Instant { return core.Instant(time.Now().UnixMicro()) }
+func (l faultLog) Append(recs []core.Effect, sync bool) error {
+	l.at("append")
+	err := l.log.Append(recs, sync)
+	l.at("appended")
+	return err
+}
+
+func (d *Daemon) post(f func()) { d.loop <- f }
+
+// Logf is a log line writer: a timestamp, the pid, then the line.
+func Logf(w io.Writer) func(format string, a ...any) {
+	return func(format string, a ...any) {
+		fmt.Fprintf(w, "%s lease[%d] %s\n", time.Now().Format("15:04:05.000"), os.Getpid(), fmt.Sprintf(format, a...))
+	}
+}
+
+func (d *Daemon) logf(format string, a ...any) { Logf(d.errw)(format, a...) }
+
+// now is the core's instant on the daemon's clock.
+func (d *Daemon) now() core.Instant { return core.Instant(d.clock().UnixMicro()) }
 
 // deliver hands one input to the executor; a failed write stops the loop.
 func (d *Daemon) deliver(in core.Input) {
-	d.fault.at("deliver")
+	d.fault("deliver")
 	if err := d.exe.Deliver(in); err != nil {
 		d.logf("executor: %v", err)
 	}
@@ -188,28 +228,39 @@ func (d *Daemon) deliver(in core.Input) {
 
 // ---------- ids, for the platform ----------
 
-func (d *Daemon) setID(k core.Key, id core.LeaseID) {
-	d.mu.Lock()
-	d.ids[k] = id
-	d.mu.Unlock()
-}
-
-func (d *Daemon) dropID(k core.Key) {
-	d.mu.Lock()
-	delete(d.ids, k)
-	d.mu.Unlock()
-}
-
-// idOf names a key's lease: from the state, then from plan.json, so that a
+// IDs names a lease key's lease, for the platform's membership, which reads
+// it from any goroutine: from the state, then from plan.json, so that a
 // lease whose records are lost is still seen (docs/linux.md).
-func (d *Daemon) idOf(k core.Key) (core.LeaseID, bool) {
-	d.mu.Lock()
-	id, ok := d.ids[k]
-	d.mu.Unlock()
+type IDs struct {
+	root core.AbsPath
+	mu   sync.Mutex
+	ids  map[core.Key]core.LeaseID
+}
+
+// NewIDs is the ids of the leases under root.
+func NewIDs(root core.AbsPath) *IDs { return &IDs{root: root, ids: map[core.Key]core.LeaseID{}} }
+
+func (x *IDs) set(k core.Key, id core.LeaseID) {
+	x.mu.Lock()
+	x.ids[k] = id
+	x.mu.Unlock()
+}
+
+func (x *IDs) drop(k core.Key) {
+	x.mu.Lock()
+	delete(x.ids, k)
+	x.mu.Unlock()
+}
+
+// Of names k's lease.
+func (x *IDs) Of(k core.Key) (core.LeaseID, bool) {
+	x.mu.Lock()
+	id, ok := x.ids[k]
+	x.mu.Unlock()
 	if ok {
 		return id, true
 	}
-	b, ok, err := world.Dirs{Root: d.root}.ReadPlan(k)
+	b, ok, err := world.Dirs{Root: x.root}.ReadPlan(k)
 	if err != nil || !ok {
 		return "", false
 	}
@@ -217,7 +268,7 @@ func (d *Daemon) idOf(k core.Key) (core.LeaseID, bool) {
 	if err != nil || l.Key != k {
 		return "", false
 	}
-	d.setID(k, l.ID)
+	x.set(k, l.ID)
 	return l.ID, true
 }
 
@@ -236,7 +287,7 @@ func (s *scanner) Leftovers() (world.Leftovers, error) {
 		return folders, err
 	}
 	for k := range folders.Leases {
-		s.d.idOf(k)
+		s.d.ids.Of(k)
 	}
 	left, err := platform.Leftovers(s.d.p, folders)
 	if err != nil {
@@ -257,7 +308,7 @@ func (s *scanner) Leftovers() (world.Leftovers, error) {
 func (d *Daemon) afterRecover() {
 	st := d.exe.State()
 	for _, l := range st.Leases {
-		d.setID(l.Key, l.ID)
+		d.ids.set(l.Key, l.ID)
 		for i, run := range l.Runs {
 			switch run := run.(type) {
 			case core.ProcUp:
@@ -420,12 +471,12 @@ func supervises(l *core.Lease) bool {
 }
 
 // maybeIdle wakes the accepting goroutine when the daemon is idle. No timer
-// but the Mac's 1 s floor.
+// but the floor (the Mac's 1 s).
 func (d *Daemon) maybeIdle() {
 	if d.exiting || !d.idle() {
 		return
 	}
-	if left := floor - time.Since(d.launched); left > 0 {
+	if left := d.floor - d.clock().Sub(d.launched); left > 0 {
 		time.AfterFunc(left, func() { d.post(d.maybeIdle) })
 		return
 	}
@@ -435,7 +486,7 @@ func (d *Daemon) maybeIdle() {
 // tryExit runs on the loop when the accept wakes idle: one last
 // non-blocking accept, so no client is lost to the exit (P5).
 func (d *Daemon) tryExit() {
-	if !d.idle() || time.Since(d.launched) < floor {
+	if !d.idle() || d.clock().Sub(d.launched) < d.floor {
 		return
 	}
 	c, err := platform.AcceptNow(d.ln)

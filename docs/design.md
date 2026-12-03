@@ -456,7 +456,7 @@ All four share one rule: **a plug-in or client describes, the core destroys.**
 
 ### 5.1 Kinds and drivers: `provider/1`, compiled in
 
-`pg` and `container` are Go packages registered in `main`; `core` and `daemon` import none. `cmd/lease` builds them once the daemon has its config and platform (`daemon.Main(kinds)`), and the daemon dispatches on the registry of package `kind`. Only `container` has a driver, and `cmd/lease` picks it by platform: `apple` on the Mac, `docker` on Linux. A driver is the only code besides the core that destroys something, so the label check sits where the deletion happens.
+`pg` and `container` are Go packages registered in `main`; `core` and `daemon` import none. `cmd/lease` builds them over its config and platform and hands them to the daemon (`daemon.Deps.Kinds`), and the daemon dispatches on the registry of package `kind`. Only `container` has a driver, and `cmd/lease` picks it by platform: `apple` on the Mac, `docker` on Linux. A driver is the only code besides the core that destroys something, so the label check sits where the deletion happens.
 
 ```go
 // package kind, as built

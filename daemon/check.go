@@ -19,7 +19,7 @@ import (
 // (docs/container.md).
 func (d *Daemon) check(e core.CheckListeners) core.Input {
 	st := d.exe.State()
-	out := core.Checked{ID: e.ID, Now: now(), Load: d.p.Load()}
+	out := core.Checked{ID: e.ID, Now: d.now(), Load: d.p.Load()}
 	l := st.Leases[e.ID]
 	if l == nil {
 		return out

@@ -31,19 +31,19 @@ import (
 const Grace = 10 * time.Second
 
 func (d *Daemon) Run(j world.Job, done func(core.Input)) {
-	d.fault.at("effect")
+	d.fault("effect")
 	d.inflight++
 	finish := func(in core.Input) {
 		d.post(func() {
 			d.inflight--
-			d.fault.at("done")
+			d.fault("done")
 			done(in)
 			d.afterReduce()
 		})
 	}
 	switch e := j.Effect.(type) {
 	case core.StartStep:
-		d.setID(e.Key, e.ID)
+		d.ids.set(e.Key, e.ID)
 		go func() { finish(d.startStep(e)) }()
 	case core.StopStep:
 		go func() {
@@ -73,10 +73,10 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 		// answered inline, on the loop: it is the ready get's own path, and
 		// a post from the loop to its own bounded queue could block it
 		d.inflight--
-		d.fault.at("done")
+		d.fault("done")
 		done(d.check(e))
 	case core.StartAdded:
-		d.setID(e.Key, e.ID)
+		d.ids.set(e.Key, e.ID)
 		go func() { finish(d.startAdded(e)) }()
 	case core.StopAdded:
 		go func() {
@@ -84,7 +84,7 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 			finish(core.AddedStopped{ID: e.ID, Name: e.Name, Err: d.stopFailed("stop "+string(e.ID)+" "+e.Name, err)})
 		}()
 	case core.StartExec:
-		d.setID(e.Key, e.ID)
+		d.ids.set(e.Key, e.ID)
 		cc := d.calls[e.Call]
 		var fds []int
 		if cc != nil {
@@ -201,7 +201,7 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 			}
 		}
 		d.watchProc(e.ID, st.Name, h, exit)
-		return core.Started{ID: e.ID, Index: e.Index, Run: core.ProcUp{H: h, Since: now(), SysV: ids}}
+		return core.Started{ID: e.ID, Index: e.Index, Run: core.ProcUp{H: h, Since: d.now(), SysV: ids}}
 	case core.Job:
 		return d.startJob(ctx, e, st)
 	default:
@@ -716,7 +716,7 @@ func (d *Daemon) removeLease(e core.RemoveLease) error {
 			return err
 		}
 	}
-	d.dropID(e.Key)
+	d.ids.drop(e.Key)
 	return nil
 }
 
@@ -746,7 +746,7 @@ func (d *Daemon) startAdded(e core.StartAdded) core.Input {
 		return core.AddedFailed{ID: e.ID, Name: e.Name, Cause: killedAfter(causeOf(err), d.p.Kill(e.Key, e.Name, "KILL", 0))}
 	}
 	d.watchProc(e.ID, e.Name, h, exit)
-	return core.AddedUp{ID: e.ID, Name: e.Name, Run: core.ProcUp{H: h, Since: now()}}
+	return core.AddedUp{ID: e.ID, Name: e.Name, Run: core.ProcUp{H: h, Since: d.now()}}
 }
 
 func (d *Daemon) stopAdded(e core.StopAdded) error {

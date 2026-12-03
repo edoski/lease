@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -43,6 +42,12 @@ func registry(t *testing.T, ks ...kind.Kind) *kind.Registry {
 	return r
 }
 
+// withKinds gives d the kinds of r.
+func withKinds(d *Daemon, r *kind.Registry) *Daemon {
+	d.kinds = r
+	return d
+}
+
 // killsAll is a platform whose kills succeed; nothing else of it is called.
 type killsAll struct{ platform.Platform }
 
@@ -53,7 +58,7 @@ func (killsAll) Kill(core.Key, string, core.Signal, time.Duration) error { retur
 // with plan.json, stays for the retry.
 func TestAFailedObjectStopIsAFailedStop(t *testing.T) {
 	root := t.TempDir()
-	d := &Daemon{root: core.AbsPath(root), errw: io.Discard, p: killsAll{}, kinds: registry(t, stuckKind{})}
+	d := withKinds(build(Deps{Root: core.AbsPath(root), Platform: killsAll{}}), registry(t, stuckKind{}))
 	mark := core.LeaseMark{ID: "dev-k2345", Step: "ctr"}
 	obj := core.Object{Name: "ctr", Driver: "fake"}
 	if err := d.stopStep(core.StopStep{ID: mark.ID, Key: "k2345", Step: obj, Mark: mark}); !errors.Is(err, errEngine) {
@@ -98,7 +103,7 @@ func (k killFails) Spawn(core.Key, string, platform.SpawnSpec) (core.ProcHandle,
 // step as one that may still run.
 func TestARestartWhoseKillFailsStartsNothing(t *testing.T) {
 	root := t.TempDir()
-	d := &Daemon{root: core.AbsPath(root), errw: io.Discard, p: killFails{t: t}}
+	d := build(Deps{Root: core.AbsPath(root), Platform: killFails{t: t}})
 	exe := core.AbsPath("/bin/sleep")
 	web := core.Proc{Name: "web", Exe: exe, Argv: []core.Word{"sleep", "60"}, Ready: core.ProbeNone{}}
 	in := d.startStep(core.StartStep{ID: "dev-k2345", Key: "k2345", Index: 1, Step: web, Cwd: core.AbsPath(root), Within: 5, Restart: true})

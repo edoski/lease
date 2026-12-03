@@ -1,4 +1,4 @@
-package daemon
+package main
 
 import (
 	"fmt"
@@ -7,13 +7,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/journal"
 )
 
-// faults is the real-OS suite's fault injection: with LEASE_FAULT_CTL set,
-// the daemon numbers every fault point it passes (a journal append before
+// faults is the real-OS suite's fault injection (daemon.Deps.Fault): with
+// LEASE_FAULT_CTL set, the daemon numbers every fault point it passes (a journal append before
 // and after its write, an effect's start, an effect's completion, a
 // delivered input) in <ctl>.log, and SIGKILLs itself at the point the
 // control file names. The file holds "<run> <point>"; a new run restarts
@@ -70,17 +67,4 @@ func (f *faults) at(name string) {
 		syscall.Kill(os.Getpid(), syscall.SIGKILL)
 		select {}
 	}
-}
-
-// faultLog is the journal with a fault point before and after each append.
-type faultLog struct {
-	log *journal.Log
-	f   *faults
-}
-
-func (l *faultLog) Append(recs []core.Effect, sync bool) error {
-	l.f.at("append")
-	err := l.log.Append(recs, sync)
-	l.f.at("appended")
-	return err
 }
