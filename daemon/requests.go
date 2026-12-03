@@ -80,6 +80,27 @@ func maxOf(m float64) time.Duration {
 	return time.Duration(m * float64(time.Second))
 }
 
+// caller is the request's owner, parsed once at the socket: the zero owner
+// when the CLI sent none, and a refusal when it sent one that does not
+// parse. A verb that acts as its owner (get, stop, rm) also refuses none
+// (noOwner).
+func (d *Daemon) caller(r *wire.Request) (core.OwnerURI, *core.Refusal) {
+	if r.Owner == "" {
+		return core.OwnerURI{}, nil
+	}
+	o, err := core.ParseOwner(r.Owner)
+	if err != nil {
+		return core.OwnerURI{}, core.Refuse(core.ClassRefused, "bad params: %v: %q", err, r.Owner)
+	}
+	return o, nil
+}
+
+// noOwner refuses a verb that acts as its owner when the caller has none:
+// the variables [owner] from reads, none of whose templates is complete.
+func (d *Daemon) noOwner(next string) *core.Refusal {
+	return &core.Refusal{Class: core.ClassRefused, Cause: d.cfg.NoOwner(), Next: next}
+}
+
 // leaseOf resolves a target to a live lease: its id, or the owner's name.
 func (d *Daemon) leaseOf(target string, owner core.OwnerURI) *core.Lease {
 	return leaseIn(d.exe.State(), target, owner)
@@ -95,9 +116,12 @@ func leaseIn(st *core.State, target string, owner core.OwnerURI) *core.Lease {
 // ---------- get ----------
 
 func (d *Daemon) get(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
-	owner, err := core.ParseOwner(r.Owner)
-	if r.Owner == "" || err != nil {
-		refuse(c, r, &core.Refusal{Class: core.ClassRefused, Cause: d.cfg.NoOwner(), Next: "lease run <recipe> -- <cmd>"})
+	owner, rf := d.caller(r)
+	if rf == nil && owner.IsZero() {
+		rf = d.noOwner("lease run <recipe> -- <cmd>") // a run needs none
+	}
+	if rf != nil {
+		refuse(c, r, rf)
 		return
 	}
 	var call core.CallID
@@ -186,9 +210,12 @@ func portSteps(p core.FrozenPlan) int {
 // ---------- stop, rm ----------
 
 func (d *Daemon) stopOrRm(c *wire.Conn, r *wire.Request) {
-	owner, err := core.ParseOwner(r.Owner)
-	if err != nil {
-		refuse(c, r, core.Refuse(core.ClassRefused, "%s", d.cfg.NoOwner()))
+	owner, rf := d.caller(r)
+	if rf == nil && owner.IsZero() {
+		rf = d.noOwner("")
+	}
+	if rf != nil {
+		refuse(c, r, rf)
 		return
 	}
 	l := d.leaseOf(r.Target, owner)
@@ -252,9 +279,11 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 		refuse(c, r, core.Refuse(core.ClassRefused, "cannot read the caller's process"))
 		return
 	}
-	owner, err := core.ParseOwner(r.Owner)
-	if err != nil {
-		owner = core.OwnerURI{}
+	owner, rf := d.caller(r) // a run needs none: its recipe leases are the call's
+	if rf != nil {
+		closeFds(fds)
+		refuse(c, r, rf)
+		return
 	}
 	call := core.Call{ID: id, CLI: peer, Owner: owner, Admitted: core.CallID(r.Admitted)}
 	var ask core.Ask = core.Light{}
@@ -594,16 +623,21 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 		c.Write(wire.Reply{ID: r.ID, Body: b})
 		return
 	}
+	owner, rf := d.caller(r)
+	if rf != nil && (r.Op == wire.OpLs || r.Op == wire.OpLogs) {
+		refuse(c, r, rf)
+		return
+	}
 	st := view.CopyState(d.exe.State())
 	d.offLoop(func() func() { // the idle exit waits for the reply
 		var out wire.Reply
 		switch r.Op {
 		case wire.OpLs:
-			out.Text = d.view.Ls(st, r)
+			out.Text = d.view.Ls(st, r.All, owner)
 		case wire.OpWhy:
 			out.Text = d.view.Why(st, r.What)
 		case wire.OpLogs:
-			if l := leaseIn(st, r.Target, ownerOrZero(r.Owner)); l != nil {
+			if l := leaseIn(st, r.Target, owner); l != nil {
 				out.Text = d.view.Logs(l, r)
 			} else {
 				out.Refusal = core.Refuse(core.ClassGone, "no lease %s", r.Target)
@@ -615,11 +649,6 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 		c.Write(out)
 		return func() {}
 	})
-}
-
-func ownerOrZero(s string) core.OwnerURI {
-	o, _ := core.ParseOwner(s)
-	return o
 }
 
 // doctor answers lease doctor. The state is read on the loop; the

@@ -82,11 +82,11 @@ func sorted(st *core.State) []*core.Lease {
 
 // Ls: id name state idle exports-head owner age; --all adds every lease,
 // its owner's why, holders, quiet, load and folder size (§4.1).
-func (d View) Ls(st *core.State, r *wire.Request) string {
+func (d View) Ls(st *core.State, all bool, owner core.OwnerURI) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%-24s %-16s %-9s %-5s %-40s %s\n", "ID", "NAME", "STATE", "IDLE", "EXPORTS", "OWNER")
 	for _, l := range sorted(st) {
-		if !r.All && l.Owner.String() != r.Owner {
+		if !all && l.Owner != owner {
 			continue
 		}
 		ex, _ := core.Exports(st, l)
@@ -101,12 +101,12 @@ func (d View) Ls(st *core.State, r *wire.Request) string {
 		if rf := core.Stuck(l); rf != nil {
 			fmt.Fprintf(&b, "    %s\n", rf.Error())
 		}
-		if r.All {
+		if all {
 			why, holders := ownerAndHolders(st, l)
 			fmt.Fprintf(&b, "    owner: %s; holders: %s; want: %s; folder: %s\n", why, orNone(holders), gradeText(core.Want(st, l)), sizeText(Size(d.leaseDir(l.Key))))
 		}
 	}
-	if r.All {
+	if all {
 		b.WriteString(d.admission(st))
 		fmt.Fprintf(&b, "load: %s\n", Load(d.Platform.Load()))
 	}

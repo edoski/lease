@@ -373,6 +373,9 @@ func ls(args []string) int {
 	c := newClient()
 	all := len(args) > 0 && (args[0] == "--all" || args[0] == "-a")
 	rep := c.do(&wire.Request{Op: wire.OpLs, Owner: c.owner(), All: all}, nil, nil)
+	if rep.Refusal != nil {
+		return failed(rep)
+	}
 	fmt.Print(rep.Text)
 	return 0
 }

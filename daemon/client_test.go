@@ -110,3 +110,25 @@ func TestHelloNamesAnAddedThingsKindWhileItStarts(t *testing.T) {
 		t.Errorf("added svc %v, want kind proc, state starting", got)
 	}
 }
+
+// The caller's owner is parsed once, at the socket: one that does not
+// parse is refused the same way by every verb that reads it. get and stop
+// said "no owner (LEASE_OWNER is unset)" of a set one, ls listed nothing,
+// logs said the lease was gone, and run ran with no owner.
+func TestAnOwnerThatDoesNotParseIsRefused(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	h := newLines(t, buildCLI(t), lineCase{name: t.Name(), toml: devToml})
+	defer h.stop()
+	run("get", "dev")(h)
+	h.owner = "a b"
+	const want = "lease: refused: bad params: owner contains whitespace: \"a b\"\nexit "
+	for _, args := range [][]string{{"get", "dev"}, {"stop", "dev"}, {"rm", "dev"}, {"ls"}, {"logs", "dev"}, {"run", "--", "true"}} {
+		h.out.Reset()
+		h.cli(args...)
+		if got := h.out.String(); !strings.Contains(got, want) {
+			t.Errorf("got\n%swant\n%s", got, want)
+		}
+	}
+}
