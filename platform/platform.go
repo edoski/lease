@@ -19,7 +19,7 @@ import (
 	"github.com/edoski/lease/core"
 )
 
-// Platform is §6's thirteen operations. Membership follows §6's four rules
+// Platform is §6's fifteen operations. Membership follows §6's four rules
 // in order (Resolver): the daemon's own stamp, the scope (Linux), a
 // readable TMPDIR, then the closure over parents and process-group leaders
 // for an unreadable environment. A process whose executable, or an
@@ -63,6 +63,19 @@ type Platform interface {
 	Clone(src, dst core.AbsPath) (core.CloneMode, error)
 	Layout() core.Layout
 	Load() core.LoadStamp
+	// CPU is the machine's CPU time since boot, summed over its cores, in
+	// the OS's ticks: an interval's idle share is read from two readings.
+	CPU() (CPUTimes, error)
+	// CallCPU is, for each call, the CPU time its marked processes used,
+	// with what the children they reaped used, from one scan (§4.4).
+	CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error)
+}
+
+// CPUTimes is one reading of the machine's CPU: its cores, and its busy and
+// idle ticks since boot, summed over them.
+type CPUTimes struct {
+	Cores      int
+	Busy, Idle uint64
 }
 
 // SpawnSpec is one process to start in a step's unit.

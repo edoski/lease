@@ -68,6 +68,8 @@ func Run(t *testing.T, h Harness) {
 		{"ListenerOf", s.listenerOf},
 		{"Clone", s.clone},
 		{"LayoutAndLoad", s.layoutAndLoad},
+		{"CPU", s.cpu},
+		{"CallCPU", s.callCPU},
 	} {
 		t.Run(c.name, c.f)
 	}
@@ -738,6 +740,64 @@ func (s *suite) layoutAndLoad(t *testing.T) {
 	}
 }
 
+// cpu: two readings of the machine's CPU, a busy loop between them, move
+// forward, the busy share by at least what the loop used.
+func (s *suite) cpu(t *testing.T) {
+	p, _, _ := s.setup(t)
+	a, err := p.CPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	burn(200 * time.Millisecond)
+	b, err := p.CPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Cores != p.Load().Cores || a.Cores < 1 {
+		t.Errorf("CPU gives %d cores, Load %d", a.Cores, p.Load().Cores)
+	}
+	if b.Busy <= a.Busy || b.Idle < a.Idle {
+		t.Errorf("CPU went from %+v to %+v", a, b)
+	}
+}
+
+// callCPU: a call's CPU time is what its marked processes used, with what
+// the children they reaped used, and nothing of another call's.
+func (s *suite) callCPU(t *testing.T) {
+	p, root, _ := s.setup(t)
+	dir := t.TempDir()
+	call, other := core.CallID("4242@99"), core.CallID("4343@99")
+	env := []string{"TMPDIR=" + string(core.CallTmpDir(root, call))}
+	s.outside(t, s.h.Helper, env, "burn", "300ms", filepath.Join(dir, "a"))
+	s.outside(t, s.h.Helper, env, "reap-burn", "300ms", filepath.Join(dir, "b"))
+	s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(core.CallTmpDir(root, other))}, "sleep")
+	waitFile(t, filepath.Join(dir, "a"))
+	waitFile(t, filepath.Join(dir, "b"))
+	got, err := p.CallCPU([]core.CallID{call, other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[call] < 550*time.Millisecond || got[call] > 5*time.Second {
+		t.Errorf("CallCPU gives the call %v, want its 300 ms burn and its reaped child's 300 ms", got[call])
+	}
+	if d, ok := got[other]; !ok || d > 200*time.Millisecond {
+		t.Errorf("CallCPU gives the other call %v %v, want an idle process's", d, ok)
+	}
+}
+
+// burn keeps one core busy for d of this process's CPU time.
+func burn(d time.Duration) {
+	var ru syscall.Rusage
+	used := func() time.Duration {
+		syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+		return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+	}
+	for end := used() + d; used() < end; {
+		for i := 0; i < 1_000_000; i++ {
+		}
+	}
+}
+
 // Main runs a helper role when the binary was started as one, and returns
 // otherwise. Call it first in TestMain.
 func Main() {
@@ -799,6 +859,21 @@ func Main() {
 		if err := hideEnv(); err != nil {
 			os.Exit(1)
 		}
+	case "burn": // use arg 0 of CPU time, report it, stay
+		d, _ := time.ParseDuration(arg(0))
+		burn(d)
+		write(arg(1), "burnt")
+	case "reap-burn": // run a child that burns arg 0, reap it, report it, stay
+		self, _ := os.Executable()
+		cmd := exec.Command(self, "conformance-helper", "burn-exit", arg(0))
+		if cmd.Run() != nil {
+			os.Exit(1)
+		}
+		write(arg(1), "reaped")
+	case "burn-exit":
+		d, _ := time.ParseDuration(arg(0))
+		burn(d)
+		os.Exit(0)
 	case "spawn": // start arg 0 as a sleeping child, report it, stay
 		cmd := exec.Command(arg(0), "conformance-helper", "sleep")
 		if cmd.Start() != nil {

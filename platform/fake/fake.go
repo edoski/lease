@@ -39,6 +39,7 @@ type Platform struct {
 	failKill func(k core.Key, step string, call core.CallID) error
 	kills    []string
 	client   *Proc
+	cpu      platform.CPUTimes // the machine's ticks, as SetCPU last set them
 }
 
 // Proc is one fake process.
@@ -46,6 +47,7 @@ type Proc struct {
 	H    core.ProcHandle
 	Spec platform.SpawnSpec // as spawned: Env holds its TMPDIR mark
 	Pgid int                // its process group: its own pid, or Group's leader's
+	CPU  time.Duration      // the CPU time it used, as UseCPU added it
 	f    *Platform
 	exit *core.ExitInfo
 	subs []chan core.ExitInfo
@@ -379,6 +381,43 @@ func (f *Platform) Clone(src, dst core.AbsPath) (core.CloneMode, error) {
 		return "", err
 	}
 	return platform.CloneCopy, nil
+}
+
+// SetCPU sets the machine's busy and idle ticks since boot; its 8 cores
+// are Load's.
+func (f *Platform) SetCPU(busy, idle uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cpu = platform.CPUTimes{Cores: 8, Busy: busy, Idle: idle}
+}
+
+// UseCPU adds d to the process's CPU time.
+func (p *Proc) UseCPU(d time.Duration) {
+	p.f.mu.Lock()
+	defer p.f.mu.Unlock()
+	p.CPU += d
+}
+
+func (f *Platform) CPU() (platform.CPUTimes, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cpu, nil
+}
+
+// CallCPU sums the CPU time of each call's live marked processes.
+func (f *Platform) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[core.CallID]time.Duration, len(calls))
+	for _, c := range calls {
+		out[c] = 0
+	}
+	for _, p := range f.live() {
+		if _, _, call, ok := p.mark(f); ok && slices.Contains(calls, call) {
+			out[call] += p.CPU
+		}
+	}
+	return out, nil
 }
 
 func (f *Platform) Layout() core.Layout  { return core.Layout{Root: f.root, SocketLimit: 100} }
