@@ -25,6 +25,9 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "activation-child" {
 		activationChild()
 	}
+	if len(os.Args) > 6 && os.Args[1] == "t3-spawner" {
+		t3Spawner(os.Args[2:])
+	}
 	conformance.Main()
 	code := m.Run()
 	exec.Command("systemctl", "--user", "stop", testPrefix+".slice").Run() // the parent stays active while empty

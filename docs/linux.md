@@ -1,16 +1,18 @@
 # The Linux platform (unit L4)
 
-`platform` holds §6's interface and the code both backends share: the membership rules (`Resolver`, over what a backend reads of each process), the kill loop (`Kill`), a call's kill targets (`CallTargets`), `CheckStep`, the signal table and `ExitOf`, `StepEnv` (TMPDIR set to the mark, and machine config's `[spawn] drop_env` removed; `lease-t3`'s installer puts `T3CODE_THREAD_ID` there), `Leftovers` and the idle check at activation (`AcceptNow`). Their tests have no build tag, so CI runs them on Linux too (`go test ./platform`). `platform/conformance` is the suite both backends pass. `platform/linux` is the backend for a systemd user manager: each step runs in `<prefix>-<key>-<step>.scope` inside `<prefix>-<key>.slice`, which is a child of `<prefix>.slice` because of the dash in its name. The prefix is `lease`, and tests use `leasetest` and `leasel4`. This note lists what the daemon (L8) and the kinds (L5, L6) must hold to. `docs/design.md` §6 remains the source for every rule.
+`platform` holds §6's interface and the code both backends share: the membership rules (`Resolver`, over what a backend reads of each process), the kill loop (`Kill`), a call's kill targets (`CallTargets`), `CheckStep`, the signal table and `ExitOf`, `StepEnv` (TMPDIR set to the mark, and machine config's `[spawn] drop_env` removed; `lease-t3`'s installer puts `T3CODE_THREAD_ID` there), `Leftovers` and the idle check at activation (`AcceptNow`). Their tests have no build tag, so CI runs them on Linux too (`go test ./platform`). `platform/conformance` is the suite both backends pass. `platform/linux` is the backend for a systemd user manager: each step runs in `<prefix>-<key>-<step>.scope` inside `<prefix>-<key>.slice`, which is a child of `<prefix>.slice` because of the dash in its name. The prefix is `lease`; tests use `leasetest<pid>`, and `scripts/l5check` uses `leasel5`. This note lists what the daemon (L8) and the kinds (L5, L6) must hold to. `docs/design.md` §6 remains the source for every rule.
 
 ## Checks
 
 | Check | Command |
 |---|---|
 | Conformance: marks, a step name a mark cannot carry refused, membership (closure, carriers, calls, skip), a non-dumpable process a member by the closure (rule 4), verified kill, a member born during the grace stopped by its signal, `KillCall` with a recorded process group and a stale one spared, exit watch (one exit, the channel left open), pid reuse, `ListenerOf` against `ss` with 0 mismatches, also over every process, `Clone`; scope and slice naming; slice stop at delete; a stamp before a scope; `Peer` | `go test ./platform/...` (skipped without a user manager; `LEASE_REQUIRE_SYSTEMD=1` fails instead). CI runs it as a user service under lingering |
-| The OVH check: `ListenerOf` p50 ≤ 2 ms; 100 rapid and 300 burst activations through units from `linux.Units`; T3's kills emulated 3/3; no slice left after a delete | `go run ./scripts/l4check` (test unit names only, removes everything it made) |
+| T3's kills: a step spawned from inside an agent's scope in T3's agents slice, and one spawned from inside T3's own service, outlive the scope's stop, the slice's stop and the service's `KillMode=mixed` restart | `go test ./platform/linux -run TestT3KillsMissAStep` (in CI's platform step) |
 | One membership scan of the machine | `go test ./platform/linux/ -run X -bench Members` |
 
 ## Measured on OVH (30 Nov 2026, two full runs, load 0.9–1.9 of 24, 19–25 GB free)
+
+These came from `scripts/l4check`, a toy daemon since deleted. Socket activation, the idle exit and a `SIGKILL`ed daemon's adoption of its steps now run through the real daemon in `scripts/l8check` (legs `idle` and `faults`); T3's kills run in `TestT3KillsMissAStep`.
 
 | What | Result |
 |---|---|
