@@ -889,9 +889,13 @@ func legQuiet(t *h) error {
 	}
 	rs, _ := os.ReadFile(filepath.Join(dir, "render.start"))
 	rsec, _ := strconv.ParseInt(strings.TrimSpace(string(rs)), 10, 64)
+	// The quiet call's light window starts when it reaches the queue's head
+	// (its open, or its hold) and lasts LightWaitMax: the plain run, opened
+	// after it, waits the rest of that window, never more.
 	bound := int64(core.LightWaitMax)
-	if waited := rsec - rOpen.Unix(); waited < bound-2 || waited > bound+5 {
-		return fmt.Errorf("the plain run waited %ds on the quiet call, want about %ds", waited, bound)
+	least := bound - int64(rOpen.Sub(t0).Seconds()) - 2
+	if waited := rsec - rOpen.Unix(); waited < least || waited > bound+5 {
+		return fmt.Errorf("the plain run waited %ds on the quiet call, want %d to %ds", waited, least, bound+5)
 	}
 	if !strings.Contains(qout.String(), "WARN=quiet disturbed by 1 call") {
 		return fmt.Errorf("the quiet call's end does not count the plain run beside it: %s", qout.String())
