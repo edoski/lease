@@ -1,3 +1,5 @@
+//go:build darwin
+
 package main
 
 /*
@@ -94,7 +96,9 @@ func pct(d []time.Duration, q float64) float64 {
 }
 
 func main() {
-	var m struct{ Members []int `json:"members"` }
+	var m struct {
+		Members []int `json:"members"`
+	}
 	b, _ := os.ReadFile(os.Args[1])
 	json.Unmarshal(b, &m)
 	var ports []int

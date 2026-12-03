@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -15,11 +17,11 @@ func listenersDiag(rows *int) map[int][]uint64 {
 		}
 		req := make([]byte, 16+56)
 		binary.LittleEndian.PutUint32(req[0:], uint32(len(req)))
-		binary.LittleEndian.PutUint16(req[4:], 20)           // SOCK_DIAG_BY_FAMILY
-		binary.LittleEndian.PutUint16(req[6:], 0x1|0x300)    // NLM_F_REQUEST|NLM_F_DUMP
-		req[16] = fam                                         // sdiag_family
-		req[17] = syscall.IPPROTO_TCP                         // sdiag_protocol
-		binary.LittleEndian.PutUint32(req[20:], 1<<10)        // idiag_states: TCP_LISTEN (10)
+		binary.LittleEndian.PutUint16(req[4:], 20)        // SOCK_DIAG_BY_FAMILY
+		binary.LittleEndian.PutUint16(req[6:], 0x1|0x300) // NLM_F_REQUEST|NLM_F_DUMP
+		req[16] = fam                                     // sdiag_family
+		req[17] = syscall.IPPROTO_TCP                     // sdiag_protocol
+		binary.LittleEndian.PutUint32(req[20:], 1<<10)    // idiag_states: TCP_LISTEN (10)
 		syscall.Sendto(fd, req, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK})
 		buf := make([]byte, 1<<16)
 	recv:
