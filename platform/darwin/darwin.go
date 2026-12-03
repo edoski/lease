@@ -16,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -91,8 +90,8 @@ func (d *Darwin) Layout() core.Layout { return core.Layout{Root: d.cfg.Root, Soc
 // stops the daemon's group or session reaches it, with the step's mark in
 // TMPDIR from its first instruction (I2).
 func (d *Darwin) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.ProcHandle, error) {
-	if len(k) != 5 || step == "" || strings.Contains(step, "/") {
-		return core.ProcHandle{}, fmt.Errorf("spawn: bad step %s/%s", k, step)
+	if err := platform.CheckStep(k, step); err != nil {
+		return core.ProcHandle{}, err
 	}
 	if err := os.MkdirAll(string(core.TmpDir(d.cfg.Root, k, step)), 0o700); err != nil {
 		return core.ProcHandle{}, err

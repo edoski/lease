@@ -4,6 +4,7 @@
 package platform
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,7 +22,8 @@ import (
 // config's [members] skip is no member.
 type Platform interface {
 	// Spawn starts s in the step's unit, with TMPDIR set to the step's mark
-	// and the drop list removed before exec (StepEnv).
+	// and the drop list removed before exec (StepEnv). A step CheckStep
+	// refuses starts nothing.
 	Spawn(l core.Key, step string, s SpawnSpec) (core.ProcHandle, error)
 	// Members is every live process of the lease.
 	Members(l core.Key) ([]core.ProcHandle, error)
@@ -79,6 +81,16 @@ func StepEnv(env []string, root core.AbsPath, k core.Key, step string, drop []st
 		out = append(out, kv)
 	}
 	return append(out, "TMPDIR="+string(core.TmpDir(root, k, step)))
+}
+
+// CheckStep refuses what Spawn cannot mark: a key that is not a lease key,
+// and a step name that MarkOfTmp would read back as another, one that is
+// empty, "." or "..", or holds a "/".
+func CheckStep(k core.Key, step string) error {
+	if !isKey(string(k)) || step == "" || step == "." || step == ".." || strings.Contains(step, "/") {
+		return fmt.Errorf("spawn: bad step %q of %q", step, k)
+	}
+	return nil
 }
 
 // MarkOfTmp reads a TMPDIR under root: a step's mark names its lease and

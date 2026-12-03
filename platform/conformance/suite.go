@@ -48,6 +48,7 @@ func Run(t *testing.T, h Harness) {
 		f    func(*testing.T)
 	}{
 		{"Marks", s.marks},
+		{"BadStep", s.badStep},
 		{"Membership", s.membership},
 		{"VerifiedKill", s.verifiedKill},
 		{"KillCall", s.killCall},
@@ -167,6 +168,30 @@ func (s *suite) marks(t *testing.T) {
 	}
 	if !p.Same(h) {
 		t.Errorf("Same(%v) false for a live spawn", h)
+	}
+}
+
+// badStep: a step name a mark cannot carry back starts nothing; a "/"
+// would make its TMPDIR name another step.
+func (s *suite) badStep(t *testing.T) {
+	p, root, k := s.setup(t)
+	for _, step := range []string{"", ".", "..", "a/b", "../x"} {
+		h, err := p.Spawn(k, step, platform.SpawnSpec{
+			Exe: core.AbsPath(s.h.Helper), Argv: []string{"helper", "conformance-helper", "sleep"},
+			Env: []string{"PATH=/usr/bin:/bin"}, Dir: "/",
+		})
+		if err == nil {
+			t.Errorf("Spawn of step %q started pid %d, want a refusal", step, h.Pid)
+		}
+	}
+	if _, err := p.Spawn("NOKEY", "web", platform.SpawnSpec{Exe: core.AbsPath(s.h.Helper), Dir: "/"}); err == nil {
+		t.Error("Spawn under a key that is no lease key started")
+	}
+	if ms, _ := p.Members(k); len(ms) != 0 {
+		t.Errorf("Members after refused spawns = %v", ms)
+	}
+	if _, err := os.Stat(filepath.Join(string(core.TmpDir(root, k, "a")), "b")); err == nil {
+		t.Error("a refused step's TMPDIR was made")
 	}
 }
 

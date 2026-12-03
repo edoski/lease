@@ -184,6 +184,9 @@ func (p *Proc) mark(f *Platform) (core.Key, string, core.CallID, bool) {
 // ---------- platform.Platform ----------
 
 func (f *Platform) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.ProcHandle, error) {
+	if err := platform.CheckStep(k, step); err != nil {
+		return core.ProcHandle{}, err
+	}
 	if _, err := os.Stat(string(s.Dir)); s.Dir != "" && err != nil {
 		return core.ProcHandle{}, err // as a real exec fails on a missing working directory
 	}
