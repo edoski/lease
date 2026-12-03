@@ -1,8 +1,13 @@
 package daemon
 
 import (
+	"encoding/json"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/edoski/lease/core"
 )
 
 // clientLines runs the lease CLI's api calls, from a member of a dev
@@ -62,5 +67,46 @@ func TestHelloChecksTheProtocol(t *testing.T) {
 		if !strings.HasSuffix(got[i], want) {
 			t.Errorf("got\n%s\nwant\n%s", got[i], want)
 		}
+	}
+}
+
+// stdout runs the lease CLI as cli does and returns what it printed on
+// stdout.
+func (h *lines) stdout(args ...string) string {
+	cmd := exec.Command(h.bin, args...)
+	cmd.Dir = h.co
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + h.home, "LEASE_ROOT=" + h.root, "LEASE_OWNER=" + h.owner}
+	out, err := cmd.Output()
+	if err != nil {
+		h.t.Fatalf("lease %s: %v", strings.Join(args, " "), err)
+	}
+	return string(out)
+}
+
+// hello's added names each thing by its kind, port, proc or need, while
+// it starts too: a spawn not yet up was listed as kind "core.Proc".
+func TestHelloNamesAnAddedThingsKindWhileItStarts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	h := newLines(t, buildCLI(t), lineCase{name: t.Name(), toml: devToml})
+	defer h.stop()
+	run("get", "dev")(h)
+	memberOf("dev")(h)
+	script(func(_ *lines, e core.Effect) (core.Input, bool) {
+		_, starting := e.(core.StartAdded)
+		return nil, starting // never answered: the spawn stays starting
+	})(h)
+	id := h.lease("dev")
+	h.deliver(core.Client{Req: 1 << 40, Peer: core.LeaseMark{ID: id, Step: "web"}, PeerOK: true,
+		Method: core.ClientSpawn{Proc: core.Proc{Name: "svc", Exe: "/bin/sleep", Argv: []core.Word{"/bin/sleep"}}}})
+	var hello struct {
+		Added map[string]map[string]any `json:"added"`
+	}
+	if err := json.Unmarshal([]byte(h.stdout("api", "hello", `{"protocol":"lease-client/1"}`)), &hello); err != nil {
+		t.Fatal(err)
+	}
+	if got := hello.Added["svc"]; got["kind"] != "proc" || got["state"] != "starting" {
+		t.Errorf("added svc %v, want kind proc, state starting", got)
 	}
 }

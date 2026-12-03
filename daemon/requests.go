@@ -513,21 +513,37 @@ func (d *Daemon) hello(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 		}
 	}
 	for name, a := range l.Added {
+		ad := added{Kind: addedKind(a.Step), State: "starting"} // NotYet: its start is in flight
 		switch run := a.Run.(type) {
 		case core.PortClaimed:
-			out.Added[name] = added{Kind: "port", State: "claimed", Port: run.Port}
+			ad.State, ad.Port = "claimed", run.Port
 		case core.ProcUp:
-			out.Added[name] = added{Kind: "proc", State: "up", Pid: run.H.Pid}
+			ad.State, ad.Pid = "up", run.H.Pid
 		case core.ProcDown:
-			out.Added[name] = added{Kind: "proc", State: "down"}
+			ad.State = "down"
 		case core.NeedHeld:
-			out.Added[name] = added{Kind: "need", State: d.stateOf(run.ID), Lease: string(run.ID)}
+			ad.State, ad.Lease = d.stateOf(run.ID), string(run.ID)
 		default:
-			out.Added[name] = added{Kind: fmt.Sprintf("%T", a.Step), State: "down"}
 		}
+		out.Added[name] = ad
 	}
 	b, _ := json.Marshal(out)
 	c.Write(wire.Reply{ID: r.ID, Lease: string(l.ID), Body: b})
+}
+
+// addedKind is what hello names a thing a client added: a port, a proc or
+// a need, the three steps a client adds.
+func addedKind(st core.Step) string {
+	switch st.(type) {
+	case core.Port:
+		return "port"
+	case core.Proc:
+		return "proc"
+	case core.Need:
+		return "need"
+	default:
+		return "step" // no client adds another
+	}
 }
 
 func (d *Daemon) stateOf(id core.LeaseID) string {
