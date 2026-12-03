@@ -37,10 +37,11 @@ func (d *Daemon) check(e core.CheckListeners) core.Input {
 				rescanned = true
 			}
 			for _, c := range closure {
-				if _, ok := d.p.ListenerOf(port, d.members[c.Key]); ok {
-					lst.Found, lst.Owner = true, core.LeaseMark{ID: c.ID}
-					break
+				if _, ok := d.p.ListenerOf(port, d.members[c.Key]); !ok { // guard:I8
+					continue // none of c's members serves it
 				}
+				lst.Found, lst.Owner = true, core.LeaseMark{ID: c.ID}
+				break
 			}
 		}
 		if !lst.Found {

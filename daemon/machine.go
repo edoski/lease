@@ -231,7 +231,7 @@ func (c *causeErr) Error() string { return string(c.c.Kind) + ": " + c.c.Line }
 // mkdir makes a lease folder, refusing a link where it should be (I14).
 func (d *Daemon) mkdir(k core.Key, name string) (core.DirMade, error) {
 	path := filepath.Join(d.leaseDir(k), name)
-	if fi, err := os.Lstat(path); err == nil && !fi.IsDir() {
+	if fi, err := os.Lstat(path); err == nil && !fi.IsDir() { // guard:I14
 		return core.DirMade{}, fmt.Errorf("%s exists and is no folder", path)
 	}
 	if err := os.MkdirAll(path, 0o700); err != nil {
@@ -676,7 +676,7 @@ func (d *Daemon) stopTemplate(k core.Key, t core.Template) error {
 // made, inside the lease's folder, never following a link (I3, I14).
 func (d *Daemon) removeDir(k core.Key, m core.DirMade) {
 	base := d.leaseDir(k) + string(filepath.Separator)
-	if !strings.HasPrefix(string(m.Path), base) {
+	if !strings.HasPrefix(string(m.Path), base) { // guard:I14
 		d.logf("refused to remove %s: outside %s", m.Path, base)
 		return
 	}
@@ -684,7 +684,7 @@ func (d *Daemon) removeDir(k core.Key, m core.DirMade) {
 	if err != nil {
 		return
 	}
-	if !m.Same(dev, ino) {
+	if !m.Same(dev, ino) { // guard:I3
 		d.logf("refused to remove %s: not the folder the lease made", m.Path)
 		return
 	}

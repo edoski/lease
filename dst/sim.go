@@ -74,6 +74,8 @@ type Sim struct {
 	kinds *kind.Registry // the fake kinds (kinds.go)
 	disk  *disk
 
+	emitted, written int // records the reducer emitted and the journal took, since boot (I1)
+
 	meta     map[uint64]item             // queued effects, by the executor's sequence number
 	lastSeq  map[core.Queue]uint64       // the last effect each queue started, for its order
 	replayed map[core.LeaseID]core.Lease // what the journal held at the last start
@@ -294,7 +296,8 @@ func (s *Sim) boot() {
 		s.disk.data = journal.Compact(leases, calls)
 		s.disk.durable = len(s.disk.data)
 	}
-	s.x = world.New(journal.NewLog(s.disk, int64(len(s.disk.data))), s.w, s,
+	s.emitted, s.written = 0, 0
+	s.x = world.New(records{journal.NewLog(s.disk, int64(len(s.disk.data))), s}, s.w, s,
 		world.Observer{Reduced: s.Reduced, Executed: s.Executed, Queued: s.Queued, Recovered: s.Recovered})
 	s.meta, s.flight, s.lastSeq = map[uint64]item{}, map[core.Queue]*item{}, map[core.Queue]uint64{}
 	s.replayed = map[core.LeaseID]core.Lease{}
@@ -305,10 +308,27 @@ func (s *Sim) boot() {
 	s.daemon(func() error { return x.Recover(leases, calls, s.w) })
 }
 
+// records is the daemon's journal, counting what it took.
+type records struct {
+	world.Journal
+	s *Sim
+}
+
+func (r records) Append(recs []core.Effect, sync bool) error {
+	err := r.Journal.Append(recs, sync)
+	if err == nil {
+		r.s.written += len(recs)
+	}
+	return err
+}
+
 // Run is the machine: one effect against the fake world.
 func (s *Sim) Run(j world.Job, done func(core.Input)) {
 	if s.crashPoint() {
 		panic(crashed{})
+	}
+	if s.written < s.emitted {
+		s.violate("I1", "%T handed on before %d records the reducer emitted were written", j.Effect, s.emitted-s.written)
 	}
 	q := core.QueueOf(j.Effect)
 	it, queued := s.meta[j.Seq]
@@ -364,6 +384,13 @@ func (s *Sim) Reduced(in core.Input, effs []core.Effect) {
 	}
 	// The reducer's decision is checked here, before its records and
 	// effects, so a crash between them does not skip the check.
+	for _, e := range effs {
+		switch e.(type) {
+		case core.JournalLease, core.JournalCall, core.Tombstone:
+			s.emitted++
+		default:
+		}
+	}
 	s.o.noteUses(in, effs) // before the effects are queued with the count
 	s.o.afterReduce(in, effs, s.before)
 	s.before = s.o.snapshot()

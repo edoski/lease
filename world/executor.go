@@ -171,7 +171,7 @@ func (x *Executor) execute(effs []core.Effect) {
 		default:
 		}
 	}
-	if len(recs) > 0 {
+	if len(recs) > 0 { // guard:I1
 		if err := x.log.Append(recs, sync); err != nil {
 			x.err = err
 			return

@@ -56,7 +56,7 @@ func (g group) alive() bool {
 	if g.id <= 1 || syscall.Kill(-g.id, 0) != nil {
 		return false
 	}
-	if h, ok := HandleOf(g.id); ok && h.StartUs != g.start {
+	if h, ok := HandleOf(g.id); ok && h.StartUs != g.start { // guard:I3
 		return false
 	}
 	return true

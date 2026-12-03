@@ -1,13 +1,15 @@
 // Command guards removes each guard of I1 to I16, and of the liveness rules
-// L1 and L2, from the core, one at a time, and shows a simulation seed that
-// fails without it.
+// L1 and L2, one at a time, and shows a run that fails without it.
 //
-// A guard is an `if` line in core/ tagged `// guard:I<n>` or `// guard:L<n>`.
-// Removing it makes its condition false, so the branch it guards never runs. Each removal is
-// built in a scratch copy of the module and run through the seeded runs,
-// stopping at the first violation. It counts as caught only when that
-// violation is of the guard's own invariant; a panic, a timeout or another
-// invariant's violation is reported and counts against it.
+// A guard is an `if` line tagged `// guard:I<n>` or `// guard:L<n>`: in
+// core/ and world/, the simulation's seeded runs check it; in daemon/, the
+// daemon's in-process tests do, each naming the invariant it finds broken
+// as "violates I<n>: …". Removing a guard makes its condition false, so the
+// branch it guards never runs. Each removal is built in a scratch copy of
+// the packages those runs need, and runs until the first violation. It
+// counts as caught only when that violation is of the guard's own
+// invariant; a panic, a timeout or another invariant's violation is
+// reported and counts against it.
 //
 //	go run ./scripts/guards            # every guard
 //	go run ./scripts/guards -only I5   # one invariant's guards
@@ -22,10 +24,12 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,7 +45,12 @@ type site struct {
 var (
 	tagRe  = regexp.MustCompile(`^(\s*)if (.*) \{ // guard:([IL]\d+)\s*$`)
 	failRe = regexp.MustCompile(`seed (\d+) t=\S+ (\S+): (.*)`)
+	violRe = regexp.MustCompile(`violates ([IL]\d+): (.*)`)
 )
+
+// tagged is where guards live, and the run that checks each: the seeded
+// runs for the core and the executor, the daemon's own tests for it.
+var tagged = map[string]string{"core": "seeds", "world": "seeds", "daemon": "daemon"}
 
 func main() {
 	only := flag.String("only", "", "check only this invariant's guards, e.g. I5")
@@ -53,6 +62,8 @@ func main() {
 	}
 	sites, err := findSites(root)
 	check(err)
+	dirs, err := needed(root)
+	check(err)
 
 	missing := false
 	for n := 1; n <= 16; n++ {
@@ -62,7 +73,7 @@ func main() {
 			found = found || s.inv == inv
 		}
 		if !found {
-			fmt.Printf("%-4s no guard tagged in core/\n", inv)
+			fmt.Printf("%-4s no guard tagged\n", inv)
 			missing = true
 		}
 	}
@@ -76,7 +87,7 @@ func main() {
 		if *only != "" && s.inv != *only {
 			continue
 		}
-		res, inv := remove(root, s, seeds)
+		res, inv := remove(root, dirs, s, seeds)
 		mark := "caught"
 		if inv != s.inv {
 			mark = "NOT CAUGHT"
@@ -88,12 +99,32 @@ func main() {
 		fmt.Printf("\n%d guard removals not caught by their own invariant\n", uncaught)
 		os.Exit(1)
 	}
-	fmt.Printf("\nevery guard's removal fails a seed on its own invariant (%d guards, I1 to I16 and L1)\n", len(sites))
+	fmt.Printf("\nevery guard's removal fails a run on its own invariant (%d guards, I1 to I16 and L1)\n", len(sites))
 }
 
 func findSites(root string) ([]site, error) {
 	var sites []site
-	err := filepath.WalkDir(filepath.Join(root, "core"), func(path string, d fs.DirEntry, err error) error {
+	for _, dir := range slices.Sorted(maps.Keys(tagged)) {
+		found, err := sitesIn(root, dir)
+		if err != nil {
+			return nil, err
+		}
+		sites = append(sites, found...)
+	}
+	sort.SliceStable(sites, func(i, j int) bool {
+		if sites[i].inv[0] != sites[j].inv[0] {
+			return sites[i].inv[0] < sites[j].inv[0] // I before L
+		}
+		a, _ := strconv.Atoi(sites[i].inv[1:])
+		b, _ := strconv.Atoi(sites[j].inv[1:])
+		return a < b
+	})
+	return sites, nil
+}
+
+func sitesIn(root, dir string) ([]site, error) {
+	var sites []site
+	err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return err
 		}
@@ -117,24 +148,42 @@ func findSites(root string) ([]site, error) {
 		}
 		return sc.Err()
 	})
-	sort.SliceStable(sites, func(i, j int) bool {
-		if sites[i].inv[0] != sites[j].inv[0] {
-			return sites[i].inv[0] < sites[j].inv[0] // I before L
-		}
-		a, _ := strconv.Atoi(sites[i].inv[1:])
-		b, _ := strconv.Atoi(sites[j].inv[1:])
-		return a < b
-	})
 	return sites, err
 }
 
+// needed is the module's top-level folders that the checking runs' packages
+// and their tests import, the ones a scratch copy needs.
+func needed(root string) ([]string, error) {
+	cmd := exec.Command("go", "list", "-deps", "-test", "-f", "{{.ImportPath}}", "./dst", "./daemon")
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("go list: %v", err)
+	}
+	mod := exec.Command("go", "list", "-m")
+	mod.Dir = root
+	m, err := mod.Output()
+	if err != nil {
+		return nil, fmt.Errorf("go list -m: %v", err)
+	}
+	prefix := strings.TrimSpace(string(m)) + "/"
+	dirs := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		p := strings.TrimSuffix(strings.Fields(line)[0], ".test") // "pkg [pkg.test]" for a test's variant
+		if rest, ok := strings.CutPrefix(p, prefix); ok {
+			dirs[strings.Split(rest, "/")[0]] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(dirs)), nil
+}
+
 // remove builds the module with one guard's condition made false and runs
-// the seeded runs; inv is the invariant of the first violation, "" if none.
-func remove(root string, s site, seeds string) (res, inv string) {
+// what checks it; inv is the invariant of the first violation, "" if none.
+func remove(root string, dirs []string, s site, seeds string) (res, inv string) {
 	tmp, err := os.MkdirTemp("", "lease-guard-")
 	check(err)
 	defer os.RemoveAll(tmp)
-	for _, p := range []string{"go.mod", "go.sum", "core", "journal", "world", "kind", "dst"} {
+	for _, p := range append([]string{"go.mod", "go.sum"}, dirs...) {
 		check(copyTree(filepath.Join(root, p), filepath.Join(tmp, p)))
 	}
 	path := filepath.Join(tmp, s.file)
@@ -144,19 +193,29 @@ func remove(root string, s site, seeds string) (res, inv string) {
 	lines[s.line-1] = neutralise(lines[s.line-1])
 	check(os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644))
 
+	daemon := tagged[strings.Split(filepath.ToSlash(s.file), "/")[0]] == "daemon"
 	cmd := exec.Command("go", "test", "./dst/", "-count=1", "-failfast", "-timeout", "20m", "-run", "TestSeeds")
+	if daemon {
+		cmd = exec.Command("go", "test", "./daemon/", "-count=1", "-short", "-timeout", "10m")
+	}
 	cmd.Dir = tmp
 	cmd.Env = append(os.Environ(), "DST_SEEDS="+seeds)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
+		if daemon {
+			return "the daemon's tests stayed green", ""
+		}
 		return seeds + " seeds stayed green", ""
 	}
 	text := string(out)
 	if strings.Contains(text, "[build failed]") || strings.Contains(text, "setup failed") {
 		fail("%s:%d: the removal does not build:\n%s", s.file, s.line, text)
 	}
-	if m := failRe.FindStringSubmatch(text); m != nil {
+	if m := failRe.FindStringSubmatch(text); m != nil && !daemon {
 		return fmt.Sprintf("seed %s fails %s: %s", m[1], m[2], m[3]), m[2]
+	}
+	if m := violRe.FindStringSubmatch(text); m != nil && daemon {
+		return fmt.Sprintf("a daemon test fails %s: %s", m[1], m[2]), m[1]
 	}
 	first := strings.SplitN(strings.TrimSpace(text), "\n", 3)
 	return "no violation, but: " + strings.Join(first, " | "), ""
