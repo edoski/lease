@@ -140,7 +140,10 @@ func TestInstallBinary(t *testing.T) {
 // A misconfigured hook passes the call: exit 2 would block every Bash call.
 func TestMisconfiguredHookPasses(t *testing.T) {
 	bin, _ := build(t, 0)
-	for _, args := range [][]string{{"hook", "killguard"}, {"hook"}, {"hook", "stamp", "extra"}} {
+	for _, args := range [][]string{
+		{"hook", "killguard"}, {"hook"}, {"hook", "stamp", "extra"},
+		{"hooks", "stamp"}, {"--bogus", "hook", "stamp"}, {"--db", "x", "hook-stamp"},
+	} {
 		c := exec.Command(bin, args...)
 		c.Stdin = strings.NewReader(`{"tool_name":"Bash","tool_input":{"command":"kill 1"}}`)
 		out, err := c.Output()

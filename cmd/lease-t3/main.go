@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,7 +34,18 @@ func main() {
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: lease-t3 [--db PATH] [phase OWNER… | ancestors OWNER | hook stamp | hook kill-guard | install --config PATH]")
 	}
-	flag.Parse()
+	if hookCall(os.Args[1:]) {
+		// Claude Code runs every hook on every Bash call, so a hook line with
+		// a typo or a stray flag must still exit 0 (see hook).
+		flag.CommandLine.Init("lease-t3", flag.ContinueOnError)
+		flag.CommandLine.SetOutput(io.Discard)
+		if flag.CommandLine.Parse(os.Args[1:]) != nil || len(flag.Args()) == 0 || flag.Arg(0) != "hook" {
+			fmt.Fprintln(os.Stderr, "lease-t3: unknown hook; use hook stamp or hook kill-guard")
+			return
+		}
+	} else {
+		flag.Parse()
+	}
 	args := flag.Args()
 	if len(args) == 0 {
 		serve(*db)
@@ -118,6 +130,17 @@ func hook(args []string) {
 		out = t3.KillGuard(in, caller, run)
 	}
 	os.Stdout.Write(out.JSON())
+}
+
+// hookCall reports whether a command line means to run a hook: any word that
+// starts with "hook" makes it one, so a mistyped hook line never exits 2.
+func hookCall(args []string) bool {
+	for _, a := range args {
+		if strings.HasPrefix(strings.TrimLeft(a, "-"), "hook") {
+			return true
+		}
+	}
+	return false
 }
 
 // run runs a read-only resolver with a two-second bound, in its own process
