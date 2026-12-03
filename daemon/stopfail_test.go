@@ -59,3 +59,42 @@ func TestAFailedContainerStopIsAFailedStop(t *testing.T) {
 		t.Fatalf("plan.json went with an object still there: %v", err)
 	}
 }
+
+// killFails is a platform whose kills fail, as a refused signal or
+// processes that survive KILL do; a spawn on it fails the test.
+type killFails struct {
+	platform.Platform
+	t *testing.T
+}
+
+func (killFails) Kill(core.Key, string, core.Signal, time.Duration) error {
+	return errors.New("1 process survives KILL")
+}
+
+func (k killFails) Spawn(core.Key, string, platform.SpawnSpec) (core.ProcHandle, error) {
+	k.t.Fatal("spawned over leftovers its restart could not stop")
+	return core.ProcHandle{}, nil
+}
+
+// A restart whose kill of the step's leftovers fails never starts a second
+// copy over them: the start fails as a failed stop, and the core keeps the
+// step as one that may still run.
+func TestARestartWhoseKillFailsStartsNothing(t *testing.T) {
+	root := t.TempDir()
+	d := &Daemon{root: core.AbsPath(root), errw: io.Discard, p: killFails{t: t}}
+	exe := core.AbsPath("/bin/sleep")
+	web := core.Proc{Name: "web", Exe: exe, Argv: []core.Word{"sleep", "60"}, Ready: core.ProbeNone{}}
+	in := d.startStep(core.StartStep{ID: "dev-k2345", Key: "k2345", Index: 1, Step: web, Cwd: core.AbsPath(root), Within: 5, Restart: true})
+	if f, ok := in.(core.StartFailed); !ok || f.Cause.Kind != core.StopFailed {
+		t.Fatalf("proc restart = %#v, want StartFailed{stop-failed}", in)
+	}
+	up := core.Job{Name: "up", Exe: exe, Argv: []core.Word{"sleep", "0"}, Ready: core.ProbeNone{}}
+	in = d.startStep(core.StartStep{ID: "dev-k2345", Key: "k2345", Index: 2, Step: up, Cwd: core.AbsPath(root), Within: 5, Restart: true})
+	if f, ok := in.(core.StartFailed); !ok || f.Cause.Kind != core.StopFailed {
+		t.Fatalf("job restart = %#v, want StartFailed{stop-failed}", in)
+	}
+	in = d.startAdded(core.StartAdded{ID: "dev-k2345", Key: "k2345", Name: "svc", Proc: web})
+	if f, ok := in.(core.AddedFailed); !ok || f.Cause.Kind != core.StopFailed {
+		t.Fatalf("added start = %#v, want AddedFailed{stop-failed}", in)
+	}
+}

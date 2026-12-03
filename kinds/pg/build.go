@@ -25,6 +25,10 @@ func NewStore(p platform.Platform) *Store {
 	return &Store{Dir: core.AbsPath(filepath.Join(string(p.Layout().Root), "tpl")), Clone: p.Clone}
 }
 
+// ErrLeftovers: what an earlier start left could not be stopped, so it may
+// still run, and nothing was started over it.
+var ErrLeftovers = errors.New("leftovers survive")
+
 // Start runs a pg Template step, its templates expanded: it stops what a
 // start a crash cut left, then clones the template into <Into>/pg, building
 // it in the step's unit when the store has none. env is the step's
@@ -37,7 +41,7 @@ func NewStore(p platform.Platform) *Store {
 // it) or the lease was rebuilt from a plan.json written before it.
 func (s *Store) Start(ctx context.Context, p platform.Platform, k core.Key, t core.Template, env []string) (core.Cloned, Got, error) {
 	if err := p.Kill(k, t.Name, "INT", StopGrace); err != nil {
-		return core.Cloned{}, Got{}, err
+		return core.Cloned{}, Got{}, fmt.Errorf("%w: %v", ErrLeftovers, err)
 	}
 	var sp spec
 	if err := json.Unmarshal(t.Spec, &sp); err != nil {

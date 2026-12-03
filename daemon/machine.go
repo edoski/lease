@@ -159,6 +159,9 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 			return fail(e, "job", fmt.Errorf("no template kind %q", st.Kind))
 		}
 		cl, _, err := d.store.Start(ctx, d.p, e.Key, st, env(e.Env))
+		if errors.Is(err, pg.ErrLeftovers) {
+			return fail(e, core.StopFailed, err)
+		}
 		if err != nil {
 			return fail(e, "not-ready", err)
 		}
@@ -181,15 +184,17 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 		return core.Started{ID: e.ID, Index: e.Index, Run: up}
 	case core.Proc:
 		if e.Restart {
-			d.stopProcs(e.Key, st.Name, st.Stop, st.StopSignal, e.Hook, e.Env, string(e.Cwd))
+			if err := d.stopProcs(e.Key, st.Name, st.Stop, st.StopSignal, e.Hook, e.Env, string(e.Cwd)); err != nil {
+				return fail(e, core.StopFailed, err) // never a second copy over what still runs
+			}
 		}
 		h, exit, err := d.spawn(e.Key, st.Name, st.Exe, st.Argv, e.Env, string(e.Cwd), nil)
 		if err != nil {
 			return fail(e, "exit", err)
 		}
 		if err := d.ready(ctx, e.Key, st.Name, st.Ready, e.ReadyPort, e.Env, exit); err != nil {
-			d.p.Kill(e.Key, st.Name, "KILL", 0)
-			return core.StartFailed{ID: e.ID, Index: e.Index, Cause: causeOf(err), Tail: d.tail(e.Key, st.Name)}
+			c := killedAfter(causeOf(err), d.p.Kill(e.Key, st.Name, "KILL", 0))
+			return core.StartFailed{ID: e.ID, Index: e.Index, Cause: c, Tail: d.tail(e.Key, st.Name)}
 		}
 		var ids []core.SysVID
 		if st.Name == pg.StepPostgres {
@@ -202,6 +207,16 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 	default:
 		return fail(e, "job", fmt.Errorf("no start for %T", st))
 	}
+}
+
+// killedAfter is a failed start's cause once the kill of what it left ran:
+// when that kill failed too, the step may still run, and the cause says so,
+// so the core keeps it as one that does (§2.2).
+func killedAfter(c core.Cause, kill error) core.Cause {
+	if kill == nil || c.Kind == core.StopFailed {
+		return c
+	}
+	return core.Cause{Kind: core.StopFailed, Line: fmt.Sprintf("%v, after %s: %s", kill, c.Kind, c.Line)}
 }
 
 func causeOf(err error) core.Cause {
@@ -428,19 +443,24 @@ func (d *Daemon) startJob(ctx context.Context, e core.StartStep, st core.Job) co
 	cwd := string(e.Cwd)
 	converge := st.Leaves && st.Converges && e.Restart
 	if e.Restart && !converge {
-		d.stopProcs(e.Key, st.Name, st.Stop, "TERM", e.Hook, e.Env, cwd)
+		if err := d.stopProcs(e.Key, st.Name, st.Stop, "TERM", e.Hook, e.Env, cwd); err != nil {
+			return fail(e, core.StopFailed, err)
+		}
 	}
 	out, err := d.runJob(ctx, e, st, cwd)
 	if err != nil && converge {
 		// the rerun over live leftovers failed: stop them, hook first, run once more (§2.2)
-		d.stopProcs(e.Key, st.Name, st.Stop, "TERM", true, e.Env, cwd)
+		if kerr := d.stopProcs(e.Key, st.Name, st.Stop, "TERM", true, e.Env, cwd); kerr != nil {
+			return core.StartFailed{ID: e.ID, Index: e.Index, Cause: killedAfter(causeOf(err), kerr), Tail: d.tail(e.Key, st.Name)}
+		}
 		out, err = d.runJob(ctx, e, st, cwd)
 	}
 	if err != nil {
+		c := causeOf(err)
 		if !st.Leaves || !converge {
-			d.p.Kill(e.Key, st.Name, "KILL", 0)
+			c = killedAfter(c, d.p.Kill(e.Key, st.Name, "KILL", 0))
 		}
-		return core.StartFailed{ID: e.ID, Index: e.Index, Cause: causeOf(err), Tail: d.tail(e.Key, st.Name)}
+		return core.StartFailed{ID: e.ID, Index: e.Index, Cause: c, Tail: d.tail(e.Key, st.Name)}
 	}
 	hash, err := d.inputs.hash(string(e.Checkout), st.Inputs)
 	if err != nil {
@@ -479,8 +499,8 @@ func (d *Daemon) runJob(ctx context.Context, e core.StartStep, st core.Job, cwd 
 			return nil, &causeErr{core.Cause{Kind: "job", Line: fmt.Sprintf("%s exited %d%s", st.Name, x.Code, sigText(x.Signal))}}
 		}
 	case <-ctx.Done():
-		d.p.Kill(e.Key, st.Name, "KILL", 0)
-		return nil, &causeErr{core.Cause{Kind: "not-ready", Line: fmt.Sprintf("job %s not done within %ds", st.Name, e.Within)}}
+		c := core.Cause{Kind: "not-ready", Line: fmt.Sprintf("job %s not done within %ds", st.Name, e.Within)}
+		return nil, &causeErr{killedAfter(c, d.p.Kill(e.Key, st.Name, "KILL", 0))}
 	}
 	if err := d.ready(ctx, e.Key, st.Name, st.Ready, e.ReadyPort, e.Env, nil); err != nil {
 		return nil, err
@@ -691,8 +711,11 @@ func (d *Daemon) removeLease(e core.RemoveLease) error {
 // ---------- added procs (lease-client/1) ----------
 
 func (d *Daemon) startAdded(e core.StartAdded) core.Input {
-	// idempotent by mark: what a start lost in a crash left goes first
-	d.p.Kill(e.Key, e.Name, "KILL", 0)
+	// idempotent by mark: what a start lost in a crash left goes first, and
+	// a start never spawns a second copy over what survives that kill
+	if err := d.p.Kill(e.Key, e.Name, "KILL", 0); err != nil {
+		return core.AddedFailed{ID: e.ID, Name: e.Name, Cause: core.Cause{Kind: core.StopFailed, Line: err.Error()}}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(e.Proc.ReadyWithin)*time.Second)
 	defer cancel()
 	cwd := d.leaseDir(e.Key)
@@ -708,8 +731,7 @@ func (d *Daemon) startAdded(e core.StartAdded) core.Input {
 		return core.AddedFailed{ID: e.ID, Name: e.Name, Cause: causeOf(err)}
 	}
 	if err := d.ready(ctx, e.Key, e.Name, e.Proc.Ready, e.ReadyPort, e.Env, exit); err != nil {
-		d.p.Kill(e.Key, e.Name, "KILL", 0)
-		return core.AddedFailed{ID: e.ID, Name: e.Name, Cause: causeOf(err)}
+		return core.AddedFailed{ID: e.ID, Name: e.Name, Cause: killedAfter(causeOf(err), d.p.Kill(e.Key, e.Name, "KILL", 0))}
 	}
 	d.watchProc(e.ID, e.Name, h, exit)
 	return core.AddedUp{ID: e.ID, Name: e.Name, Run: core.ProcUp{H: h, Since: now()}}
