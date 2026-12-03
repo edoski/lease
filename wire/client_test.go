@@ -41,3 +41,16 @@ func TestClientMethod(t *testing.T) {
 		}
 	}
 }
+
+// hello answers only this major; a hello naming none is bad params.
+func TestHello(t *testing.T) {
+	for body, class := range map[string]core.Class{
+		`{"protocol":"lease-client/1"}`: "", `{"protocol":"lease-client/2"}`: core.ClassContract,
+		`{}`: core.ClassRefused, `[]`: core.ClassRefused,
+	} {
+		rf := (&Request{Method: MethodHello, Body: []byte(body)}).Hello()
+		if (rf == nil) != (class == "") || (rf != nil && rf.Class != class) {
+			t.Errorf("%s: %v, want %q", body, rf, class)
+		}
+	}
+}

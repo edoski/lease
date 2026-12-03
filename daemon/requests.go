@@ -448,6 +448,10 @@ func (d *Daemon) api(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 	m, h, ok := d.p.MemberOf(peer.Pid)
 	ok = ok && h.Same(peer) // the member at the peer's pid is the peer, not a process that reused it
 	if r.Method == wire.MethodHello {
+		if rf := r.Hello(); rf != nil {
+			refuse(c, r, rf)
+			return
+		}
 		d.hello(c, r, m, ok)
 		return
 	}
@@ -502,7 +506,7 @@ func (d *Daemon) hello(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 		Dirs     map[string]string `json:"dirs"`
 		Methods  []string          `json:"methods"`
 		Added    map[string]added  `json:"added"`
-	}{Protocol: "lease-client/1", Lease: string(l.ID), Step: lm.Step, Dir: d.leaseDir(l.Key), Dirs: map[string]string{}, Methods: wire.ClientMethods, Added: map[string]added{}}
+	}{Protocol: wire.ClientProtocol, Lease: string(l.ID), Step: lm.Step, Dir: d.leaseDir(l.Key), Dirs: map[string]string{}, Methods: wire.ClientMethods, Added: map[string]added{}}
 	for i, st := range l.Plan.Steps {
 		if dm, ok := l.Runs[i].(core.DirMade); ok {
 			out.Dirs[st.StepName()] = string(dm.Path)

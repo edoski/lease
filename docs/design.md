@@ -652,7 +652,7 @@ Each call is journaled into `Lease.Added` before its effect (I1), so the invaria
 
 **3. Discovery and authentication.** The socket is `~/.lease/d.sock`, mode 0600 in a 0700 folder, so only the same user can connect. The daemon reads the peer from the socket by a handle that a reused pid cannot match (`SO_PEERPIDFD` on Linux, `LOCAL_PEERTOKEN` on macOS) and resolves it with `MemberOf`: a caller is whichever lease it is a member of, and acts only on that lease. There is no token to leak and no variable to forget. A caller that is no member gets `refused: not a member`.
 
-**Versioning.** `lease-client/1` is a major. New methods are additive and listed by `hello`; a client that needs one the daemon lacks fails closed with `contract`. A breaking change is `lease-client/2`, shipped with both sandboxes' change in one wave.
+**Versioning.** `lease-client/1` is a major, and `hello` checks it: a client that asks for another is refused with `contract`, and a `hello` that names none with `refused: bad params`. New methods are additive and listed by `hello`; a client that needs one the daemon lacks fails closed with `contract`. A breaking change is `lease-client/2`, shipped with both sandboxes' change in one wave.
 
 **The seam inside eve, two supported adapters.** eve keeps one resource interface (ports, processes, Postgres and the seed store) with two implementations:
 

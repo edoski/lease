@@ -49,3 +49,18 @@ func TestAClientBodyThatDoesNotDecodeIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// hello checks the client's protocol (§5.4): another major is contract, a
+// hello that names none is bad params; lease-client/1 is answered.
+func TestHelloChecksTheProtocol(t *testing.T) {
+	got := clientLines(t, false, []string{"hello", `{"protocol":"lease-client/2"}`}, []string{"hello", `{}`}, []string{"hello", `{"protocol":"lease-client/1"}`})
+	for i, want := range []string{
+		"lease: contract: hello asks for lease-client/2; this daemon serves lease-client/1\nexit 2",
+		"lease: refused: bad params: hello takes {protocol: \"lease-client/1\"}\nexit 2",
+		"exit 0",
+	} {
+		if !strings.HasSuffix(got[i], want) {
+			t.Errorf("got\n%s\nwant\n%s", got[i], want)
+		}
+	}
+}

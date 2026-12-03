@@ -765,7 +765,7 @@ run = ["${frob}"]
 		run("get", "dev"), run("stop", "dev"), memberOf("dev"), run("api", "port", `{"name":"q"}`),
 	}},
 	{name: "lease-client/1", toml: devToml, steps: []func(*lines){
-		run("api", "hello"), run("api", "frob"),
+		run("api", "hello", `{"protocol":"lease-client/1"}`), run("api", "frob"),
 		run("get", "dev"), memberOf("dev"),
 		run("api", "frob"), run("api", "spawn", "{}"), run("api", "spawn", `{"name":"svc","argv":["node"]}`),
 		run("api", "spawn", `{"name":"svc","argv":["/bin/sleep"],"ready_within":9000}`),

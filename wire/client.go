@@ -53,6 +53,19 @@ type (
 	}
 )
 
+// Hello checks a hello's body: the client's protocol must be this one's
+// major; another is contract, and a hello that names none bad params (§5.4).
+func (r *Request) Hello() *core.Refusal {
+	var b Hello
+	if json.Unmarshal(r.Body, &b) != nil || b.Protocol == "" {
+		return badBody(`hello takes {protocol: "` + ClientProtocol + `"}`)
+	}
+	if b.Protocol != ClientProtocol {
+		return core.Refuse(core.ClassContract, "hello asks for %s; this daemon serves %s", b.Protocol, ClientProtocol)
+	}
+	return nil
+}
+
 // ClientMethod is an api request's method, its body decoded once: the
 // method the core runs. hello is none of them (Hello). A body that does
 // not decode as its method's is refused, bad params; a method this daemon

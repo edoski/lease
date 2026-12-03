@@ -377,7 +377,7 @@ lease: waiting: dev-k0001 is shed; rerun after its next start; next: rerun the s
 exit 3
 
 ## lease-client/1
-$ lease api hello
+$ lease api hello {"protocol":"lease-client/1"}
 lease: refused: not a member
 exit 2
 $ lease api frob
