@@ -435,7 +435,7 @@ func (s *suite) killCall(t *testing.T) {
 	}
 	grace := 300 * time.Millisecond
 	start := time.Now()
-	found, err := p.KillCall(call, groups, "TERM", grace)
+	found, err := p.KillCall(call, platform.Groups{Leaders: groups}, "TERM", grace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +472,7 @@ func (s *suite) killCall(t *testing.T) {
 	if !p.Same(member) {
 		t.Error("a lease's member died with the call")
 	}
-	if again, err := p.KillCall(call, groups, "TERM", grace); err != nil || len(again) != 0 {
+	if again, err := p.KillCall(call, platform.Groups{Leaders: groups}, "TERM", grace); err != nil || len(again) != 0 {
 		t.Errorf("a second KillCall: %v %v", again, err)
 	}
 }

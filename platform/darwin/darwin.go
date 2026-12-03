@@ -242,10 +242,10 @@ func (d *Darwin) Kill(k core.Key, step string, sig core.Signal, grace time.Durat
 }
 
 // KillCall stops what a call left (platform.CallTargets), as Kill a step's.
-func (d *Darwin) KillCall(c core.CallID, groups []core.ProcHandle, sig core.Signal, grace time.Duration) ([]platform.Member, error) {
+func (d *Darwin) KillCall(c core.CallID, g platform.Groups, sig core.Signal, grace time.Duration) ([]platform.Member, error) {
 	return d.kill("call "+string(c), func() ([]platform.Member, error) {
 		procs, found, err := d.scan()
-		return platform.CallTargets(procs, found, c, groups), err
+		return platform.CallTargets(procs, found, c, g), err
 	}).Run(sig, grace)
 }
 

@@ -40,10 +40,10 @@ type Platform interface {
 	Kill(l core.Key, step string, sig core.Signal, grace time.Duration) error
 	// KillCall is Kill for what a `lease run` or `lease exec` command left
 	// when its CLI exits (§2.3): everything carrying the call's mark, and
-	// every process in one of groups, the process groups its command and
-	// its exec's wrap lead, each named by its leader's handle as recorded
-	// (CallTargets). It returns what its first read found.
-	KillCall(c core.CallID, groups []core.ProcHandle, sig core.Signal, grace time.Duration) ([]Member, error)
+	// every process in one of g's groups, the process groups its command
+	// and its exec's wrap lead, each named by its leader's handle as
+	// recorded (CallTargets). It returns what its first read found.
+	KillCall(c core.CallID, g Groups, sig core.Signal, grace time.Duration) ([]Member, error)
 	// Watch reports h's exit once; at once if h is no longer that process.
 	// The channel carries that one ExitInfo and is never closed, so a second
 	// receive blocks instead of reading a zero ExitInfo, which is exit 0.

@@ -1,11 +1,14 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/platform/fake"
@@ -90,5 +93,49 @@ func TestACallsEndSparesAGroupThatIsNotTheRecordedOne(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(tmp, ".pgid")); !os.IsNotExist(err) {
 		t.Errorf("the call's folder outlived its end: %v", err)
 	}
+	r.close()
+}
+
+// A call's stop that fails is retried on the next outside event, with the
+// groups still recorded. By then its group may have died whole and its id
+// gone to a new process, a daemon's setsid: the retry takes from the group
+// only what the failed stop found (I3).
+func TestARetriedCallStopSparesAGroupBornSince(t *testing.T) {
+	r := newRig(t)
+	id := r.ok(r.get("objish"), "get").Lease // an owner to ask: the outside event's batch retries
+	tmp := r.openCall()
+	leader, child := r.groupOf()
+	record(t, tmp, leader.H)
+	r.p.FailKills(func(_ core.Key, _ string, c core.CallID) error {
+		if c != "" {
+			return errors.New("1 process survives SIGKILL")
+		}
+		return nil
+	})
+	r.do(wire.Request{Op: wire.OpEnd, Owner: r.owner})
+	leader.Exit(0)
+	child.Exit(0)
+	reused := r.p.Group(leader) // a process of the id's next group, born after the failed stop
+	r.p.FailKills(nil)
+	calls := func() (n int) {
+		for _, k := range r.p.Kills() {
+			if strings.HasPrefix(k, "call ") {
+				n++
+			}
+		}
+		return n
+	}
+	r.onLoop(func() { r.d.deliver(core.Hint{}) })
+	for deadline := time.Now().Add(5 * time.Second); calls() < 2 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if calls() < 2 {
+		t.Fatalf("the failed call stop was not retried: kills %q", r.p.Kills())
+	}
+	if !reused.Alive() {
+		violates(t, "I3", "the retried stop of a call killed pid %d, born in group %d after the stop failed", reused.H.Pid, leader.H.Pid)
+	}
+	reused.Exit(0)
+	r.ok(r.verb(wire.OpRm, id), "rm")
 	r.close()
 }

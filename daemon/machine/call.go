@@ -147,13 +147,17 @@ func (m *Machine) stopCall(e core.StopCall) ([]string, error) {
 	if e.Exec != "" {
 		dirs = append(dirs, core.TmpDir(m.root, e.Key, step))
 	}
-	var groups []core.ProcHandle // the command's, and the exec wrap's
+	var g platform.Groups // the command's, and the exec wrap's
 	for _, dir := range dirs {
 		if h, ok := readPgid(string(dir)); ok {
-			groups = append(groups, h)
+			g.Leaders = append(g.Leaders, h)
 		}
 	}
-	found, kerr := m.p.KillCall(e.Call, groups, "TERM", Grace)
+	g.Seen, g.Retry = readSeen(string(dirs[0]))
+	found, kerr := m.p.KillCall(e.Call, g, "TERM", Grace)
+	if kerr != nil && !g.Retry {
+		writeSeen(string(dirs[0]), platform.Handles(found))
+	}
 	var stopped []string
 	for _, x := range found {
 		stopped = append(stopped, fmt.Sprintf("%s, pid %d", x.Name, x.H.Pid))

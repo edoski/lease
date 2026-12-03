@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -121,16 +122,21 @@ func TestARestartWhoseKillFailsStartsNothing(t *testing.T) {
 	}
 }
 
-// callKillFails is a platform whose call kills fail and whose membership
-// read fails, as a refused signal or a failed process scan does; it counts
-// the exec step's kills.
+// callKillFails is a platform whose call kills fail, finding one process
+// that survives KILL, and whose membership read fails, as a refused signal
+// or a failed process scan does; it keeps each call kill's groups and
+// counts the exec step's kills.
 type callKillFails struct {
 	platform.Platform
-	kills int
+	groups []platform.Groups
+	kills  int
 }
 
-func (*callKillFails) KillCall(core.CallID, []core.ProcHandle, core.Signal, time.Duration) ([]platform.Member, error) {
-	return nil, errors.New("1 process survives KILL")
+var survivor = core.ProcHandle{Pid: 4100, StartUs: 7}
+
+func (k *callKillFails) KillCall(_ core.CallID, g platform.Groups, _ core.Signal, _ time.Duration) ([]platform.Member, error) {
+	k.groups = append(k.groups, g)
+	return []platform.Member{{H: survivor, Name: "hidden"}}, errors.New("1 process survives KILL")
 }
 
 func (*callKillFails) Members(core.Key) ([]platform.Member, error) {
@@ -145,8 +151,9 @@ func (k *callKillFails) Kill(core.Key, string, core.Signal, time.Duration) error
 // A call's stop whose kill fails keeps the folders that record its process
 // groups: the core keeps the call stuck and retries, and the retry must
 // find the groups again, since they catch what no mark names (on macOS a
-// process whose environment is hidden). And the exec step's kill runs even
-// when its membership read fails.
+// process whose environment is hidden), but take from them only what the
+// first stop found. And the exec step's kill runs even when its
+// membership read fails.
 func TestAFailedCallStopKeepsItsGroups(t *testing.T) {
 	root := t.TempDir()
 	p := &callKillFails{}
@@ -170,5 +177,13 @@ func TestAFailedCallStopKeepsItsGroups(t *testing.T) {
 	}
 	if p.kills != 1 {
 		t.Errorf("the exec step was killed %d times with its membership unread, want 1", p.kills)
+	}
+	m.StopCall(e)
+	m.StopCall(e)
+	first := platform.Groups{Leaders: []core.ProcHandle{{Pid: 4000, StartUs: 1}, {Pid: 4001, StartUs: 1}}}
+	retry := first
+	retry.Retry, retry.Seen = true, []core.ProcHandle{survivor}
+	if want := []platform.Groups{first, retry, retry}; !reflect.DeepEqual(p.groups, want) {
+		t.Errorf("the stops' groups were %+v, want %+v", p.groups, want)
 	}
 }

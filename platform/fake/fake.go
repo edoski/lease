@@ -319,7 +319,7 @@ func (f *Platform) Kill(k core.Key, step string, sig core.Signal, grace time.Dur
 
 // KillCall ends what platform.CallTargets names over the fake's processes:
 // the call's marked ones and those of its recorded groups.
-func (f *Platform) KillCall(c core.CallID, groups []core.ProcHandle, sig core.Signal, grace time.Duration) ([]platform.Member, error) {
+func (f *Platform) KillCall(c core.CallID, g platform.Groups, sig core.Signal, grace time.Duration) ([]platform.Member, error) {
 	s, err := platform.SignalOf(sig)
 	if err != nil {
 		return nil, err
@@ -334,7 +334,7 @@ func (f *Platform) KillCall(c core.CallID, groups []core.ProcHandle, sig core.Si
 			marked[p.H.Pid] = platform.Member{H: p.H, Name: p.Name(), Tag: t}
 		}
 	}
-	found := platform.CallTargets(procs, marked, c, groups)
+	found := platform.CallTargets(procs, marked, c, g)
 	if f.failKill != nil {
 		if err := f.failKill("", "", c); err != nil {
 			return found, err

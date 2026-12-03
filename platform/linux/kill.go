@@ -53,12 +53,12 @@ func (p *Linux) Kill(k core.Key, step string, sig core.Signal, grace time.Durati
 // KillCall stops what a call left (platform.CallTargets), as Kill a step's.
 // A call's command runs in its caller's tree, under no cgroup of lease's,
 // so every signal goes by pidfd.
-func (p *Linux) KillCall(c core.CallID, groups []core.ProcHandle, sig core.Signal, grace time.Duration) ([]platform.Member, error) {
+func (p *Linux) KillCall(c core.CallID, g platform.Groups, sig core.Signal, grace time.Duration) ([]platform.Member, error) {
 	return platform.Kill{
 		What: "call " + string(c),
 		Targets: func() ([]platform.Member, error) {
 			procs, found, err := p.scan()
-			return platform.CallTargets(procs, found, c, groups), err
+			return platform.CallTargets(procs, found, c, g), err
 		},
 		Same: p.Same, Send: p.signal,
 	}.Run(sig, grace)

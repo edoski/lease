@@ -689,7 +689,7 @@ type Platform interface {
 	Members(l Key) ([]Member, error)                              // every live process of the lease, with its step
 	MemberOf(pid int) (Mark, ProcHandle, bool)                    // for why, owns, I8 and client auth
 	Kill(l Key, step string, sig Signal, grace time.Duration) error // step "" = the whole lease
-	KillCall(c CallID, groups []ProcHandle, sig Signal, grace time.Duration) ([]Member, error) // a call's marked processes and its recorded process groups (§2.3)
+	KillCall(c CallID, g Groups, sig Signal, grace time.Duration) ([]Member, error) // a call's marked processes and its recorded process groups; a retry takes only what the failed stop found (§2.3)
 	Watch(h ProcHandle) <-chan ExitInfo                           // one exit, with OOM named where the OS can; the channel is never closed
 	Same(h ProcHandle) bool                                       // still this pid with this start time
 	Peer(c *net.UnixConn) (ProcHandle, error)                     // the client, by a handle a reused pid cannot match (§5.4)
