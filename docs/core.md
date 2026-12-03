@@ -7,20 +7,21 @@
 | Check | Command |
 |---|---|
 | 10,000 seeds, the teardown-race and misread schedules, recipe tests | `go test ./core/... ./dst/...` (`DST_SEEDS`, `DST_FROM`; `DST_SEED=<n>` reruns one with its trace) |
-| Each guard of I1 to I16 removed fails a seed on its own invariant | `go run ./scripts/guards` (`-only I5`) |
+| Each guard of I1 to I16 and L1 removed fails a seed on its own invariant | `go run ./scripts/guards` (`-only I5`) |
 | `core` imports no I/O package | `TestCoreImportsNoIO` |
 | Every switch over a sealed interface is exhaustive | `go tool go-sumtype ./core/ ./dst/` |
 
-A guard is an `if` in `core/` tagged `// guard:I<n>`; a new guard gets a tag and a seed that fails without it.
+A guard is an `if` in `core/` tagged `// guard:I<n>` (or `L<n>`, a liveness rule); a new guard gets a tag and a seed that fails without it.
 
 ## The executor's contract (L2)
 
 - `core.Reduce(s, in)` returns effects in order: call records, then per lease its record followed by its effects, then tombstones, `StopCall`s, replies, and at most one `AskOwners`. Append records in that order; when one says `Sync`, fsync before running anything after it.
 - `core.QueueOf(e)` names where an effect runs: a lease's step queue, its client queue, or nowhere (run at once). Each queue runs in order, one effect at a time. A launcher's start waits on its own `spawn`, so client effects (`StartAdded`, a release's `StopAdded`) never wait behind a step.
 - Each queued effect is answered by exactly one input: `StartStep` by `Started` or `StartFailed`, `StopStep` by `Stopped`, `DeleteStep` and `RemoveLease` by `Deleted` (index -1), `Lower` by `Lowered`, `CheckListeners` by `Checked`, `StartAdded` by `AddedUp` or `AddedFailed`, `StopAdded` by `AddedStopped`, `StartExec` by `ExecStarted`, `StopCall` by `CallStopped`.
+- `Stopped`, `Deleted`, `AddedStopped` and `CallStopped` carry `Err` (kind `stop-failed`) when something they stop may still run: a refused signal, processes that survive `KILL`, a stop hook's leftovers, a lease folder that does not go. Never answer success over a survivor, and never remove a lease's folder or `plan.json` while its processes may live: the core records success as nothing left.
 - Before starting an effect, ask `core.Stale(s, e)`; if true, don't run it and answer `Dropped{e}`. A started effect is never cut short.
 - `StartStep` is idempotent: it stops the step's members first (its stop hook first when `Hook`), except a converging launcher with `Restart`, which reruns over them. Every start is bounded by `Within` plus the hook; past it, stop the step's members and answer `StartFailed{not-ready}`. `StartExec` is idempotent by its mark. `StopStep` stops by mark, so it also covers what a start lost in a crash left.
-- `RemoveLease` kills every member of the lease, destroys every object labelled with it, reclaims the SysV ids its runs recorded and removes `<root>/<key>` without following links.
+- `RemoveLease` kills every member of the lease, destroys every object labelled with it, reclaims the SysV ids its runs recorded and removes `<root>/<key>` without following links. When the kill fails it removes nothing and answers `Deleted{-1, Err}`.
 - A daemon start replays the last record per lease and call (tombstones remove) and calls `core.Recover(leases, calls, Observed{Alive, CLIs})`, then runs what it returns. A call's record lasts until its `CallStopped`.
 - The CLI watch delivers `End` for any call whose CLI exits, including one already dead when its `Open` arrives.
 - Requests carry `Now`; `--max` is the executor's timer, answered by `Expired`.
@@ -38,6 +39,7 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 - A request from an owner voids an Ended read of it, stored or in a batch already in flight: a reopened owner's new lease would otherwise be shed before the batch its own request triggers (found by the teardown schedule, stage 12).
 - `Starting{len(Steps)}` is the listener check (I8) in flight; `Deleting{-1}` is the folder's removal in flight; `Shedding{len(Steps)}` is the added procs' stops in flight.
 - A shed and a failed start's cleanup walk the same way: the highest step that may still run stops next, added procs first. A step the core stopped is marked (`ExitInfo.ByLease`, a launcher back to `NotYet`), so the walk needs no cursor and also covers steps above one that was starting, as in an input rerun. `Shedding{Next}` names the stop in flight. `Failed` waits for its cleanup before a use or a shed goes on.
+- A stop or delete can fail (audit finding 3). A failed stop marks nothing: the step reads as one that may run (a proc `ProcDown` with `ByLease` false, a job not live), the walk stops, and the lease is `Degraded{stop-failed}`, its waiters answered with the failure. A failed delete stays `Deleting{Next, Stuck}`: committed (I6), so never `Degraded`, as the audit sketched; nothing after it runs, so the folder, `plan.json` and ports stay. A failed call stop keeps the call's record, `Stuck`. `settle` never re-sheds a `stop-failed` lease, or each failure would issue the next stop at once with no timer between; `retryStuck` retries all three on an owner batch an outside event triggered, and `lease stop`, a use, the owner's `lease rm` and the next start (`Recover`) retry too. Outside events alone, since the daemon may never exit while other leases run.
 - `Recover` records the step whose start was in flight as one that ran, so its leftovers are stopped, or restarted with the step's hook; a plain job's input rerun in flight keeps its old result, marked not current (found by L2's simulation).
 - An input rerun is a restart of the job (its hook or convergence included); when its result changes, every later step restarts. A rerun dropped as stale leaves the lease as it was.
 - `lease stop` is refused while anything holds the lease (§8, F12), like `lease rm`.

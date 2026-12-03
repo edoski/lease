@@ -79,10 +79,18 @@ func (r *red) apply(in Input) {
 		}
 	case Stopped:
 		if l := s.Leases[in.ID]; l != nil {
+			if in.Err != nil { // guard:L1
+				r.stopFailed(l, in.Index, *in.Err)
+				break
+			}
 			r.stopped(l, in.Index)
 		}
 	case Deleted:
 		if l := s.Leases[in.ID]; l != nil {
+			if in.Err != nil { // guard:L1
+				r.deleteFailed(l, in.Index, *in.Err)
+				break
+			}
 			r.deleted(l, in.Index)
 		}
 	case Dropped:
@@ -110,9 +118,24 @@ func (r *red) apply(in Input) {
 		}
 	case AddedStopped:
 		if l := s.Leases[in.ID]; l != nil {
+			if in.Err != nil { // guard:L1
+				r.addedStopFailed(l, in.Name, *in.Err)
+				break
+			}
 			r.addedStopped(l, in)
 		}
 	case CallStopped:
+		rec, ok := s.ending[in.Call]
+		if !ok {
+			rec = Call{ID: in.Call, Quiet: NoQuiet{}}
+		}
+		if in.Err != nil { // guard:L1
+			rec.Stuck = in.Err // the record stays, so an outside event or the next start stops it again
+			s.ending[in.Call] = rec
+			r.calls = append(r.calls, JournalCall{Call: rec})
+			break
+		}
+		delete(s.ending, in.Call)
 		r.calls = append(r.calls, Tombstone{Call: in.Call})
 	case ExecStarted:
 		if req, ok := s.CallWaits[in.Call]; ok {
@@ -261,8 +284,11 @@ func (r *red) settle() {
 			if want(r.s, l) > GradeShed {
 				continue
 			}
-			switch l.State.(type) {
+			switch st := l.State.(type) {
 			case Starting, Ready, Degraded, Failed:
+				if d, ok := st.(Degraded); ok && d.Cause.Kind == StopFailed {
+					continue // retried by retryStuck, never here: each failure would issue the next stop at once
+				}
 				before := kindOf(l.State)
 				r.shed(l)
 				moved = moved || kindOf(l.State) != before

@@ -47,11 +47,20 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 		d.setID(e.Key, e.ID)
 		go func() { finish(d.startStep(e)) }()
 	case core.StopStep:
-		go func() { d.stopStep(e.Key, e.Step, e.Run); finish(core.Stopped{ID: e.ID, Index: e.Index}) }()
+		go func() {
+			err := d.stopStep(e.Key, e.Step, e.Run)
+			finish(core.Stopped{ID: e.ID, Index: e.Index, Err: d.stopFailed("stop "+string(e.ID), err)})
+		}()
 	case core.DeleteStep:
-		go func() { d.deleteStep(e); finish(core.Deleted{ID: e.ID, Index: e.Index}) }()
+		go func() {
+			err := d.deleteStep(e)
+			finish(core.Deleted{ID: e.ID, Index: e.Index, Err: d.stopFailed("delete "+string(e.ID), err)})
+		}()
 	case core.RemoveLease:
-		go func() { d.removeLease(e); finish(core.Deleted{ID: e.ID, Index: -1}) }()
+		go func() {
+			err := d.removeLease(e)
+			finish(core.Deleted{ID: e.ID, Index: -1, Err: d.stopFailed("remove "+string(e.ID), err)})
+		}()
 	case core.Lower:
 		go func() {
 			in := d.lower(e)
@@ -67,7 +76,10 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 		d.setID(e.Key, e.ID)
 		go func() { finish(d.startAdded(e)) }()
 	case core.StopAdded:
-		go func() { d.stopAdded(e); finish(core.AddedStopped{ID: e.ID, Name: e.Name}) }()
+		go func() {
+			err := d.stopAdded(e)
+			finish(core.AddedStopped{ID: e.ID, Name: e.Name, Err: d.stopFailed("stop "+string(e.ID)+" "+e.Name, err)})
+		}()
 	case core.StartExec:
 		d.setID(e.Key, e.ID)
 		cc := d.calls[e.Call]
@@ -79,13 +91,23 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 	case core.StopCall:
 		d.stopping[e.Call] = true
 		go func() {
-			stopped := d.stopCall(e)
+			stopped, err := d.stopCall(e)
 			d.post(func() { d.stoppedOf[e.Call] = stopped })
-			finish(core.CallStopped{Call: e.Call})
+			finish(core.CallStopped{Call: e.Call, Err: d.stopFailed("stop call "+string(e.Call), err)})
 		}()
 	case core.JournalLease, core.JournalCall, core.Tombstone, core.AskOwners, core.Reply:
 		panic(fmt.Sprintf("daemon: the executor ran %T as an effect", e)) // the executor writes, replies and asks these itself
 	}
+}
+
+// stopFailed is a stop's or delete's error as the core's Cause: the core
+// then keeps what it stopped as what may still run (§2.2).
+func (d *Daemon) stopFailed(what string, err error) *core.Cause {
+	if err == nil {
+		return nil
+	}
+	d.logf("%s: %v", what, err)
+	return &core.Cause{Kind: core.StopFailed, Line: err.Error()}
 }
 
 // ---------- steps ----------
@@ -390,9 +412,9 @@ func httpOK(ctx context.Context, port int, path string) bool {
 
 // hook runs a step's graceful-stop hook in its unit, bounded by its Within
 // (at most 60 s); a hook that overruns is stopped, and the stop goes on.
-func (d *Daemon) hook(k core.Key, step string, h core.Hook, vars []core.EnvVar, cwd string) {
+func (d *Daemon) hook(k core.Key, step string, h core.Hook, vars []core.EnvVar, cwd string) error {
 	if len(h.Argv) == 0 {
-		return
+		return nil
 	}
 	argv := words(h.Argv)
 	within := time.Duration(h.Within) * time.Second
@@ -402,23 +424,27 @@ func (d *Daemon) hook(k core.Key, step string, h core.Hook, vars []core.EnvVar, 
 	ph, exit, err := d.spawn(k, step+".stop", core.AbsPath(argv[0]), h.Argv, vars, cwd, nil)
 	if err != nil {
 		d.logf("hook %s/%s: %v", k, step, err)
-		return
+		return nil // a hook that cannot start leaves nothing; the stop goes on
 	}
 	select {
 	case <-exit:
 	case <-time.After(within): // the hook's bound
 		d.logf("hook %s/%s overran %s", k, step, within)
-		d.p.Kill(k, step+".stop", "KILL", 0)
 	}
 	_ = ph
-	d.p.Kill(k, step+".stop", "KILL", 0) // what the hook left
+	if err := d.p.Kill(k, step+".stop", "KILL", 0); err != nil { // what the hook left
+		return fmt.Errorf("stop hook: %w", err)
+	}
+	return nil
 }
 
 // stopProcs stops a proc or job step's processes: its hook first when
-// asked, then its stop signal and grace, then KILL.
-func (d *Daemon) stopProcs(k core.Key, step string, h core.Hook, sig core.Signal, hook bool, vars []core.EnvVar, src planSource, rel core.RelPath) {
+// asked, then its stop signal and grace, then KILL. An error: something of
+// the step may still run.
+func (d *Daemon) stopProcs(k core.Key, step string, h core.Hook, sig core.Signal, hook bool, vars []core.EnvVar, src planSource, rel core.RelPath) error {
+	var herr error
 	if hook {
-		d.hook(k, step, h, vars, d.cwdOf(k, src, rel))
+		herr = d.hook(k, step, h, vars, d.cwdOf(k, src, rel))
 	}
 	if sig == "" {
 		sig = "TERM"
@@ -428,8 +454,9 @@ func (d *Daemon) stopProcs(k core.Key, step string, h core.Hook, sig core.Signal
 		grace = pg.StopGrace
 	}
 	if err := d.p.Kill(k, step, sig, grace); err != nil {
-		d.logf("stop %s/%s: %v", k, step, err)
+		return err
 	}
+	return herr
 }
 
 func (d *Daemon) startJob(ctx context.Context, e core.StartStep, st core.Job) core.Input {
@@ -570,17 +597,17 @@ func flatten(b []byte) (map[string]string, error) {
 
 // stopStep: the step's hook, then its processes, then a scratch folder;
 // an object stops, keeping its data; a template's cut build stops by INT.
-func (d *Daemon) stopStep(k core.Key, st core.Step, run core.StepRun) {
+func (d *Daemon) stopStep(k core.Key, st core.Step, run core.StepRun) error {
 	st = d.expanded(k, st)
 	switch st := st.(type) {
 	case core.Proc:
 		src := d.sourceByKey(k)
-		d.stopProcs(k, st.Name, st.Stop, st.StopSignal, true, d.stepEnvByKey(k, st.Name), src, st.Cwd)
+		return d.stopProcs(k, st.Name, st.Stop, st.StopSignal, true, d.stepEnvByKey(k, st.Name), src, st.Cwd)
 	case core.Job:
 		src := d.sourceByKey(k)
-		d.stopProcs(k, st.Name, st.Stop, "TERM", true, d.stepEnvByKey(k, st.Name), src, st.Cwd)
+		return d.stopProcs(k, st.Name, st.Stop, "TERM", true, d.stepEnvByKey(k, st.Name), src, st.Cwd)
 	case core.Template:
-		d.p.Kill(k, st.Name, "INT", pg.StopGrace)
+		return d.p.Kill(k, st.Name, "INT", pg.StopGrace)
 	case core.Object:
 		if d.ctr != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -598,6 +625,7 @@ func (d *Daemon) stopStep(k core.Key, st core.Step, run core.StepRun) {
 		}
 	case core.Port, core.Need:
 	}
+	return nil
 }
 
 // expanded is a plan step with its runtime templates expanded, for its
@@ -618,8 +646,9 @@ func (d *Daemon) expanded(k core.Key, st core.Step) core.Step {
 }
 
 // deleteStep: no hooks; stop signal and grace, then KILL; data goes, the
-// object goes, recorded SysV ids are reclaimed (§5.1).
-func (d *Daemon) deleteStep(e core.DeleteStep) {
+// object goes, recorded SysV ids are reclaimed (§5.1). An error: a process
+// of the step may still run.
+func (d *Daemon) deleteStep(e core.DeleteStep) error {
 	switch st := e.Step.(type) {
 	case core.Proc:
 		sig := st.StopSignal
@@ -630,7 +659,9 @@ func (d *Daemon) deleteStep(e core.DeleteStep) {
 		if sig == "INT" {
 			grace = pg.StopGrace
 		}
-		d.p.Kill(e.Key, st.Name, sig, grace)
+		if err := d.p.Kill(e.Key, st.Name, sig, grace); err != nil {
+			return err // its SysV ids stay recorded for the retry
+		}
 		var pid int
 		var ids []core.SysVID
 		switch run := e.Run.(type) {
@@ -646,9 +677,9 @@ func (d *Daemon) deleteStep(e core.DeleteStep) {
 			}
 		}
 	case core.Job:
-		d.p.Kill(e.Key, st.Name, "TERM", Grace)
+		return d.p.Kill(e.Key, st.Name, "TERM", Grace)
 	case core.Template:
-		d.p.Kill(e.Key, st.Name, "INT", pg.StopGrace)
+		return d.p.Kill(e.Key, st.Name, "INT", pg.StopGrace)
 	case core.Object:
 		if d.ctr != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -664,6 +695,7 @@ func (d *Daemon) deleteStep(e core.DeleteStep) {
 		}
 	case core.Port, core.Need:
 	}
+	return nil
 }
 
 // removeDir removes a lease folder only if it is still the one the core
@@ -686,10 +718,12 @@ func (d *Daemon) removeDir(k core.Key, m core.DirMade) {
 }
 
 // removeLease kills every member, destroys every object labelled with the
-// lease, and removes its folder (and on Linux its slice).
-func (d *Daemon) removeLease(e core.RemoveLease) {
+// lease, and removes its folder (and on Linux its slice). When a member may
+// survive, the folder and its plan.json stay: the retry, and the reconcile
+// pass after a lost journal, find the lease by them.
+func (d *Daemon) removeLease(e core.RemoveLease) error {
 	if err := d.p.Kill(e.Key, "", "TERM", Grace); err != nil {
-		d.logf("remove %s: %v", e.ID, err)
+		return err
 	}
 	if d.ctr != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -700,9 +734,12 @@ func (d *Daemon) removeLease(e core.RemoveLease) {
 	}
 	dir := d.leaseDir(e.Key)
 	if fi, err := os.Lstat(dir); err == nil && fi.IsDir() {
-		os.RemoveAll(dir) // RemoveAll never follows a link it meets
+		if err := os.RemoveAll(dir); err != nil { // RemoveAll never follows a link it meets
+			return err
+		}
 	}
 	d.dropID(e.Key)
+	return nil
 }
 
 // ---------- added procs (lease-client/1) ----------
@@ -732,7 +769,7 @@ func (d *Daemon) startAdded(e core.StartAdded) core.Input {
 	return core.AddedUp{ID: e.ID, Name: e.Name, Run: core.ProcUp{H: h, Since: now()}}
 }
 
-func (d *Daemon) stopAdded(e core.StopAdded) {
+func (d *Daemon) stopAdded(e core.StopAdded) error {
 	var p core.Proc
 	ch := make(chan core.Proc, 1)
 	d.post(func() {
@@ -747,7 +784,7 @@ func (d *Daemon) stopAdded(e core.StopAdded) {
 		ch <- core.Proc{}
 	})
 	p = <-ch
-	d.stopProcs(e.Key, e.Name, p.Stop, p.StopSignal, e.Hook, d.stepEnvByKey(e.Key, e.Name), planSource{}, "")
+	return d.stopProcs(e.Key, e.Name, p.Stop, p.StopSignal, e.Hook, d.stepEnvByKey(e.Key, e.Name), planSource{}, "")
 }
 
 // ---------- calls ----------
@@ -856,8 +893,9 @@ func readExit(path string) (int, bool) {
 }
 
 // stopCall stops everything carrying the call's mark and its exec step, and
-// removes the call's folder. It returns what it stopped, for the CLI's line.
-func (d *Daemon) stopCall(e core.StopCall) []string {
+// removes the call's folder. It returns what it stopped, for the CLI's line,
+// and an error when something carrying the mark may survive.
+func (d *Daemon) stopCall(e core.StopCall) ([]string, error) {
 	var stopped []string
 	seen := map[int]bool{}
 	describe := func(pids []int) {
@@ -870,10 +908,7 @@ func (d *Daemon) stopCall(e core.StopCall) []string {
 	}
 	callDir := string(core.CallTmpDir(d.root, e.Call))
 	describe(groupMembers(readPgid(callDir)))
-	found, err := d.p.KillCall(e.Call, "TERM", Grace)
-	if err != nil {
-		d.logf("stop call %s: %v", e.Call, err)
-	}
+	found, kerr := d.p.KillCall(e.Call, "TERM", Grace)
 	for _, h := range found {
 		describe([]int{h.Pid})
 	}
@@ -882,7 +917,9 @@ func (d *Daemon) stopCall(e core.StopCall) []string {
 		step := "exec-" + string(e.Call)
 		left := d.stepMembers(e.Key, step)
 		if len(left) > 0 {
-			d.p.Kill(e.Key, step, "TERM", Grace)
+			if err := d.p.Kill(e.Key, step, "TERM", Grace); err != nil {
+				kerr = errors.Join(kerr, err)
+			}
 		}
 		killGroup(readPgid(string(core.TmpDir(d.root, e.Key, step))), Grace)
 		os.RemoveAll(string(core.TmpDir(d.root, e.Key, step)))
@@ -892,7 +929,7 @@ func (d *Daemon) stopCall(e core.StopCall) []string {
 	if fi, err := os.Lstat(dir); err == nil && fi.IsDir() {
 		os.RemoveAll(dir)
 	}
-	return stopped
+	return stopped, kerr
 }
 
 // ---------- reads of the machine ----------

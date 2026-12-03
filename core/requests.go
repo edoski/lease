@@ -265,6 +265,13 @@ func (r *red) stop(in Stop) {
 
 func (r *red) rm(in Rm) {
 	l := r.s.Leases[in.ID]
+	if l != nil && in.Caller == l.Owner {
+		if st, ok := l.State.(Deleting); ok && st.Stuck != nil {
+			r.reissue(l) // the owner retries the delete that failed
+			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Line: "removing " + string(l.ID)})
+			return
+		}
+	}
 	if l == nil || isDeleting(l) {
 		r.refuse(in.Req, in.ID, Refused, "gone: %s", in.ID)
 		return

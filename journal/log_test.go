@@ -88,6 +88,10 @@ func fill(v reflect.Value, k int) {
 			m.SetMapIndex(key, e)
 		})
 		v.Set(m)
+	case reflect.Pointer:
+		e := reflect.New(t.Elem())
+		fill(e.Elem(), k)
+		v.Set(e)
 	case reflect.Interface:
 		vs := variants[t]
 		e := reflect.New(reflect.TypeOf(vs[k%len(vs)])).Elem()

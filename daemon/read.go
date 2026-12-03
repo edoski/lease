@@ -114,6 +114,9 @@ func (d *Daemon) ls(st *core.State, r *wire.Request) string {
 			}
 		}
 		fmt.Fprintf(&b, "%-24s %-16s %-9s %-5s %-40s %s\n", l.ID, l.Name, core.StateName(l.State), ago(l.LastUse), head, l.Owner)
+		if line, stuck := core.Stuck(l); stuck {
+			fmt.Fprintf(&b, "    %s\n", line)
+		}
 		if r.All {
 			a := st.Answers[l.Owner]
 			why := a.Why
@@ -253,6 +256,10 @@ func (d *Daemon) whyLease(st *core.State, l *core.Lease) string {
 	}
 	if dg, ok := l.State.(core.Degraded); ok {
 		fmt.Fprintf(&b, "degraded: %s: %s %s\n", dg.Step, dg.Cause.Kind, dg.Cause.Line)
+	}
+	if dl, ok := l.State.(core.Deleting); ok && dl.Stuck != nil {
+		line, _ := core.Stuck(l)
+		fmt.Fprintf(&b, "deleting, stuck: %s\n", line)
 	}
 	fmt.Fprintf(&b, "holders: %s; want: %s; idle %s\n", orNone(holders), gradeText(core.Want(st, l)), ago(l.LastUse))
 	if l.Plan.Source.Checkout != "" {

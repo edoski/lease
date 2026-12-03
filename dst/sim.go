@@ -109,6 +109,7 @@ type Stats struct {
 	Rebuilt        int // leases rebuilt from plan.json
 	CallsFromMarks int // calls rebuilt from a mark with no record
 	Fsyncs         int
+	KillsFailed    int // stops and deletes whose kill failed, leaving the processes alive
 }
 
 func (a *Stats) Add(b Stats) {
@@ -119,6 +120,7 @@ func (a *Stats) Add(b Stats) {
 	a.Rebuilt += b.Rebuilt
 	a.CallsFromMarks += b.CallsFromMarks
 	a.Fsyncs += b.Fsyncs
+	a.KillsFailed += b.KillsFailed
 }
 
 // Config shapes one run.
@@ -427,12 +429,27 @@ func (s *Sim) crash() {
 	}
 	s.logf("crash")
 	s.Stats.Crashes++
+	s.down()
+	s.at(s.dur(5, 200), false, s.restart)
+}
+
+// idleExit is the daemon exiting with nothing to supervise, and its next
+// activation at once.
+func (s *Sim) idleExit() {
+	if s.x == nil {
+		return
+	}
+	s.logf("idle exit")
+	s.down()
+	s.restart()
+}
+
+func (s *Sim) down() {
 	s.x, s.st = nil, nil
 	s.gen++
 	s.meta, s.flight = map[uint64]item{}, map[core.Queue]*item{}
 	s.launcherWaits = map[core.LeaseID]core.Instant{}
 	s.o.flights = map[core.LeaseID]flight{}
-	s.at(s.dur(5, 200), false, s.restart)
 }
 
 // crashMachine is a power loss: the daemon dies, the disk keeps what was

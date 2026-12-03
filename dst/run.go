@@ -52,6 +52,7 @@ func (s *Sim) quiesce() {
 	}
 	s.misreadUntil, s.sourceDead = 0, false
 	s.w.toolGone = map[string]bool{}
+	s.w.killFails, s.w.killFailsUntil = 0, 0
 	s.drain()
 	for _, u := range s.ownerList() {
 		s.owners[u].active = false
@@ -59,8 +60,13 @@ func (s *Sim) quiesce() {
 	for _, id := range sortedKeys(cliIDs(s.calls)) {
 		s.cliExit(s.calls[core.CallID(id)])
 	}
-	for round := 0; round < 80 && s.err == nil; round++ {
+	for round, exits := 0, 0; round < 80 && s.err == nil; round++ {
 		s.drain()
+		if exits < 4 && s.o.stuckIdle() {
+			exits++
+			s.idleExit() // what a failed stop left is retried by the next start
+			continue
+		}
 		if s.st != nil && len(s.st.Leases) == 0 && len(s.st.Calls) == 0 {
 			break
 		}

@@ -69,6 +69,6 @@ func TestSeeds(t *testing.T) {
 		t.Fatalf("%v\nrerun: DST_SEED=%d go test ./dst -run TestSeeds", first, failed.Load())
 	}
 	t.Logf("%d seeds green from %d", n, from)
-	t.Logf("exercised: %d daemon crashes (%d inside the executor: mid-write, before an fsync or an effect), %d machine crashes, %d torn bytes dropped at replay, %d leases rebuilt from plan.json, %d calls rebuilt from marks, %d fsyncs",
-		stats.Crashes, stats.CrashPoints, stats.MachineCrashes, stats.TornBytes, stats.Rebuilt, stats.CallsFromMarks, stats.Fsyncs)
+	t.Logf("exercised: %d daemon crashes (%d inside the executor: mid-write, before an fsync or an effect), %d machine crashes, %d torn bytes dropped at replay, %d leases rebuilt from plan.json, %d calls rebuilt from marks, %d fsyncs, %d failed kills",
+		stats.Crashes, stats.CrashPoints, stats.MachineCrashes, stats.TornBytes, stats.Rebuilt, stats.CallsFromMarks, stats.Fsyncs, stats.KillsFailed)
 }

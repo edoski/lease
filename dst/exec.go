@@ -21,6 +21,7 @@ func (s *Sim) exec(it item) {
 			hook = s.dur(1, int(h.Within)*100)
 		}
 		s.at(hook+s.dur(1, 10), true, func() {
+			var err *core.Cause
 			switch e.Step.(type) {
 			case core.Dir:
 				if d, ok := e.Run.(core.DirMade); ok {
@@ -31,13 +32,14 @@ func (s *Sim) exec(it item) {
 					o.running = false
 				}
 			default:
-				s.w.kill(s.w.members(e.ID, e.Mark.Step), "stop")
+				err = s.w.tryKill(s.w.members(e.ID, e.Mark.Step), "stop")
 			}
-			it.done(core.Stopped{ID: e.ID, Index: e.Index})
+			it.done(core.Stopped{ID: e.ID, Index: e.Index, Err: err})
 		})
 	case core.DeleteStep:
 		s.o.onDisk(it, "a delete")
 		s.at(s.dur(1, 20), true, func() {
+			var err *core.Cause
 			switch e.Step.(type) {
 			case core.Dir:
 				if d, ok := e.Run.(core.DirMade); ok {
@@ -48,14 +50,20 @@ func (s *Sim) exec(it item) {
 					s.w.destroy(o.H, e.Mark)
 				}
 			default:
-				s.w.kill(s.w.members(e.ID, e.Mark.Step), "delete")
+				err = s.w.tryKill(s.w.members(e.ID, e.Mark.Step), "delete")
 			}
-			it.done(core.Deleted{ID: e.ID, Index: e.Index})
+			it.done(core.Deleted{ID: e.ID, Index: e.Index, Err: err})
 		})
 	case core.RemoveLease:
 		s.o.onDisk(it, "the lease folder's removal")
 		s.at(s.dur(1, 20), true, func() {
-			s.w.kill(s.w.members(e.ID, ""), "delete")
+			if err := s.w.tryKill(s.w.members(e.ID, ""), "delete"); err != nil {
+				it.done(core.Deleted{ID: e.ID, Index: -1, Err: err}) // the folder and plan.json stay for the retry
+				return
+			}
+			if ms := s.w.members(e.ID, ""); len(ms) > 0 {
+				s.violate("L1", "%s's folder and plan.json removed while pid %d of its step %s runs", e.ID, ms[0].pid, ms[0].step)
+			}
 			for _, ref := range sortedKeys(s.w.objects) {
 				o := s.w.objects[ref]
 				if !o.foreign && o.lease == e.ID && strings.HasPrefix(o.label, "lease.mark="+string(e.ID)+"/") {
@@ -93,8 +101,8 @@ func (s *Sim) exec(it item) {
 		s.at(s.dur(1, 30), true, func() {
 			// by mark, as the daemon stops it, so it also covers a proc whose
 			// start a crash cut off and a restart adopted down
-			s.w.kill(s.w.members(e.ID, e.Name), "stop")
-			it.done(core.AddedStopped{ID: e.ID, Name: e.Name})
+			err := s.w.tryKill(s.w.members(e.ID, e.Name), "stop")
+			it.done(core.AddedStopped{ID: e.ID, Name: e.Name, Err: err})
 		})
 	case core.StartExec:
 		s.o.checkSpawn("", "/usr/bin/exec", e.Mark, e.Key, e.Env)
@@ -117,8 +125,7 @@ func (s *Sim) exec(it item) {
 					ps = append(ps, p)
 				}
 			}
-			s.w.kill(ps, "call")
-			it.done(core.CallStopped{Call: e.Call})
+			it.done(core.CallStopped{Call: e.Call, Err: s.w.tryKill(ps, "call")})
 		})
 	case core.JournalLease, core.JournalCall, core.Tombstone, core.AskOwners, core.Reply:
 	}

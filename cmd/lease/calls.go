@@ -213,7 +213,7 @@ func run(args []string) int {
 	}
 	code := runChild(cmd, env, rep.Tmp)
 	end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
-	reportStopped(end.Stopped)
+	reportEnd(end)
 	fmt.Fprintf(os.Stderr, "lease: exit=%d %s load=%s→%s\n", code, dur(time.Since(start)), strings.Split(load0, "/")[0], end.Load)
 	return code
 }
@@ -225,7 +225,12 @@ func dur(d time.Duration) string {
 	return fmt.Sprintf("%ds", int(d.Seconds()))
 }
 
-func reportStopped(stopped []string) {
+// reportEnd prints what the call's end stopped, and a stop that failed.
+func reportEnd(end wire.Reply) {
+	for _, w := range end.Warn {
+		fmt.Fprintln(os.Stderr, "WARN="+w)
+	}
+	stopped := end.Stopped
 	if len(stopped) == 0 {
 		return
 	}
@@ -348,7 +353,7 @@ func execVerb(args []string) int {
 		}
 		if rep.Exit != nil {
 			end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
-			reportStopped(end.Stopped)
+			reportEnd(end)
 			return *rep.Exit
 		}
 		for {
@@ -360,7 +365,7 @@ func execVerb(args []string) int {
 			}
 			if r.ID == open.ID && r.Exit != nil {
 				end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
-				reportStopped(end.Stopped)
+				reportEnd(end)
 				return *r.Exit
 			}
 		}

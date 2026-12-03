@@ -122,16 +122,20 @@ type StartFailed struct {
 	Tail  []string
 }
 
-// Stopped completes StopStep: step Index is down.
+// Stopped completes StopStep: step Index is down, or with Err, its stop
+// failed and something of it may still run (Cause kind "stop-failed").
 type Stopped struct {
 	ID    LeaseID
 	Index int
+	Err   *Cause
 }
 
-// Deleted completes DeleteStep; Index -1 completes RemoveLease.
+// Deleted completes DeleteStep; Index -1 completes RemoveLease. With Err,
+// the delete failed and what it destroys may still be there.
 type Deleted struct {
 	ID    LeaseID
 	Index int
+	Err   *Cause
 }
 
 // Dropped: the executor dropped a stale effect before starting it.
@@ -187,17 +191,22 @@ type AddedFailed struct {
 	Cause Cause
 }
 
-// AddedStopped completes StopAdded.
+// AddedStopped completes StopAdded; with Err, the proc may still run.
 type AddedStopped struct {
 	ID   LeaseID
 	Name string
+	Err  *Cause
 }
 
 // ExecStarted completes StartExec.
 type ExecStarted struct{ Call CallID }
 
-// CallStopped completes StopCall: nothing carries the call's mark any more.
-type CallStopped struct{ Call CallID }
+// CallStopped completes StopCall: nothing carries the call's mark any more,
+// or with Err, something may.
+type CallStopped struct {
+	Call CallID
+	Err  *Cause
+}
 
 func (Get) input()          {}
 func (Use) input()          {}

@@ -78,13 +78,6 @@ func (r *red) end(id CallID) {
 	if c == nil {
 		return
 	}
-	stop := StopCall{Call: id}
-	if l := s.Leases[c.Exec]; l != nil {
-		stop.Exec, stop.Key = l.ID, l.Key
-		r.emit(l, stop)
-	} else {
-		r.global = append(r.global, stop)
-	}
 	for _, l := range sortedLeases(s) {
 		r.unhold(l, HeldByCall{id})
 		if len(s.Waits[l.ID]) == 0 {
@@ -108,8 +101,32 @@ func (r *red) end(id CallID) {
 	delete(s.CallWaits, id)
 	// the record left until CallStopped claims nothing, so a restart only
 	// stops what carries its mark
-	r.calls = append(r.calls, JournalCall{Call: Call{ID: id, CLI: c.CLI, Owner: c.Owner, Exec: c.Exec, Quiet: NoQuiet{}}})
+	rec := Call{ID: id, CLI: c.CLI, Owner: c.Owner, Exec: c.Exec, Quiet: NoQuiet{}}
+	s.ending[id] = rec
+	r.calls = append(r.calls, JournalCall{Call: rec})
+	r.stopCall(rec)
 	r.trig = true
+}
+
+// stopCall stops what carries an ended call's mark, on its exec lease's
+// queue when it has one.
+func (r *red) stopCall(rec Call) {
+	stop := StopCall{Call: rec.ID}
+	if l := r.s.Leases[rec.Exec]; l != nil {
+		stop.Exec, stop.Key = l.ID, l.Key
+		r.emit(l, stop)
+		return
+	}
+	r.global = append(r.global, stop)
+}
+
+func sortedEnding(s *State) []CallID {
+	ids := make([]CallID, 0, len(s.ending))
+	for id := range s.ending {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // admit grants quiet to the queue's head once no shared work from outside its

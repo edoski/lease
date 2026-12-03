@@ -251,7 +251,7 @@ func (d *Daemon) stopOrRmAs(c *wire.Conn, r *wire.Request, l *core.Lease, caller
 	}
 	id, p := d.newReq(c, r)
 	p.lease = l.ID
-	if _, deleting := l.State.(core.Deleting); deleting && r.Op == wire.OpRm && l.Owner == caller {
+	if dl, deleting := l.State.(core.Deleting); deleting && dl.Stuck == nil && r.Op == wire.OpRm && l.Owner == caller {
 		delete(d.pend, id) // already committed: answer once it is gone, as a retried rm
 		p.until = "gone"
 		d.until = append(d.until, p)

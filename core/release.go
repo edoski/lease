@@ -129,6 +129,9 @@ func (r *red) answers(in Answers) {
 			}
 		}
 	}
+	if outside {
+		r.retryStuck()
+	}
 	r.settle()
 	for _, l := range sortedLeases(s) {
 		st, ok := l.State.(Shed)

@@ -1,8 +1,9 @@
-// Command guards removes each guard of I1 to I16 from the core, one at a
-// time, and shows a simulation seed that fails without it.
+// Command guards removes each guard of I1 to I16, and of the liveness rules
+// L1 and L2, from the core, one at a time, and shows a simulation seed that
+// fails without it.
 //
-// A guard is an `if` line in core/ tagged `// guard:I<n>`. Removing it makes
-// its condition false, so the branch it guards never runs. Each removal is
+// A guard is an `if` line in core/ tagged `// guard:I<n>` or `// guard:L<n>`.
+// Removing it makes its condition false, so the branch it guards never runs. Each removal is
 // built in a scratch copy of the module and run through the seeded runs,
 // stopping at the first violation. It counts as caught only when that
 // violation is of the guard's own invariant; a panic, a timeout or another
@@ -38,7 +39,7 @@ type site struct {
 }
 
 var (
-	tagRe  = regexp.MustCompile(`^(\s*)if (.*) \{ // guard:(I\d+)\s*$`)
+	tagRe  = regexp.MustCompile(`^(\s*)if (.*) \{ // guard:([IL]\d+)\s*$`)
 	failRe = regexp.MustCompile(`seed (\d+) t=\S+ (\S+): (.*)`)
 )
 
@@ -87,7 +88,7 @@ func main() {
 		fmt.Printf("\n%d guard removals not caught by their own invariant\n", uncaught)
 		os.Exit(1)
 	}
-	fmt.Printf("\nevery guard's removal fails a seed on its own invariant (%d guards, I1 to I16)\n", len(sites))
+	fmt.Printf("\nevery guard's removal fails a seed on its own invariant (%d guards, I1 to I16 and L1)\n", len(sites))
 }
 
 func findSites(root string) ([]site, error) {
@@ -117,6 +118,9 @@ func findSites(root string) ([]site, error) {
 		return sc.Err()
 	})
 	sort.SliceStable(sites, func(i, j int) bool {
+		if sites[i].inv[0] != sites[j].inv[0] {
+			return sites[i].inv[0] < sites[j].inv[0] // I before L
+		}
 		a, _ := strconv.Atoi(sites[i].inv[1:])
 		b, _ := strconv.Atoi(sites[j].inv[1:])
 		return a < b

@@ -186,8 +186,12 @@ type Shedding struct {
 type Shed struct{ EndedSeen uint64 }
 
 // Deleting: committed; no use can stop it now. Next == -1 means the lease
-// folder's removal is in flight.
-type Deleting struct{ Next int }
+// folder's removal is in flight. Stuck: step Next's delete failed; nothing
+// after it runs until the next daemon start or `lease rm` retries it.
+type Deleting struct {
+	Next  int
+	Stuck *Cause `json:",omitempty"`
+}
 
 func (Starting) leaseState() {}
 func (Ready) leaseState()    {}
@@ -198,8 +202,12 @@ func (Shed) leaseState()     {}
 func (Deleting) leaseState() {}
 
 // Cause kinds: "exit", "probe", "oom", "job", "foreign", "toolchain",
-// "not-ready", "checkout-gone", "need", "mismatch".
+// "not-ready", "checkout-gone", "need", "mismatch", "stop-failed".
 type Cause struct{ Kind, Line string }
+
+// StopFailed is the Cause kind of a stop or delete that left something
+// running: a signal the platform refused, processes that survived KILL.
+const StopFailed = "stop-failed"
 
 type LoadStamp struct {
 	Load1Milli int // 1-minute load average times 1000
@@ -507,6 +515,7 @@ type Call struct {
 	Uses     []LeaseID
 	Ports    []uint16
 	Quiet    QuietState
+	Stuck    *Cause `json:",omitempty"` // an ended call whose stop failed; the next start retries it
 }
 
 //go-sumtype:decl QuietState
@@ -547,6 +556,7 @@ type State struct {
 	// Not journaled: they die with the daemon's connections and sources.
 	Waits      map[LeaseID][]Wait
 	CallWaits  map[CallID]ReqID    // an open waiting for quiet or its exec lease
+	ending     map[CallID]Call     // an ended call's record while its StopCall runs or after it failed (Stuck)
 	now        Instant             // the latest clock reading an input carried
 	heard      map[OwnerURI]uint64 // the last batch sent before the owner's latest request
 	busy       map[uint16]bool     // band ports a foreign process listens on (Busy)
@@ -564,6 +574,7 @@ func NewState() *State {
 		Ports:     map[uint16]Claim{},
 		Waits:     map[LeaseID][]Wait{},
 		CallWaits: map[CallID]ReqID{},
+		ending:    map[CallID]Call{},
 		heard:     map[OwnerURI]uint64{},
 		busy:      map[uint16]bool{},
 	}

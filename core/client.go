@@ -82,7 +82,14 @@ func (r *red) client(in Client) {
 			delete(l.Added, c.Name)
 			r.touch(l)
 			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
-		case ProcUp:
+		case ProcUp, ProcDown:
+			if down, ok := run.(ProcDown); ok && down.Exit.ByLease {
+				delete(l.Added, c.Name) // stopped, nothing left
+				r.touch(l)
+				r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
+				return
+			}
+			// up, or down with what it left, or a stop that failed, still running
 			r.s.Waits[l.ID] = append(r.s.Waits[l.ID], Wait{Req: in.Req, Added: c.Name, Release: true})
 			r.emit(l, StopAdded{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Name: c.Name, Run: run, Mark: LeaseMark{l.ID, c.Name}, Hook: true, Release: true})
 		case NeedHeld:
@@ -213,6 +220,34 @@ func (r *red) addedStopped(l *Lease, in AddedStopped) {
 		r.cleanupNext(l)
 	default:
 	}
+}
+
+// addedStopFailed: an added proc's stop left it running. It reads as one
+// that may run. A release is refused and the name stays; a shed or a failed
+// start's cleanup stops walking, as at a step's failed stop.
+func (r *red) addedStopFailed(l *Lease, name string, c Cause) {
+	a, ok := l.Added[name]
+	if !ok {
+		return
+	}
+	if run, up := a.Run.(ProcUp); up {
+		l.Added[name] = Added{Step: a.Step, Run: ProcDown{Last: run.H}}
+	}
+	r.touch(l)
+	if r.releasing(l, name) {
+		r.answerAdded(l, name, Refused, fmt.Sprintf("refused: %s: %s %s", StopFailed, name, c.Line))
+		return
+	}
+	switch st := l.State.(type) {
+	case Shedding:
+		if st.Next != len(l.Plan.Steps) {
+			return
+		}
+	case Failed:
+	default:
+		return
+	}
+	r.stopFailedLease(l, name, c)
 }
 
 // releasing: a client's release of the added proc waits on its stop.

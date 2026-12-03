@@ -319,14 +319,19 @@ func (d *Daemon) Executed(in core.Input, effs []core.Effect) {
 		delete(d.calls, cs.Call)
 		delete(d.execRoots, cs.Call)
 		delete(d.stopping, cs.Call)
+		var warn []string
+		if cs.Err != nil {
+			warn = append(warn, fmt.Sprintf("%s: call %s: %s; the next lease call retries", core.StopFailed, cs.Call, cs.Err.Line))
+		}
 		for _, p := range d.ends[cs.Call] {
-			p.conn.Write(wire.Reply{ID: p.req.ID, Code: wire.ExitOK, Stopped: stopped, Load: loadText(d.p.Load())})
+			p.conn.Write(wire.Reply{ID: p.req.ID, Code: wire.ExitOK, Stopped: stopped, Warn: warn, Load: loadText(d.p.Load())})
 		}
 		delete(d.ends, cs.Call)
 	}
 }
 
-// afterReduce answers stop and rm once done, and checks for the idle exit.
+// afterReduce answers stop and rm once done, or once their stop or delete
+// failed, and checks for the idle exit.
 func (d *Daemon) afterReduce() {
 	st := d.exe.State()
 	if st == nil {
@@ -335,6 +340,12 @@ func (d *Daemon) afterReduce() {
 	keep := d.until[:0]
 	for _, p := range d.until {
 		l := st.Leases[p.lease]
+		if l != nil {
+			if line, stuck := core.Stuck(l); stuck {
+				p.conn.Write(wire.Reply{ID: p.req.ID, Code: wire.ExitStartFailed, Lease: string(p.lease), Line: line})
+				continue
+			}
+		}
 		done := l == nil
 		resumed := false
 		if p.until == "shed" && l != nil {
@@ -378,9 +389,13 @@ func (d *Daemon) idle() bool {
 		if !d.exe.Idle(id) || supervises(l) {
 			return false
 		}
-		switch l.State.(type) {
-		case core.Starting, core.Shedding, core.Deleting:
+		switch st := l.State.(type) {
+		case core.Starting, core.Shedding:
 			return false
+		case core.Deleting:
+			if st.Stuck == nil {
+				return false // a stuck delete waits for the next start's retry, which needs this exit
+			}
 		case core.Ready, core.Degraded, core.Failed, core.Shed:
 		}
 	}

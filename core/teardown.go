@@ -177,6 +177,73 @@ func (r *red) stopped(l *Lease, j int) {
 	}
 }
 
+// stopFailed: step j's stop, a shed's or a failed start's cleanup's, left
+// something running. The step keeps reading as one that may run, so
+// needsStop still names it; the walk stops there.
+func (r *red) stopFailed(l *Lease, j int, c Cause) {
+	if j < 0 || j >= len(l.Runs) {
+		return
+	}
+	switch run := l.Runs[j].(type) {
+	case ProcUp:
+		l.Runs[j] = ProcDown{Last: run.H, SysV: run.SysV}
+	case JobDone:
+		run.Live = false // its hook ran: what it left is no current result
+		l.Runs[j] = run
+	default:
+	}
+	r.touch(l)
+	switch st := l.State.(type) {
+	case Shedding:
+		if st.Next != j {
+			return
+		}
+	case Failed:
+	default:
+		return
+	}
+	r.stopFailedLease(l, l.Plan.Steps[j].StepName(), c)
+}
+
+// stopFailedLease makes l Degraded{stop-failed} and fails what waited on its
+// stop. settle leaves it be: a stop, a use, or retryStuck retries.
+func (r *red) stopFailedLease(l *Lease, step string, c Cause) {
+	r.set(l, Degraded{Step: step, Cause: c})
+	r.answerWaits(l, StartFail, StopFailedLine(l.ID, step, c))
+	r.failDependents(l)
+}
+
+// retryStuck retries what a failed stop or delete left, on an owner batch
+// an outside event triggered: real activity on the machine, as the two-step
+// delete's confirm needs, so a failure that lasts costs one retry per lease
+// call rather than a loop. A lease degraded by a failed stop sheds again if
+// the release rule still wants it shed; a stuck delete and a stuck call's
+// stop run again. The daemon may never exit while other leases run, so the
+// next start's retry alone could wait for ever.
+func (r *red) retryStuck() {
+	s := r.s
+	for _, l := range sortedLeases(s) {
+		switch st := l.State.(type) {
+		case Degraded:
+			if st.Cause.Kind == StopFailed && want(s, l) <= GradeShed {
+				r.shedNext(l)
+			}
+		case Deleting:
+			if st.Stuck != nil {
+				r.reissue(l)
+			}
+		case Starting, Ready, Failed, Shedding, Shed:
+		}
+	}
+	for _, id := range sortedEnding(s) {
+		if rec := s.ending[id]; rec.Stuck != nil {
+			rec.Stuck = nil
+			s.ending[id] = rec
+			r.stopCall(rec)
+		}
+	}
+}
+
 // cleanupNext goes on with a failed start's cleanup; once nothing runs, a use
 // or a dependent that waited for it starts the lease.
 func (r *red) cleanupNext(l *Lease) {
@@ -307,6 +374,15 @@ func (r *red) deleteNext(l *Lease, k int) {
 	}
 	r.set(l, Deleting{Next: -1})
 	r.emit(l, RemoveLease{ID: l.ID, Key: l.Key})
+}
+
+// deleteFailed: step j's delete, or the folder's removal (-1), left
+// something. The lease stays committed at that step, and nothing after it
+// runs, so the folder, its plan.json and the port claims stay for the retry.
+func (r *red) deleteFailed(l *Lease, j int, c Cause) {
+	if st, ok := l.State.(Deleting); ok && st.Next == j {
+		r.set(l, Deleting{Next: j, Stuck: &c})
+	}
 }
 
 func (r *red) deleted(l *Lease, j int) {

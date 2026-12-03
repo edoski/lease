@@ -146,6 +146,9 @@ func (r *red) reissue(l *Lease) {
 	case Failed:
 		r.cleanup(l)
 	case Deleting:
+		if st.Stuck != nil {
+			r.set(l, Deleting{Next: st.Next}) // retried now
+		}
 		if st.Next < 0 {
 			r.emit(l, RemoveLease{ID: l.ID, Key: l.Key})
 			return

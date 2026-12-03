@@ -9,6 +9,33 @@ import (
 // exports expanded against the state.
 func Exports(s *State, l *Lease) ([]EnvVar, error) { return expandExports(s, l) }
 
+// StopFailedLine is the error line of a stop or delete that left something
+// running (§4.2): what every request waiting on it is answered with.
+func StopFailedLine(id LeaseID, step string, c Cause) string {
+	return fmt.Sprintf("%s: %s: %s %s; next: lease rm %s", StopFailed, id, step, c.Line, id)
+}
+
+// Stuck is the error line of a lease that a failed stop left Degraded, or a
+// failed delete left stuck in Deleting; false for any other lease.
+func Stuck(l *Lease) (string, bool) {
+	switch st := l.State.(type) {
+	case Degraded:
+		if st.Cause.Kind == StopFailed {
+			return StopFailedLine(l.ID, st.Step, st.Cause), true
+		}
+	case Deleting:
+		if st.Stuck != nil {
+			step := "folder"
+			if st.Next >= 0 && st.Next < len(l.Plan.Steps) {
+				step = l.Plan.Steps[st.Next].StepName()
+			}
+			return StopFailedLine(l.ID, step, *st.Stuck), true
+		}
+	default:
+	}
+	return "", false
+}
+
 // StateName is a lease state's name as `lease ls` prints it.
 func StateName(st LeaseState) string { return kindOf(st) }
 

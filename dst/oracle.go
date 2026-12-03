@@ -22,6 +22,8 @@ type oracle struct {
 	lastAsked map[core.OwnerURI]uint64 // the last batch delivered that asked this owner
 	flights   map[core.LeaseID]flight
 	rerunBy   map[core.LeaseID]requester
+	stuck     map[core.CallID]bool // calls whose stop failed, until one succeeds
+	observed  core.Observed        // what the last restart read of the world
 }
 
 type requester struct {
@@ -41,7 +43,7 @@ func newOracle(s *Sim) *oracle {
 		s: s, deleting: map[core.LeaseID]bool{}, stopped: map[core.LeaseID]bool{}, uses: map[core.LeaseID]int{},
 		batches: map[uint64]core.AskOwners{}, truth: map[uint64]map[core.OwnerURI]bool{}, flights: map[core.LeaseID]flight{},
 		got: map[uint64]map[core.OwnerURI]core.Answer{}, lastAsked: map[core.OwnerURI]uint64{},
-		rerunBy: map[core.LeaseID]requester{},
+		rerunBy: map[core.LeaseID]requester{}, stuck: map[core.CallID]bool{},
 	}
 }
 
@@ -137,6 +139,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 			commits[l.ID] = true
 		}
 	}
+	o.stopsLeftNothing(in, effs)
 	for _, l := range sortedLeases(st) {
 		prev, existed := before.kinds[l.ID]
 		now := kindOf(l.State)
@@ -157,7 +160,8 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 		}
 		if now == "shed" && o.idle(l.ID) {
 			for _, pid := range sortedPids(s.w.procs) {
-				if p := s.w.procs[pid]; p.lease == l.ID && !p.foreign {
+				// an exec's command whose call's stop failed waits for that stop's retry
+				if p := s.w.procs[pid]; p.lease == l.ID && !p.foreign && !o.stuck[core.CallID(strings.TrimPrefix(p.step, "exec-"))] {
 					s.violate("shed", "%s is shed, but pid %d of its step %s runs", l.ID, pid, p.step)
 				}
 			}
@@ -183,6 +187,78 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 	}
 }
 
+// stopsLeftNothing checks a stop's completion: a proc step or added proc the
+// core now reads stopped by the lease, nothing left (ByLease), has no live
+// member (L1). Otherwise needsStop trusts it, and nothing ever stops what runs.
+// A lease the core removed has no live member either, nor a call whose
+// record it ended.
+func (o *oracle) stopsLeftNothing(in core.Input, effs []core.Effect) {
+	s := o.s
+	check := func(l *core.Lease, name string, run core.StepRun) {
+		if down, ok := run.(core.ProcDown); ok && down.Exit.ByLease {
+			if ms := s.w.members(l.ID, name); len(ms) > 0 {
+				s.violate("L1", "%s's %s reads stopped by the lease, but pid %d of it runs", l.ID, name, ms[0].pid)
+			}
+		}
+	}
+	switch in := in.(type) {
+	case core.Stopped:
+		if l := s.st.Leases[in.ID]; l != nil && in.Index >= 0 && in.Index < len(l.Runs) {
+			if _, proc := l.Plan.Steps[in.Index].(core.Proc); proc {
+				check(l, l.Plan.Steps[in.Index].StepName(), l.Runs[in.Index])
+			}
+		}
+	case core.AddedStopped:
+		if l := s.st.Leases[in.ID]; l != nil {
+			if a, ok := l.Added[in.Name]; ok {
+				check(l, in.Name, a.Run)
+			}
+		}
+	case core.Deleted:
+		if s.st.Leases[in.ID] != nil {
+			break
+		}
+		for _, pid := range sortedPids(s.w.procs) { // by truth: with its record gone, no mark resolves to it
+			if p := s.w.procs[pid]; p.lease == in.ID && !p.foreign {
+				s.violate("L1", "%s was removed, but pid %d of its step %s runs", in.ID, pid, p.step)
+				break
+			}
+		}
+	case core.CallStopped:
+		o.stuck[in.Call] = in.Err != nil
+		if in.Err == nil {
+			delete(o.stuck, in.Call)
+		}
+		if !slices.Contains(effs, core.Effect(core.Tombstone{Call: in.Call})) {
+			break
+		}
+		for _, pid := range sortedPids(s.w.procs) {
+			p := s.w.procs[pid]
+			if c := s.calls[in.Call]; p.call == in.Call && (c == nil || p != c.proc) || p.step == "exec-"+string(in.Call) {
+				s.violate("L1", "call %s's record ended, but pid %d carrying its mark runs", in.Call, pid)
+				break
+			}
+		}
+	default:
+	}
+}
+
+// stuck: something a failed stop or delete left waits for the retry the
+// next daemon start makes, and the daemon would exit idle: no call is open,
+// and every lease left is degraded by a failed stop or stuck deleting.
+func (o *oracle) stuckIdle() bool {
+	st := o.s.st
+	if st == nil || len(st.Calls) > 0 {
+		return false
+	}
+	for _, l := range sortedLeases(st) {
+		if _, stuck := core.Stuck(l); !stuck {
+			return false
+		}
+	}
+	return len(st.Leases) > 0 || len(o.stuck) > 0
+}
+
 // idle: nothing of the lease is queued or in flight.
 func (o *oracle) idle(id core.LeaseID) bool { return o.s.x.Idle(id) }
 
@@ -190,6 +266,7 @@ func (o *oracle) idle(id core.LeaseID) bool { return o.s.x.Idle(id) }
 // recorded ready with every process alive, and still wanted, stays ready, and
 // nothing is stopped, deleted or restarted on it.
 func (o *oracle) restarted(leases []core.Lease, obs core.Observed, effs []core.Effect) {
+	o.observed = obs
 	for _, l := range leases {
 		if _, ready := l.State.(core.Ready); !ready {
 			continue
@@ -632,7 +709,7 @@ func (o *oracle) afterRecover() {
 	for id := range s.st.Calls {
 		c := s.calls[id]
 		switch {
-		case c != nil && !c.proc.alive && s.w.procs[c.proc.pid] != nil:
+		case c != nil && !c.proc.alive && s.w.procs[c.proc.pid] != nil && o.observed.CLIs[id]:
 			s.violate("I3", "call %s kept across a restart: its CLI's reused pid %d passed for the CLI", id, c.proc.pid)
 		case c == nil || !c.proc.alive:
 			s.violate("I12", "call %s outlived its CLI across a restart", id)

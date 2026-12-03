@@ -71,6 +71,7 @@ type wCall struct {
 	Uses     []core.LeaseID  `json:"Uses"`
 	Ports    []uint16        `json:"Ports"`
 	Quiet    union           `json:"Quiet"`
+	Stuck    *core.Cause     `json:"Stuck,omitempty"`
 }
 
 // A Proc, Job or Need with its interface field replaced by a union; the
@@ -185,7 +186,7 @@ func planOut(p core.FrozenPlan) wPlan {
 func callOut(c *core.Call) *wCall {
 	return &wCall{
 		ID: c.ID, CLI: c.CLI, Owner: ownerOut(c.Owner), Admitted: c.Admitted, Exec: c.Exec,
-		Uses: c.Uses, Ports: c.Ports, Quiet: quietOut(c.Quiet),
+		Uses: c.Uses, Ports: c.Ports, Quiet: quietOut(c.Quiet), Stuck: c.Stuck,
 	}
 }
 
@@ -406,7 +407,7 @@ func callIn(w *wCall) (core.Call, error) {
 	if err != nil {
 		return core.Call{}, err
 	}
-	c := core.Call{ID: w.ID, CLI: w.CLI, Owner: owner, Admitted: w.Admitted, Exec: w.Exec, Uses: w.Uses, Ports: w.Ports}
+	c := core.Call{ID: w.ID, CLI: w.CLI, Owner: owner, Admitted: w.Admitted, Exec: w.Exec, Uses: w.Uses, Ports: w.Ports, Stuck: w.Stuck}
 	c.Quiet, err = quietIn(w.Quiet)
 	return c, err
 }

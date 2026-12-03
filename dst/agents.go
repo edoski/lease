@@ -526,7 +526,7 @@ func (s *Sim) client() {
 }
 
 func (s *Sim) fault() {
-	switch s.rng.IntN(11) {
+	switch s.rng.IntN(12) {
 	case 0: // a member dies
 		if l := s.pickLease(); l != nil {
 			if ms := s.w.members(l.ID, ""); len(ms) > 0 {
@@ -584,6 +584,12 @@ func (s *Sim) fault() {
 		s.misreadUntil = s.now + s.dur(1, 60)
 	case 10: // the source dies, or comes back
 		s.sourceDead = !s.sourceDead
+	case 11: // a kill fails: once or twice, or every kill for a while
+		if s.rng.IntN(2) == 0 {
+			s.w.killFails = 1 + s.rng.IntN(2)
+		} else {
+			s.w.killFailsUntil = s.now + s.dur(5000, 120000)
+		}
 	}
 }
 

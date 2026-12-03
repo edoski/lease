@@ -54,6 +54,10 @@ type World struct {
 	inputs   map[string]uint64 // a job's inputs content, by job name
 	toolGone map[string]bool
 	plans    map[string][]byte // each lease folder's plan.json, by key
+
+	// a kill fails: the next killFails ones, and every one before killFailsUntil
+	killFails      int
+	killFailsUntil core.Instant
 }
 
 func newWorld(s *Sim) *World {
@@ -198,6 +202,19 @@ func (w *World) kill(ps []*wproc, why string) {
 		w.exit(p)
 		w.sim.watchExit(p)
 	}
+}
+
+// tryKill is Platform.Kill where its failure reaches the core, as a signal
+// the OS refuses or processes that survive KILL do: under the fault it
+// kills nothing and returns the stop's failure.
+func (w *World) tryKill(ps []*wproc, why string) *core.Cause {
+	if len(ps) > 0 && (w.killFails > 0 || w.sim.now < w.killFailsUntil) {
+		w.killFails = max(w.killFails-1, 0)
+		w.sim.Stats.KillsFailed++
+		return &core.Cause{Kind: core.StopFailed, Line: fmt.Sprintf("%d processes survive KILL", len(ps))}
+	}
+	w.kill(ps, why)
+	return nil
 }
 
 func (p *wproc) describe() string {
