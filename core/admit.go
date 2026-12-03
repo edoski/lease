@@ -90,6 +90,7 @@ func (r *red) admit() {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
+	held, draining := r.held(), r.draining()
 	for _, id := range ids {
 		c := s.Calls[id]
 		if c == nil || c.Exec != "" {
@@ -100,7 +101,7 @@ func (r *red) admit() {
 		case QuietWaiting:
 			continue
 		case Light:
-			if !r.lightAdmitted(c) {
+			if !r.lightAdmitted(c, held, draining) {
 				continue
 			}
 		}
@@ -114,13 +115,13 @@ func (r *red) admit() {
 // then for at most LightWaitMax from its open: a held quiet holds each
 // light call back that long and counts the ones it then lets in; the
 // queue's head holds light work back only during its drain window. Inside
-// a running call's tree light work always runs.
-func (r *red) lightAdmitted(c *Call) bool {
+// a running call's tree light work always runs. held and draining are
+// read once per pass: answering a light call changes neither.
+func (r *red) lightAdmitted(c *Call, held *Call, draining bool) bool {
 	if r.inRunningTree(c) { // guard:I15
 		return true
 	}
-	held := r.held()
-	if held == nil && !r.draining() {
+	if held == nil && !draining {
 		return true
 	}
 	if r.s.now >= c.Opened.Add(LightWaitMax) { // guard:I17
@@ -170,8 +171,8 @@ func Deadline(s *State) (Instant, bool) {
 			next, ok = t, true
 		}
 	}
-	for _, id := range sortedCalls(s) {
-		if h, held := s.Calls[id].Admission.(QuietHeld); held {
+	for _, c := range s.Calls { // a minimum: the order is free, so nothing is sorted
+		if h, held := c.Admission.(QuietHeld); held {
 			at(h.Since.Add(QuietHoldMax))
 		}
 	}

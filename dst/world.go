@@ -132,29 +132,46 @@ func (w *World) stale(h core.ProcHandle, p *wproc) {
 }
 
 // memberOf is Platform.MemberOf: a stamp the daemon recorded, else a readable
-// TMPDIR under the lease root.
+// TMPDIR under the lease root. Of the leases recording p's handle, the
+// first by ID names it, as a walk in ID order would, with nothing sorted:
+// it runs for every process at every member read.
 func (w *World) memberOf(p *wproc) (core.Mark, bool) {
 	if st := w.sim.st; st != nil {
-		for _, l := range sortedLeases(st) {
-			for i, run := range l.Runs {
-				for _, h := range handlesOf(run) {
-					if h.Same(w.handle(p)) {
-						w.stale(h, p)
-						return core.LeaseMark{ID: l.ID, Step: l.Plan.Steps[i].StepName()}, true
-					}
-				}
+		self := w.handle(p)
+		var m core.LeaseMark
+		var at core.ProcHandle
+		for _, l := range st.Leases {
+			if m.ID != "" && l.ID > m.ID {
+				continue
 			}
-			for _, name := range sortedNames(l.Added) {
-				for _, h := range handlesOf(l.Added[name].Run) {
-					if h.Same(w.handle(p)) {
-						w.stale(h, p)
-						return core.LeaseMark{ID: l.ID, Step: name}, true
-					}
-				}
+			if step, h, ok := recorded(l, self); ok {
+				m, at = core.LeaseMark{ID: l.ID, Step: step}, h
 			}
+		}
+		if m.ID != "" {
+			w.stale(at, p)
+			return m, true
 		}
 	}
 	return w.markOfTmp(p.tmpdir)
+}
+
+// recorded is the step of l whose run records self: the first step in
+// order, else the added proc first by name.
+func recorded(l *core.Lease, self core.ProcHandle) (string, core.ProcHandle, bool) {
+	for i, run := range l.Runs {
+		if h, ok := handleOf(run); ok && h.Same(self) {
+			return l.Plan.Steps[i].StepName(), h, true
+		}
+	}
+	var name string
+	var at core.ProcHandle
+	for n, a := range l.Added {
+		if h, ok := handleOf(a.Run); ok && h.Same(self) && (name == "" || n < name) {
+			name, at = n, h
+		}
+	}
+	return name, at, name != ""
 }
 
 // markOfTmp reads a TMPDIR by the platform's own rule (platform.MarkOfTmp).
@@ -166,14 +183,14 @@ func (w *World) markOfTmp(tmp string) (core.Mark, bool) {
 	return platform.MarkOf(t, w.sim.leaseByKey)
 }
 
-func handlesOf(run core.StepRun) []core.ProcHandle {
+func handleOf(run core.StepRun) (core.ProcHandle, bool) {
 	switch run := run.(type) {
 	case core.ProcUp:
-		return []core.ProcHandle{run.H}
+		return run.H, true
 	case core.ProcDown:
-		return []core.ProcHandle{run.Last}
+		return run.Last, true
 	default:
-		return nil
+		return core.ProcHandle{}, false
 	}
 }
 

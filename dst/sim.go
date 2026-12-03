@@ -208,12 +208,13 @@ func (s *Sim) leaseByKey(k core.Key) (core.LeaseID, bool) {
 	if s.st == nil {
 		return "", false
 	}
-	for _, l := range sortedLeases(s.st) {
-		if l.Key == k {
-			return l.ID, true
+	var id core.LeaseID // the first by ID, with nothing sorted
+	for _, l := range s.st.Leases {
+		if l.Key == k && (id == "" || l.ID < id) {
+			id = l.ID
 		}
 	}
-	return "", false
+	return id, id != ""
 }
 
 // ---------- the daemon ----------

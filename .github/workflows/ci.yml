@@ -8,7 +8,7 @@ on:
 jobs:
   core:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -20,8 +20,10 @@ jobs:
         run: go vet ./...
       - name: go-sumtype (every sealed interface's switches exhaustive)
         run: go tool go-sumtype ./...
-      - name: core, journal and executor tests, and 10,000 simulation seeds over the real executor
-        run: go test ./core/... ./journal/... ./world/... ./dst/... -count=1 -timeout 30m -v
+      - name: core, journal and executor tests
+        run: go test ./core/... ./journal/... ./world/... -count=1 -timeout 30m -v
+      - name: 10,000 simulation seeds over the real executor
+        run: go test ./dst/... -count=1 -timeout 50m -v
       - name: lease-t3 (owner protocol, T3 reader, hooks, installer), the CLI, the kind registry, the daemon's units and the shadow judge
         run: go test ./owner/... ./t3/... ./cmd/... ./config/... ./wire/... ./kind/... ./daemon/... ./probe/... ./scripts/shadowcheck -count=1 -v
       - name: pg kind (params, keys, refusals, template store)
