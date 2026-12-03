@@ -87,14 +87,18 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 // lost: the start in flight when the daemon died may have left processes or
 // an object behind, so its step is recorded as one that ran.
 func lost(l *Lease) {
-	i := -1
 	switch st := l.State.(type) {
 	case Starting:
-		i = st.Next
+		mayRun(l, st.Next)
 	case Shedding:
-		i = st.Next
+		mayRun(l, st.Next)
 	case Ready, Degraded, Failed, Shed, Deleting:
 	}
+}
+
+// mayRun records step i as one that may have left something running: the
+// next stop names it, and its next start is a restart, never a second copy.
+func mayRun(l *Lease, i int) {
 	if i < 0 || i >= len(l.Runs) {
 		return
 	}

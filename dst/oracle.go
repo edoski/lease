@@ -191,8 +191,9 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 // stopsLeftNothing checks a stop's completion: a proc step or added proc the
 // core now reads stopped by the lease, nothing left (ByLease), has no live
 // member (L1). Otherwise needsStop trusts it, and nothing ever stops what runs.
-// A lease the core removed has no live member either, nor a call whose
-// record it ended.
+// A failed start's completion likewise: a step or added proc the core reads
+// as never started has no live member. A lease the core removed has no live
+// member either, nor a call whose record it ended.
 func (o *oracle) stopsLeftNothing(in core.Input, effs []core.Effect) {
 	s := o.s
 	check := func(l *core.Lease, name string, run core.StepRun) {
@@ -202,7 +203,29 @@ func (o *oracle) stopsLeftNothing(in core.Input, effs []core.Effect) {
 			}
 		}
 	}
+	notStarted := func(l *core.Lease, name string, run core.StepRun) {
+		if _, ok := run.(core.NotYet); ok {
+			if ms := s.w.members(l.ID, name); len(ms) > 0 {
+				s.violate("L1", "%s's %s reads never started after its failed start, but pid %d of it runs", l.ID, name, ms[0].pid)
+			}
+		}
+		check(l, name, run)
+	}
 	switch in := in.(type) {
+	case core.StartFailed:
+		if l := s.st.Leases[in.ID]; l != nil && in.Index >= 0 && in.Index < len(l.Runs) {
+			switch l.Plan.Steps[in.Index].(type) {
+			case core.Proc, core.Job:
+				notStarted(l, l.Plan.Steps[in.Index].StepName(), l.Runs[in.Index])
+			default:
+			}
+		}
+	case core.AddedFailed:
+		if l := s.st.Leases[in.ID]; l != nil {
+			if a, ok := l.Added[in.Name]; ok {
+				notStarted(l, in.Name, a.Run)
+			}
+		}
 	case core.Stopped:
 		if l := s.st.Leases[in.ID]; l != nil && in.Index >= 0 && in.Index < len(l.Runs) {
 			if _, proc := l.Plan.Steps[in.Index].(core.Proc); proc {

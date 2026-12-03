@@ -88,9 +88,13 @@ func (s *Sim) exec(it item) {
 		})
 	case core.StartAdded:
 		s.o.checkSpawn("I10", e.Proc.Exe, e.Mark, e.Key, e.Env)
-		// idempotent by mark: what a start lost in a crash left goes first; the
-		// proc runs before its answer, so a crash can fall between the two
-		s.w.kill(s.w.members(e.ID, e.Name), "restart")
+		// idempotent by mark: what a start lost in a crash left goes first,
+		// and a kill that fails fails the start; the proc runs before its
+		// answer, so a crash can fall between the two
+		if c := s.w.tryKill(s.w.members(e.ID, e.Name), "restart"); c != nil {
+			s.at(s.dur(1, 30), true, func() { it.done(core.AddedFailed{ID: e.ID, Name: e.Name, Cause: *c}) })
+			return
+		}
 		p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: e.Name})
 		s.at(s.dur(1, 30), true, func() {
 			if !p.alive {
@@ -172,32 +176,43 @@ func portArg(argv []core.Word) uint16 {
 // leftovers is what the daemon does with what an earlier run of a proc or
 // job step left: it stops them only on Restart, and a converging
 // launcher's rerun keeps them. A start without Restart over live members
-// runs a second copy beside them.
-func (s *Sim) leftovers(it item, e core.StartStep, keep bool) {
+// runs a second copy beside them. With an error, the kill failed and they
+// still run.
+func (s *Sim) leftovers(it item, e core.StartStep, keep bool) *core.Cause {
 	if !e.Restart {
 		if ps := s.w.members(e.ID, e.Mark.Step); len(ps) > 0 {
 			s.violate("restart", "%s step %s started without Restart over pid %d of it", e.ID, e.Mark.Step, ps[0].pid)
 		}
-		return
+		return nil
 	}
-	if !keep {
-		s.killLeftovers(it, e)
+	if keep {
+		return nil
+	}
+	return s.killLeftovers(it, e)
+}
+
+// spawnable checks that what an earlier run of the step left is gone before
+// a start spawns it again, but for a converging launcher's.
+func (s *Sim) spawnable(e core.StartStep, keep bool) {
+	if ps := s.w.members(e.ID, e.Mark.Step); len(ps) > 0 && !keep {
+		s.violate("restart", "%s step %s started over pid %d of it, which its restart did not stop", e.ID, e.Mark.Step, ps[0].pid)
 	}
 }
 
 // killLeftovers stops what an earlier run of the step left. Over live
 // processes that is a destroy, so its record must be on disk (I1); a
-// launcher's must have had its hook, unless it converges (P3).
-func (s *Sim) killLeftovers(it item, e core.StartStep) {
+// launcher's must have had its hook, unless it converges (P3). The kill may
+// fail, as any kill.
+func (s *Sim) killLeftovers(it item, e core.StartStep) *core.Cause {
 	ps := s.w.members(e.ID, e.Mark.Step)
 	if len(ps) == 0 {
-		return
+		return nil
 	}
 	s.o.onDisk(it, "a restart over live processes")
 	if j, ok := e.Step.(core.Job); ok && j.Leaves && !e.Hook {
 		s.violate("hook", "%s launcher %s killed for a restart without its stop hook", e.ID, j.Name)
 	}
-	s.w.kill(ps, "restart")
+	return s.w.tryKill(ps, "restart")
 }
 
 // startStep brings one step up, bounded by Within (I16). Within 0 is no
@@ -220,8 +235,11 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			if _, waiting := s.launcherWaits[e.ID]; waiting {
 				s.violate("client", "%s step %s waited on its own spawn until its start bound", e.ID, e.Mark.Step)
 			}
-			s.w.kill(s.w.members(e.ID, e.Mark.Step), "start bound")
-			done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "not-ready", Line: fmt.Sprintf("not ready within %ds", e.Within)}})
+			c := core.Cause{Kind: "not-ready", Line: fmt.Sprintf("not ready within %ds", e.Within)}
+			if kc := s.w.tryKill(s.w.members(e.ID, e.Mark.Step), "start bound"); kc != nil {
+				c = core.Cause{Kind: core.StopFailed, Line: kc.Line + ", after " + c.Kind + ": " + c.Line}
+			}
+			done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: c})
 		})
 	}
 	hook := core.Instant(0)
@@ -242,7 +260,10 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			if *token {
 				return
 			}
-			s.killLeftovers(it, e)
+			if c := s.killLeftovers(it, e); c != nil {
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: *c})
+				return
+			}
 			into := string(st.Into)
 			if !strings.HasPrefix(into, fmt.Sprintf("%s/%s/", root, e.Key)) {
 				s.violate("I14", "template %s cloned into %s, outside the lease folder", st.Name, into)
@@ -272,7 +293,11 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			if *token {
 				return
 			}
-			s.leftovers(it, e, false)
+			if c := s.leftovers(it, e, false); c != nil {
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: *c}) // never a second copy over what still runs
+				return
+			}
+			s.spawnable(e, false)
 			if s.w.toolGone[string(st.Exe)] {
 				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "toolchain", Line: string(st.Exe) + " is gone"}})
 				return
@@ -300,7 +325,11 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			if *token {
 				return
 			}
-			s.leftovers(it, e, st.Leaves && st.Converges)
+			if c := s.leftovers(it, e, st.Leaves && st.Converges); c != nil {
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: *c})
+				return
+			}
+			s.spawnable(e, st.Leaves && st.Converges)
 			if s.w.toolGone[string(st.Exe)] {
 				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "toolchain", Line: string(st.Exe) + " is gone"}})
 				return

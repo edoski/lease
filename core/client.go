@@ -175,7 +175,11 @@ func (r *red) addedUp(l *Lease, in AddedUp) {
 
 func (r *red) addedFailed(l *Lease, in AddedFailed) {
 	if a, ok := l.Added[in.Name]; ok {
-		l.Added[in.Name] = Added{Step: a.Step, Run: NotYet{}}
+		var run StepRun = NotYet{}
+		if in.Cause.Kind == StopFailed { // guard:L1
+			run = ProcDown{} // the kill of what it left failed: a shed or a release stops it
+		}
+		l.Added[in.Name] = Added{Step: a.Step, Run: run}
 		r.touch(l)
 	}
 	r.answerAdded(l, in.Name, StartFail, in.Cause.Kind+": "+in.Cause.Line)

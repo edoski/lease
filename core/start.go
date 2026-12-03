@@ -235,6 +235,9 @@ func (r *red) afterInFlight(l *Lease, st Shedding) {
 }
 
 func (r *red) startFailed(l *Lease, in StartFailed) {
+	if in.Cause.Kind == StopFailed { // guard:L1
+		mayRun(l, in.Index) // the kill of what it left failed
+	}
 	switch st := l.State.(type) {
 	case Starting:
 		if st.Next == in.Index {
@@ -263,7 +266,11 @@ func (r *red) fail(l *Lease, i int, c Cause, tail []string) {
 	case "mismatch":
 		code = Mismatch
 	}
-	r.answerWaits(l, code, fmt.Sprintf("%s: %s: %s %s", l.ID, c.Kind, l.Plan.Steps[i].StepName(), c.Line))
+	line := fmt.Sprintf("%s: %s: %s %s", l.ID, c.Kind, l.Plan.Steps[i].StepName(), c.Line)
+	if c.Kind == StopFailed {
+		line = StopFailedLine(l.ID, l.Plan.Steps[i].StepName(), c)
+	}
+	r.answerWaits(l, code, line)
 	r.failDependents(l)
 	r.cleanup(l)
 }
