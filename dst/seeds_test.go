@@ -71,4 +71,23 @@ func TestSeeds(t *testing.T) {
 	t.Logf("%d seeds green from %d", n, from)
 	t.Logf("exercised: %d daemon crashes (%d inside the executor: mid-write, before an fsync or an effect), %d machine crashes, %d torn bytes dropped at replay, %d leases rebuilt from plan.json, %d calls rebuilt from marks, %d fsyncs, %d failed kills",
 		stats.Crashes, stats.CrashPoints, stats.MachineCrashes, stats.TornBytes, stats.Rebuilt, stats.CallsFromMarks, stats.Fsyncs, stats.KillsFailed)
+	if n < 1000 {
+		return
+	}
+	// A run this long reaches every fault; one it never reached is a schedule
+	// that stopped testing it. CallsFromMarks is not asserted: no schedule can
+	// reach it. A call is journaled before the reply that lets its command
+	// start, a daemon crash keeps every written byte, a machine crash kills
+	// every process with the unsynced bytes, and a call whose stop fails keeps
+	// its record. So no marked process outlives its call's record here; the
+	// path guards a journal lost outside lease.
+	for name, got := range map[string]int{
+		"daemon crashes": stats.Crashes, "crashes inside the executor": stats.CrashPoints,
+		"machine crashes": stats.MachineCrashes, "torn bytes": stats.TornBytes,
+		"leases rebuilt from plan.json": stats.Rebuilt, "fsyncs": stats.Fsyncs, "failed kills": stats.KillsFailed,
+	} {
+		if got == 0 {
+			t.Errorf("%d seeds exercised no %s", n, name)
+		}
+	}
 }
