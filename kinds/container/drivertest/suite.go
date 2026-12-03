@@ -78,15 +78,33 @@ type Lease struct {
 	Spec  []byte // expanded
 }
 
-// FreePort is a loopback port nothing listens on now.
+// FreePort is a loopback port nothing listens on now, and one no earlier
+// call of this test binary returned: the kernel may hand a just-closed
+// port out again, and EightAtOnce publishes eight at once (Linux CI at
+// dbdbb4a: "Bind for 127.0.0.1:36257 failed: port is already allocated").
 func FreePort(t *testing.T) uint16 {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	handed.Lock()
+	defer handed.Unlock()
+	for range 100 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := uint16(l.Addr().(*net.TCPAddr).Port)
+		l.Close()
+		if !handed.ports[p] {
+			handed.ports[p] = true
+			return p
+		}
 	}
-	defer l.Close()
-	return uint16(l.Addr().(*net.TCPAddr).Port)
+	t.Fatal("no loopback port this binary has not handed out")
+	return 0
 }
+
+var handed = struct {
+	sync.Mutex
+	ports map[uint16]bool
+}{ports: map[uint16]bool{}}
 
 // Params is a web server on port 8080 serving its data folder.
 func (s *suite) params(cpus int, mem string, extra string) map[string]any {
