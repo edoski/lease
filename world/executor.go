@@ -40,12 +40,12 @@ type Plans interface {
 }
 
 // Observer sees each step of the executor; the daemon logs, the simulation
-// checks.
-type Observer interface {
-	Reduced(in core.Input, effs []core.Effect)  // after the reducer, before the journal
-	Executed(in core.Input, effs []core.Effect) // once its records are written and its effects handed on
-	Queued(j Job)                               // its record is written, and synced if asked
-	Recovered(r Recovery, effs []core.Effect)   // the state is rebuilt, before its effects run
+// checks. A nil func is a step nobody watches.
+type Observer struct {
+	Reduced   func(in core.Input, effs []core.Effect) // after the reducer, before the journal
+	Executed  func(in core.Input, effs []core.Effect) // once its records are written and its effects handed on
+	Queued    func(j Job)                             // its record is written, and synced if asked
+	Recovered func(r Recovery, effs []core.Effect)    // the state is rebuilt, before its effects run
 }
 
 // Executor owns the state. It is not safe for concurrent use: the daemon
@@ -110,7 +110,7 @@ func (x *Executor) Recover(leases []core.Lease, calls []core.Call, scan Scan) er
 		_, shed := l.State.(core.Shed)
 		x.shed[l.ID] = shed
 	}
-	if x.obs != nil {
+	if x.obs.Recovered != nil {
 		x.obs.Recovered(r, effs)
 	}
 	x.busy = true
@@ -141,14 +141,14 @@ func (x *Executor) drain() {
 			}
 		}
 		effs := core.Reduce(x.st, p.in)
-		if x.obs != nil {
+		if x.obs.Reduced != nil {
 			x.obs.Reduced(p.in, effs)
 		}
 		x.execute(effs)
 		if p.free != nil && x.err == nil {
 			x.pump(*p.free)
 		}
-		if x.obs != nil && x.err == nil {
+		if x.obs.Executed != nil && x.err == nil {
 			x.obs.Executed(p.in, effs)
 		}
 	}
@@ -199,7 +199,7 @@ func (x *Executor) execute(effs []core.Effect) {
 				x.m.Run(j, x.done(nil))
 				continue
 			}
-			if x.obs != nil {
+			if x.obs.Queued != nil {
 				x.obs.Queued(j)
 			}
 			qu := x.queues[q]

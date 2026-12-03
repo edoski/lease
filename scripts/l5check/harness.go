@@ -60,7 +60,7 @@ func newHarness(root core.AbsPath, mk func(core.AbsPath, func(core.Key) (core.Le
 	if len(leases)+len(calls) > 0 {
 		return nil, fmt.Errorf("%s holds leases from an earlier run; remove it after checking nothing of it runs", root)
 	}
-	h.exe = world.New(log, world.Dirs{Root: root}, h, nil)
+	h.exe = world.New(log, world.Dirs{Root: root}, h, world.Observer{})
 	go func() {
 		for f := range h.loop {
 			f()

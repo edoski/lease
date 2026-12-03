@@ -288,7 +288,8 @@ func (s *Sim) boot() {
 		s.disk.data = journal.Compact(leases, calls)
 		s.disk.durable = len(s.disk.data)
 	}
-	s.x = world.New(journal.NewLog(s.disk, int64(len(s.disk.data))), s.w, s, s)
+	s.x = world.New(journal.NewLog(s.disk, int64(len(s.disk.data))), s.w, s,
+		world.Observer{Reduced: s.Reduced, Executed: s.Executed, Queued: s.Queued, Recovered: s.Recovered})
 	s.meta, s.flight, s.lastSeq = map[uint64]item{}, map[core.Queue]*item{}, map[core.Queue]uint64{}
 	s.replayed = map[core.LeaseID]core.Lease{}
 	for _, l := range leases {

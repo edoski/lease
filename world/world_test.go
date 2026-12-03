@@ -280,7 +280,7 @@ func get(req core.ReqID) core.Input {
 func TestExecutorWritesPlansAtCreateAndShed(t *testing.T) {
 	log, pl := &mem{}, &plans{}
 	m := &machine{log: log}
-	x := world.New(log, pl, m, nil)
+	x := world.New(log, pl, m, world.Observer{})
 	if err := x.Recover(nil, nil, scan{}); err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +316,7 @@ func TestExecutorWritesPlansAtCreateAndShed(t *testing.T) {
 func TestExecutorStopsOnJournalError(t *testing.T) {
 	log := &mem{}
 	m := &machine{log: log}
-	x := world.New(log, &plans{}, m, nil)
+	x := world.New(log, &plans{}, m, world.Observer{})
 	if err := x.Recover(nil, nil, scan{}); err != nil {
 		t.Fatal(err)
 	}

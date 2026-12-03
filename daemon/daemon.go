@@ -142,7 +142,7 @@ func Main() error {
 	if log.Dropped() > 0 {
 		d.logf("journal: dropped a %d-byte torn tail", log.Dropped())
 	}
-	d.exe = world.New(&faultLog{log: log, f: d.fault}, world.Dirs{Root: root}, d, d)
+	d.exe = world.New(&faultLog{log: log, f: d.fault}, world.Dirs{Root: root}, d, world.Observer{Executed: d.Executed, Recovered: d.Recovered})
 	for _, l := range leases {
 		d.setID(l.Key, l.ID)
 	}
@@ -242,7 +242,9 @@ func (s *scanner) Leftovers() (world.Leftovers, error) {
 	if err != nil || s.d.ctr == nil {
 		return left, err
 	}
-	return s.d.ctr.Leftovers(ctxTimeout(30*time.Second), left)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return s.d.ctr.Leftovers(ctx, left)
 }
 
 // afterRecover watches what the recovered state says runs: every proc up,
@@ -289,8 +291,6 @@ func (d *Daemon) watchCall(id core.CallID, h core.ProcHandle) {
 
 // ---------- the executor's world.Machine and world.Observer ----------
 
-func (d *Daemon) Reduced(core.Input, []core.Effect) {}
-func (d *Daemon) Queued(world.Job)                  {}
 func (d *Daemon) Recovered(r world.Recovery, effs []core.Effect) {
 	if len(r.Strays) > 0 {
 		d.logf("recover: %d stray folders for lease doctor: %v", len(r.Strays), r.Strays)
@@ -502,13 +502,6 @@ func (d *Daemon) serve(c *net.UnixConn) {
 			d.maybeIdle()
 		})
 	}()
-}
-
-// ctxTimeout is a context bounded by d; its cancel runs when d passes.
-func ctxTimeout(d time.Duration) context.Context {
-	ctx, cancel := context.WithTimeout(context.Background(), d)
-	time.AfterFunc(d, cancel)
-	return ctx
 }
 
 // trimLine is a reply line without a trailing period or newline.
