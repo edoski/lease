@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -309,10 +308,10 @@ func (d *Daemon) Executed(in core.Input, effs []core.Effect) {
 		delete(d.stopping, cs.Call)
 		var warn []string
 		if cs.Err != nil {
-			warn = append(warn, fmt.Sprintf("%s: call %s: %s; the next lease call retries", core.StopFailed, cs.Call, cs.Err.Line))
+			warn = append(warn, fmt.Sprintf("%s: call %s: %s; the next lease call retries", core.KindStopFailed, cs.Call, cs.Err.Line))
 		}
 		for _, p := range d.ends[cs.Call] {
-			p.conn.Write(wire.Reply{ID: p.req.ID, Code: wire.ExitOK, Stopped: stopped, Warn: warn, Load: loadText(d.p.Load())})
+			p.conn.Write(wire.Reply{ID: p.req.ID, Stopped: stopped, Warn: warn, Load: loadText(d.p.Load())})
 		}
 		delete(d.ends, cs.Call)
 	}
@@ -329,8 +328,8 @@ func (d *Daemon) afterReduce() {
 	for _, p := range d.until {
 		l := st.Leases[p.lease]
 		if l != nil {
-			if line, stuck := core.Stuck(l); stuck {
-				p.conn.Write(wire.Reply{ID: p.req.ID, Code: wire.ExitStartFailed, Lease: string(p.lease), Line: line})
+			if rf := core.Stuck(l); rf != nil {
+				p.conn.Write(wire.Reply{ID: p.req.ID, Refusal: rf, Lease: string(p.lease)})
 				continue
 			}
 		}
@@ -346,7 +345,7 @@ func (d *Daemon) afterReduce() {
 			keep = append(keep, p)
 			continue
 		}
-		r := wire.Reply{ID: p.req.ID, Code: wire.ExitOK, Lease: string(p.lease)}
+		r := wire.Reply{ID: p.req.ID, Lease: string(p.lease)}
 		if p.until == "gone" {
 			r.Text = fmt.Sprintf("REMOVED=%s FREED=%d", p.lease, p.freed)
 		} else {
@@ -503,6 +502,3 @@ func (d *Daemon) serve(c *net.UnixConn) {
 		})
 	}()
 }
-
-// trimLine is a reply line without a trailing period or newline.
-func trimLine(s string) string { return strings.TrimRight(strings.TrimSpace(s), ".") }

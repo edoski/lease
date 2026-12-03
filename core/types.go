@@ -201,13 +201,44 @@ func (Shedding) leaseState() {}
 func (Shed) leaseState()     {}
 func (Deleting) leaseState() {}
 
-// Cause kinds: "exit", "probe", "oom", "job", "foreign", "toolchain",
-// "not-ready", "checkout-gone", "need", "mismatch", "stop-failed".
-type Cause struct{ Kind, Line string }
+// Cause is why a step failed, or why its stop left something running.
+type Cause struct {
+	Kind CauseKind
+	Line string
+}
 
-// StopFailed is the Cause kind of a stop or delete that left something
-// running: a signal the platform refused, processes that survived KILL.
-const StopFailed = "stop-failed"
+// CauseKind names a cause; its string is journaled.
+type CauseKind string
+
+const (
+	KindExit          CauseKind = "exit"          // it exited
+	KindOOM           CauseKind = "oom"           // the kernel killed it for memory
+	KindProbe         CauseKind = "probe"         // its readiness probe is wrong
+	KindNotReady      CauseKind = "not-ready"     // not ready within its bound
+	KindJob           CauseKind = "job"           // a job or a lease step failed
+	KindNeed          CauseKind = "need"          // a need's lease failed or would not lower
+	KindToolchain     CauseKind = "toolchain"     // a program is gone since the lease started
+	KindForeign       CauseKind = "foreign"       // something outside the lease serves its port
+	KindMismatch      CauseKind = "mismatch"      // what started is not what was asked
+	KindUnsatisfiable CauseKind = "unsatisfiable" // the machine cannot give what a need asks
+	KindStopFailed    CauseKind = "stop-failed"   // a signal the platform refused, processes that survived KILL
+)
+
+// Class is the class of the refusal a failure with this cause answers.
+func (c Cause) Class() Class {
+	switch c.Kind {
+	case KindForeign:
+		return ClassForeign
+	case KindMismatch:
+		return ClassMismatch
+	case KindUnsatisfiable:
+		return ClassUnsatisfiable
+	case KindStopFailed:
+		return ClassStopFailed
+	case KindExit, KindOOM, KindProbe, KindNotReady, KindJob, KindNeed, KindToolchain:
+	}
+	return ClassStartFailed
+}
 
 type LoadStamp struct {
 	Load1Milli int // 1-minute load average times 1000

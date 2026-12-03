@@ -9,9 +9,9 @@ import (
 // VerbFsyncs is how many fsyncs one verb cost, from its request until the
 // run is quiet again.
 type VerbFsyncs struct {
-	Verb   string
-	Fsyncs int
-	Reply  core.Code
+	Verb    string
+	Fsyncs  int
+	Refusal *core.Refusal // its first reply's; nil when it succeeded or had none
 }
 
 const verbsRecipe = raceRecipe + `
@@ -34,10 +34,11 @@ func FsyncsPerVerb(seed uint64) ([]VerbFsyncs, error) {
 	var id, ctr core.LeaseID
 	count := func(verb string, act func(reply func(core.Reply))) {
 		before := s.disk.syncs
-		code := core.Code(255)
+		var rf *core.Refusal
+		replied := false
 		act(func(r core.Reply) {
-			if code == 255 {
-				code = r.Code
+			if !replied {
+				replied, rf = true, r.Refusal
 			}
 			switch verb {
 			case "get, new lease":
@@ -47,7 +48,7 @@ func FsyncsPerVerb(seed uint64) ([]VerbFsyncs, error) {
 			}
 		})
 		s.drain()
-		out = append(out, VerbFsyncs{Verb: verb, Fsyncs: s.disk.syncs - before, Reply: code})
+		out = append(out, VerbFsyncs{Verb: verb, Fsyncs: s.disk.syncs - before, Refusal: rf})
 	}
 	get := func(name string) func(func(core.Reply)) {
 		return func(reply func(core.Reply)) { s.get(o, o, "", name, reply) }

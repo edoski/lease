@@ -49,7 +49,7 @@ func doctor(args []string) int {
 		case a == "--strays":
 			strays = true
 		default:
-			fail(wire.ExitRefused, "refused: bad params; next: lease doctor [--strays] [--label L]", nil)
+			refused("bad params", "lease doctor [--strays] [--label L]")
 		}
 	}
 	root, err := config.Root()
@@ -240,8 +240,8 @@ func askDaemon(root core.AbsPath, cfg *config.Config, cfgErr error, ask []int) (
 	}
 	defer c.conn.Close()
 	r := c.do(&wire.Request{Op: wire.OpDoctor, Pids: ask}, nil, nil)
-	if r.Code != wire.ExitOK {
-		return rep, errors.New(r.Line)
+	if r.Refusal != nil {
+		return rep, r.Refusal
 	}
 	err := json.Unmarshal(r.Body, &rep)
 	return rep, err

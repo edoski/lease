@@ -98,7 +98,7 @@ func (s *Sim) exec(it item) {
 		p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: e.Name})
 		s.at(s.dur(1, 30), true, func() {
 			if !p.alive {
-				it.done(core.AddedFailed{ID: e.ID, Name: e.Name, Cause: core.Cause{Kind: "exit", Line: "exited before ready"}})
+				it.done(core.AddedFailed{ID: e.ID, Name: e.Name, Cause: core.Cause{Kind: core.KindExit, Line: "exited before ready"}})
 				return
 			}
 			it.done(core.AddedUp{ID: e.ID, Name: e.Name, Run: core.ProcUp{H: s.w.handle(p), Since: s.now}})
@@ -235,9 +235,9 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			if _, waiting := s.launcherWaits[e.ID]; waiting {
 				s.violate("client", "%s step %s waited on its own spawn until its start bound", e.ID, e.Mark.Step)
 			}
-			c := core.Cause{Kind: "not-ready", Line: fmt.Sprintf("not ready within %ds", e.Within)}
+			c := core.Cause{Kind: core.KindNotReady, Line: fmt.Sprintf("not ready within %ds", e.Within)}
 			if kc := s.w.tryKill(s.w.members(e.ID, e.Mark.Step), "start bound"); kc != nil {
-				c = core.Cause{Kind: core.StopFailed, Line: kc.Line + ", after " + c.Kind + ": " + c.Line}
+				c = core.Cause{Kind: core.KindStopFailed, Line: kc.Line + ", after " + string(c.Kind) + ": " + c.Line}
 			}
 			done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: c})
 		})
@@ -283,7 +283,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			s.o.onDisk(it, "a new object")
 			h, ok := s.w.create(e.Mark, e.Key)
 			if !ok {
-				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "job", Line: "name taken"}})
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: core.KindJob, Line: "name taken"}})
 				return
 			}
 			done(core.Started{ID: e.ID, Index: e.Index, Run: core.ObjectUp{H: h, Running: true}})
@@ -299,7 +299,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			}
 			s.spawnable(e, false)
 			if s.w.toolGone[string(st.Exe)] {
-				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "toolchain", Line: string(st.Exe) + " is gone"}})
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: core.KindToolchain, Line: string(st.Exe) + " is gone"}})
 				return
 			}
 			p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: st.Name})
@@ -331,7 +331,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			}
 			s.spawnable(e, st.Leaves && st.Converges)
 			if s.w.toolGone[string(st.Exe)] {
-				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "toolchain", Line: string(st.Exe) + " is gone"}})
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: core.KindToolchain, Line: string(st.Exe) + " is gone"}})
 				return
 			}
 			p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: st.Name})
@@ -345,7 +345,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 				}
 				s.w.exit(p)
 				if strings.HasPrefix(st.Name, "bad") {
-					done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "job", Line: "exit 1"}})
+					done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: core.KindJob, Line: "exit 1"}})
 					return
 				}
 				out := map[string]string{}
@@ -435,7 +435,7 @@ func (s *Sim) lower(e core.Lower) core.Input {
 	case core.NeedRecipe:
 		plan, ident, err := s.freeze(t.Recipe, t.Params, nil)
 		if err != nil {
-			out.Err = &core.Cause{Kind: "need", Line: err.Error()}
+			out.Err = core.Refuse(core.ClassStartFailed, "%v", err)
 			return out
 		}
 		out.Plan, out.Ident = plan, ident

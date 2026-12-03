@@ -2,7 +2,6 @@ package pg
 
 import (
 	"encoding/json"
-	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -71,25 +70,24 @@ func TestLowerRefuses(t *testing.T) {
 	m := machine()
 	delete(m.Toolchains, "16")
 	cases := []struct {
-		params           map[string]any
-		field, line, nxt string
+		params    map[string]any
+		line, nxt string
 	}{
-		{map[string]any{"major": "16"}, "major", "pg major=16: this machine's packages give 17 and 18", "lease get pg major=17"},
-		{map[string]any{"major": "15", "extensions": "vector"}, "major", "pg major=15 extensions=vector: this machine's packages give 17 and 18 with vector", "lease get pg major=17 extensions=vector"},
-		{map[string]any{"major": "17", "extensions": "postgis"}, "extensions", "pg major=17 extensions=postgis: this machine's packages give no major with postgis", "lease setup pg 17"},
+		{map[string]any{"major": "16"}, "pg major=16: this machine's packages give 17 and 18", "lease get pg major=17"},
+		{map[string]any{"major": "15", "extensions": "vector"}, "pg major=15 extensions=vector: this machine's packages give 17 and 18 with vector", "lease get pg major=17 extensions=vector"},
+		{map[string]any{"major": "17", "extensions": "postgis"}, "pg major=17 extensions=postgis: this machine's packages give no major with postgis", "lease setup pg 17"},
+		// 16 exists but has no vector: the extension is what is missing
+		{map[string]any{"major": "16", "extensions": "vector"}, "pg major=16 extensions=vector: this machine's packages give 17 and 18 with vector", "lease get pg major=17 extensions=vector"},
 	}
-	for _, c := range cases {
-		_, err := Lower(c.params, m)
-		var u *Unsatisfiable
-		if !errors.As(err, &u) || u.Field != c.field || u.Line != c.line || u.Next != c.nxt {
-			t.Errorf("%v: %v", c.params, err)
+	for i, c := range cases {
+		lm := m
+		if i == len(cases)-1 {
+			lm = machine()
 		}
-	}
-	// 16 exists but has no vector: the extension is what is missing
-	_, err := Lower(map[string]any{"major": "16", "extensions": "vector"}, machine())
-	var u *Unsatisfiable
-	if !errors.As(err, &u) || u.Field != "extensions" || !strings.Contains(u.Line, "give 17 and 18 with vector") || u.Next != "lease get pg major=17 extensions=vector" {
-		t.Errorf("16 with vector: %v", err)
+		_, rf := Lower(c.params, lm)
+		if rf == nil || rf.Class != core.ClassUnsatisfiable || rf.Cause != c.line || rf.Next != c.nxt {
+			t.Errorf("%v: %v", c.params, rf)
+		}
 	}
 	for _, bad := range []map[string]any{
 		{},
@@ -102,13 +100,13 @@ func TestLowerRefuses(t *testing.T) {
 		{"major": "17", "template": map[string]any{"inputs": []any{"x"}}},
 		{"major": "17", "template": map[string]any{"run": []any{"x"}, "cwd": "../up"}},
 	} {
-		if _, err := Lower(bad, machine()); err == nil || !strings.HasPrefix(err.Error(), "bad params") {
+		if _, err := Lower(bad, machine()); err == nil || !strings.HasPrefix(err.Cause, "bad params") {
 			t.Errorf("%v: %v, want bad params", bad, err)
 		}
 	}
 	long := machine()
 	long.Root = core.AbsPath("/" + strings.Repeat("x", 80))
-	if _, err := Lower(map[string]any{"major": "17"}, long); err == nil || !strings.HasPrefix(err.Error(), "socket path") {
+	if _, err := Lower(map[string]any{"major": "17"}, long); err == nil || !strings.HasPrefix(err.Cause, "socket path") {
 		t.Errorf("long root: %v", err)
 	}
 }
@@ -214,7 +212,7 @@ func TestReadyWithinBoundsTheTemplateStep(t *testing.T) {
 		t.Error("3600 is allowed")
 	}
 	for _, bad := range []any{"3601", 0, "-1", "1.5", "4294969096"} { // the last is 2^32+1800
-		if _, err := Lower(map[string]any{"major": "17", "ready_within": bad}, m); err == nil || !strings.HasPrefix(err.Error(), "bad params: ready_within") {
+		if _, err := Lower(map[string]any{"major": "17", "ready_within": bad}, m); err == nil || !strings.HasPrefix(err.Cause, "bad params: ready_within") {
 			t.Errorf("ready_within=%v: %v, want bad params", bad, err)
 		}
 	}
@@ -250,7 +248,7 @@ func TestLowerRefusesNamesTheBuildCannotMake(t *testing.T) {
 		{"major": "17", "user": "template0"},
 		{"major": "17", "password": "a\nb"},
 	} {
-		if _, err := Lower(bad, machine()); err == nil || !strings.HasPrefix(err.Error(), "bad params") {
+		if _, err := Lower(bad, machine()); err == nil || !strings.HasPrefix(err.Cause, "bad params") {
 			t.Errorf("%v: %v, want bad params", bad, err)
 		}
 	}

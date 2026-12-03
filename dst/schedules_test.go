@@ -59,9 +59,9 @@ func TestFsyncsPerVerb(t *testing.T) {
 		"stop (shed)": 4, "get, resume from shed": 2, "rm": 7, "owner settles: shed, then delete on the confirm": 5,
 	}
 	for _, c := range counts {
-		t.Logf("%-48s %d fsyncs (reply code %d)", c.Verb, c.Fsyncs, c.Reply)
-		if c.Fsyncs != want[c.Verb] || c.Reply != core.OK && c.Reply != 255 {
-			t.Errorf("%s: %d fsyncs, reply %d; want %d and OK", c.Verb, c.Fsyncs, c.Reply, want[c.Verb])
+		t.Logf("%-48s %d fsyncs (refusal %v)", c.Verb, c.Fsyncs, c.Refusal)
+		if c.Fsyncs != want[c.Verb] || c.Refusal != nil {
+			t.Errorf("%s: %d fsyncs, refusal %v; want %d and none", c.Verb, c.Fsyncs, c.Refusal, want[c.Verb])
 		}
 	}
 	if len(counts) != len(want) {

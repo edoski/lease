@@ -75,7 +75,8 @@ func TestRecipeRefusals(t *testing.T) {
 			t.Errorf("%q: got %v, want %q", src, err, want)
 		}
 	}
-	if _, err := ParseRecipes([]byte("lease = 3\n")); !errors.Is(err, ErrContract) {
+	var rf *Refusal
+	if _, err := ParseRecipes([]byte("lease = 3\n")); !errors.As(err, &rf) || rf.Error() != "contract: lease.toml says lease = 3, this lease reads 1; next: upgrade lease" {
 		t.Errorf("lease = 3: %v", err)
 	}
 }

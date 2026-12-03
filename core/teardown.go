@@ -1,7 +1,6 @@
 package core
 
 import (
-	"fmt"
 	"sort"
 )
 
@@ -220,7 +219,7 @@ func (r *red) stopFailed(l *Lease, j int, c Cause) {
 // stop. settle leaves it be: a stop, a use, or retryStuck retries.
 func (r *red) stopFailedLease(l *Lease, step string, c Cause) {
 	r.set(l, Degraded{Step: step, Cause: c})
-	r.answerWaits(l, StartFail, StopFailedLine(l.ID, step, c))
+	r.answerWaits(l, stepRefusal(l.ID, step, c))
 	r.failDependents(l)
 }
 
@@ -236,7 +235,7 @@ func (r *red) retryStuck() {
 	for _, l := range sortedLeases(s) {
 		switch st := l.State.(type) {
 		case Degraded:
-			if st.Cause.Kind == StopFailed && want(s, l) <= GradeShed {
+			if st.Cause.Kind == KindStopFailed && want(s, l) <= GradeShed {
 				r.shedNext(l)
 			}
 		case Deleting:
@@ -270,7 +269,7 @@ func (r *red) finishShed(l *Lease) {
 		seen = r.endedBatch(l)
 	}
 	r.set(l, Shed{EndedSeen: seen})
-	r.answerWaits(l, StillWait, "shed")
+	r.answerWaits(l, &Refusal{Class: ClassWaiting, Cause: "shed", Lease: l.ID})
 }
 
 // endedBatch is the batch of the Ended read that makes l's owner ended.
@@ -343,7 +342,7 @@ func (r *red) dropped(e Effect) {
 func (r *red) commitDelete(l *Lease) {
 	r.set(l, Deleting{Next: len(l.Plan.Steps) - 1})
 	r.commit[l.ID] = true
-	r.answerWaits(l, Refused, fmt.Sprintf("gone: %s is being deleted", l.ID))
+	r.answerWaits(l, Refuse(ClassGone, "%s is being deleted", l.ID))
 	r.failDependents(l)
 	for j, run := range l.Runs {
 		if h, ok := run.(NeedHeld); ok {

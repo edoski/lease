@@ -30,7 +30,6 @@
 package main
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -144,8 +143,8 @@ func (c *checks) unique(what string) string {
 
 func (c *checks) get(name string, params map[string]any) (core.Reply, error) {
 	r, err := c.h.get(name, params, c.m)
-	if err == nil && r.Code != core.OK {
-		err = errors.New(r.Line)
+	if err == nil && r.Refusal != nil {
+		err = r.Refusal
 	}
 	if r.Lease != "" {
 		c.made = append(c.made, r.Lease)
@@ -271,8 +270,8 @@ func (c *checks) riskiest(name string) {
 		if r.Lease != "" {
 			c.made = append(c.made, r.Lease)
 		}
-		if errs[i] != nil || r.Code != core.OK {
-			fail(name, "lease %d: %v %s", i, errs[i], r.Line)
+		if errs[i] != nil || r.Refusal != nil {
+			fail(name, "lease %d: %v %v", i, errs[i], r.Refusal)
 			return
 		}
 	}
@@ -424,20 +423,18 @@ func (c *checks) vector(name string) {
 }
 
 func (c *checks) unsatisfiable(name string) {
-	_, err := pg.Lower(map[string]any{"major": "16"}, c.m)
-	var u *pg.Unsatisfiable
-	if !errors.As(err, &u) {
-		fail(name, "major=16 with [pg.bin] 17 and 18: %v", err)
+	_, u := pg.Lower(map[string]any{"major": "16"}, c.m)
+	if u == nil || u.Class != core.ClassUnsatisfiable {
+		fail(name, "major=16 with [pg.bin] 17 and 18: %v", u)
 		return
 	}
 	fmt.Printf("  lease: %s\n", u.Error())
 	all := c.m
 	all.Toolchains = c.tcs
 	if _, ok := c.tcs["16"]; ok {
-		_, err = pg.Lower(map[string]any{"major": "16", "extensions": "vector"}, all)
-		var u2 *pg.Unsatisfiable
-		if !errors.As(err, &u2) {
-			fail(name, "major=16 extensions=vector with 16 configured: %v", err)
+		_, u2 := pg.Lower(map[string]any{"major": "16", "extensions": "vector"}, all)
+		if u2 == nil || u2.Class != core.ClassUnsatisfiable {
+			fail(name, "major=16 extensions=vector with 16 configured: %v", u2)
 			return
 		}
 		fmt.Printf("  lease: %s\n", u2.Error())

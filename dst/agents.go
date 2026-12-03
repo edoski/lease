@@ -317,7 +317,7 @@ func (s *Sim) get(owner, caller core.OwnerURI, call core.CallID, name string, th
 	plan, ident, err := s.freeze(name, nil, args)
 	if err != nil {
 		if then != nil {
-			then(core.Reply{Code: core.Refused, Line: err.Error()})
+			then(core.Reply{Refusal: core.Refuse(core.ClassRefused, "%v", err)})
 		}
 		return
 	}
@@ -362,7 +362,7 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 	s.requestFrom(p, "open", maxWait, func(id core.ReqID) core.Input {
 		return core.Open{Req: id, Now: s.now, Call: call, Quiet: c.quiet, Ports: []string{"E2E"}}
 	}, func(rep core.Reply) {
-		if rep.Code != core.OK || !p.alive {
+		if rep.Refusal != nil || !p.alive {
 			s.cliExit(c)
 			return
 		}
@@ -400,7 +400,7 @@ func (s *Sim) exec1(owner core.OwnerURI, id core.LeaseID) {
 	s.requestFrom(p, "exec", 100*sec, func(rid core.ReqID) core.Input {
 		return core.Open{Req: rid, Now: s.now, Call: call}
 	}, func(rep core.Reply) {
-		if rep.Code != core.OK {
+		if rep.Refusal != nil {
 			s.cliExit(c)
 			return
 		}

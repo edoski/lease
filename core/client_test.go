@@ -2,7 +2,6 @@ package core
 
 import (
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -80,7 +79,7 @@ func TestClientNeedGivesOneHeldChild(t *testing.T) {
 	s, l := readyLauncher(t, true)
 	lowerings := 0
 	rep := replyTo(driveLowering(t, s, need(l, 2, pgNeed(`{"major":"17"}`)), lowerPG(&lowerings)), 2)
-	if rep == nil || rep.Code != OK {
+	if rep == nil || rep.Refusal != nil {
 		t.Fatalf("need replied %+v", rep)
 	}
 	c := s.Leases[rep.Lease]
@@ -96,38 +95,37 @@ func TestClientNeedGivesOneHeldChild(t *testing.T) {
 	}
 
 	again := replyTo(driveLowering(t, s, need(l, 3, pgNeed(`{"major":"17"}`)), lowerPG(&lowerings)), 3)
-	if again == nil || again.Code != OK || again.Lease != c.ID || len(s.Leases) != 2 || lowerings != 1 {
+	if again == nil || again.Refusal != nil || again.Lease != c.ID || len(s.Leases) != 2 || lowerings != 1 {
 		t.Fatalf("the same need again replied %+v with %d leases after %d lowerings, want %s lowered once", again, len(s.Leases), lowerings, c.ID)
 	}
 
 	other := replyTo(driveLowering(t, s, need(l, 4, pgNeed(`{"major":"18"}`)), lowerPG(&lowerings)), 4)
-	if other == nil || other.Code != Refused || !strings.Contains(other.Line, "conflict") {
+	if other == nil || other.Refusal == nil || other.Refusal.Class != ClassConflict {
 		t.Fatalf("a need with other params replied %+v, want a conflict", other)
 	}
 	port := replyTo(driveLowering(t, s, Client{Req: 5, Peer: LeaseMark{l.ID, "up"}, PeerOK: true, Method: ClientPort{Name: "db"}}, nil), 5)
-	if port == nil || port.Code != Refused {
+	if port == nil || port.Refusal == nil || port.Refusal.Class != ClassConflict {
 		t.Fatalf("a port under a need's name replied %+v, want a refusal", port)
 	}
 }
 
-// A need its kind cannot lower is refused: a mismatch as Mismatch, any
-// other cause as a failed start. Nothing is kept, so the next need lowers
-// again.
+// A need its kind cannot lower is refused as the lowering refused it.
+// Nothing is kept, so the next need lowers again.
 func TestClientNeedLoweringErrors(t *testing.T) {
-	for kind, code := range map[string]Code{"mismatch": Mismatch, "need": StartFail} {
+	for _, kind := range []Class{ClassUnsatisfiable, ClassStartFailed} {
 		s, l := readyLauncher(t, true)
 		fail := func(e Lower) Lowered {
-			return Lowered{ID: e.ID, Index: e.Index, Added: e.Added, Req: e.Req, Err: &Cause{Kind: kind, Line: "pg major 18 is not installed"}}
+			return Lowered{ID: e.ID, Index: e.Index, Added: e.Added, Req: e.Req, Err: Refuse(kind, "pg major 18 is not installed")}
 		}
 		rep := replyTo(driveLowering(t, s, need(l, 2, pgNeed(`{"major":"18"}`)), fail), 2)
-		if rep == nil || rep.Code != code {
-			t.Errorf("%s: need replied %+v, want code %v", kind, rep, code)
+		if rep == nil || rep.Refusal == nil || rep.Refusal.Class != kind || rep.Refusal.Lease != l.ID {
+			t.Errorf("%s: need replied %+v, want a refusal of %s", kind, rep, l.ID)
 		}
 		if _, kept := l.Added["db"]; kept || len(s.Leases) != 1 {
 			t.Errorf("%s: a refused need kept %v and %d leases", kind, l.Added, len(s.Leases))
 		}
 		lowerings := 0
-		if rep := replyTo(driveLowering(t, s, need(l, 3, pgNeed(`{"major":"17"}`)), lowerPG(&lowerings)), 3); rep == nil || rep.Code != OK {
+		if rep := replyTo(driveLowering(t, s, need(l, 3, pgNeed(`{"major":"17"}`)), lowerPG(&lowerings)), 3); rep == nil || rep.Refusal != nil {
 			t.Errorf("%s: a need after a refused one replied %+v", kind, rep)
 		}
 	}
@@ -146,7 +144,7 @@ func TestReleaseOfANeed(t *testing.T) {
 			drive(t, s, Use{Req: 3, Caller: other, ID: c.ID})
 		}
 		rel := replyTo(drive(t, s, Client{Req: 4, Peer: LeaseMark{l.ID, "up"}, PeerOK: true, Method: ClientRelease{Name: "db"}}), 4)
-		if rel == nil || rel.Code != OK {
+		if rel == nil || rel.Refusal != nil {
 			t.Fatalf("release replied %+v", rel)
 		}
 		if _, kept := l.Added["db"]; kept {
@@ -173,7 +171,7 @@ func TestDeletingAParentDeletesItsNeeds(t *testing.T) {
 			parent, child := l, LeaseID("")
 			if step {
 				rep := replyTo(driveLowering(t, s, Get{Req: 2, Owner: testOwner, Caller: testOwner, Name: "test-db", Ident: "test-db", Plan: needStep, Key: "k3456"}, lowerPG(&lowerings)), 2)
-				if rep == nil || rep.Code != OK {
+				if rep == nil || rep.Refusal != nil {
 					t.Fatalf("get of a need step replied %+v", rep)
 				}
 				parent = s.Leases[rep.Lease]
@@ -186,7 +184,7 @@ func TestDeletingAParentDeletesItsNeeds(t *testing.T) {
 				other, _ := ParseOwner("t3:thread/y")
 				drive(t, s, Use{Req: 3, Caller: other, ID: c.ID})
 			}
-			if rm := replyTo(Reduce(s, Rm{Req: 4, Caller: testOwner, ID: parent.ID}), 4); rm == nil || rm.Code != OK {
+			if rm := replyTo(Reduce(s, Rm{Req: 4, Caller: testOwner, ID: parent.ID}), 4); rm == nil || rm.Refusal != nil {
 				t.Fatalf("rm replied %+v", rm)
 			}
 			if _, held := c.Holds[HeldByLease{parent.ID}]; held {
@@ -207,7 +205,7 @@ func TestFailedCheckRerunsTheLauncher(t *testing.T) {
 		s, l := readyLauncher(t, converges)
 		Reduce(s, Get{Req: 2, Owner: testOwner, Caller: testOwner, Name: "dev", Ident: "dev", Plan: launcherPlan(converges), Key: "kxxxx"})
 		effs := Reduce(s, Checked{ID: l.ID, Listeners: []Listener{{Port: 20000}}})
-		if rep := replyTo(effs, 2); rep == nil || rep.Code != ForeignCode {
+		if rep := replyTo(effs, 2); rep == nil || rep.Refusal == nil || rep.Refusal.Class != ClassForeign {
 			t.Fatalf("a failed check replied %+v", rep)
 		}
 		var rerun *StartStep
@@ -223,16 +221,17 @@ func TestFailedCheckRerunsTheLauncher(t *testing.T) {
 }
 
 // A need step whose kind cannot give what was asked answers its waiters
-// with Mismatch, not a failed start.
-func TestMismatchedNeedStepAnswersMismatch(t *testing.T) {
+// as unsatisfiable, with the kind's next command, not a failed start.
+func TestUnsatisfiableNeedStepAnswersUnsatisfiable(t *testing.T) {
 	plan := FrozenPlan{Root: "/l", PATH: "/usr/bin", Steps: []Step{Dir{Name: "scratch", Class: Scratch}, pgNeed(`{"major":"18"}`)}}
 	s := NewState()
 	mismatch := func(e Lower) Lowered {
-		return Lowered{ID: e.ID, Index: e.Index, Err: &Cause{Kind: "mismatch", Line: "major=18 asked, 17 resolved"}}
+		return Lowered{ID: e.ID, Index: e.Index, Err: &Refusal{Class: ClassUnsatisfiable, Cause: "pg major=18: this machine's packages give 17", Next: "lease get pg major=17"}}
 	}
 	rep := replyTo(driveLowering(t, s, Get{Req: 1, Owner: testOwner, Caller: testOwner, Name: "app", Ident: "app", Plan: plan, Key: "k2345"}, mismatch), 1)
-	if rep == nil || rep.Code != Mismatch {
-		t.Fatalf("get replied %+v, want Mismatch", rep)
+	want := "unsatisfiable: app-k2345: db pg major=18: this machine's packages give 17; next: lease get pg major=17"
+	if rep == nil || rep.Refusal == nil || rep.Refusal.Error() != want {
+		t.Fatalf("get replied %+v, want %q", rep, want)
 	}
 }
 
@@ -335,7 +334,7 @@ func TestClientNeedAskedAgainWhileLowering(t *testing.T) {
 		effs = append(effs, driveLowering(t, s, lowerPG(&lowerings)(lo), nil)...)
 	}
 	a, b := replyTo(effs, 2), replyTo(effs, 3)
-	if a == nil || b == nil || a.Code != OK || b.Code != OK || a.Lease != b.Lease {
+	if a == nil || b == nil || a.Refusal != nil || b.Refusal != nil || a.Lease != b.Lease {
 		t.Fatalf("two asks of one need replied %+v and %+v", a, b)
 	}
 }
@@ -387,7 +386,7 @@ func TestADeadSpawnedProcRerunsItsLauncherAndKeepsItsSiblings(t *testing.T) {
 			t.Errorf("the next get stopped the live sibling worker: %+v", stop)
 		}
 	}
-	if rep := replyTo(effs, 4); rep == nil || rep.Code != OK {
+	if rep := replyTo(effs, 4); rep == nil || rep.Refusal != nil {
 		t.Errorf("the next get replied %+v, want OK", rep)
 	}
 }
@@ -411,7 +410,7 @@ func TestAReleasedProcsExitBeforeItsStopKeepsTheLeaseReady(t *testing.T) {
 	if _, ready := l.State.(Ready); !ready {
 		t.Fatalf("the released proc's exit left the lease %#v, want ready", l.State)
 	}
-	if rel := replyTo(Reduce(s, AddedStopped{ID: l.ID, Name: "api"}), 3); rel == nil || rel.Code != OK {
+	if rel := replyTo(Reduce(s, AddedStopped{ID: l.ID, Name: "api"}), 3); rel == nil || rel.Refusal != nil {
 		t.Fatalf("release replied %+v", rel)
 	}
 	if _, kept := l.Added["api"]; kept {
@@ -421,7 +420,7 @@ func TestAReleasedProcsExitBeforeItsStopKeepsTheLeaseReady(t *testing.T) {
 	if slices.ContainsFunc(effs, func(e Effect) bool { _, ok := e.(StartStep); return ok }) {
 		t.Errorf("the get after a release restarted a step: %v", effs)
 	}
-	if rep := replyTo(effs, 4); rep == nil || rep.Code != OK {
+	if rep := replyTo(effs, 4); rep == nil || rep.Refusal != nil {
 		t.Errorf("the get after a release replied %+v, want OK", rep)
 	}
 }
@@ -431,12 +430,12 @@ func TestAReleasedProcsExitBeforeItsStopKeepsTheLeaseReady(t *testing.T) {
 func TestASpawnOverAnotherKindOfNameIsAConflict(t *testing.T) {
 	s, l := readyLauncher(t, true)
 	port := replyTo(Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true, Method: ClientPort{Name: "api"}}), 2)
-	if port == nil || port.Code != OK {
+	if port == nil || port.Refusal != nil {
 		t.Fatalf("port replied %+v", port)
 	}
 	effs := Reduce(s, Client{Req: 3, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
 		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}}}})
-	if rep := replyTo(effs, 3); rep == nil || rep.Code != Refused || !strings.Contains(rep.Line, "conflict") {
+	if rep := replyTo(effs, 3); rep == nil || rep.Refusal == nil || rep.Refusal.Class != ClassConflict {
 		t.Errorf("a spawn over a port's name replied %+v, want a conflict", rep)
 	}
 	if a := l.Added["api"]; a.Run != (PortClaimed{Port: port.Ports[0]}) {
@@ -475,7 +474,7 @@ func TestSpawnRefusesAnUnknownStopSignal(t *testing.T) {
 		if slices.ContainsFunc(effs, func(e Effect) bool { _, ok := e.(StartAdded); return ok }) {
 			t.Errorf("stop_signal %q: spawn started the proc", sig)
 		}
-		if r := replyTo(effs, 2); r == nil || r.Code != Refused {
+		if r := replyTo(effs, 2); r == nil || r.Refusal == nil || r.Refusal.Class != ClassRefused {
 			t.Errorf("stop_signal %q: reply %+v, want a refusal", sig, r)
 		}
 	}

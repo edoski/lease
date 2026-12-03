@@ -123,7 +123,7 @@ type StartFailed struct {
 }
 
 // Stopped completes StopStep: step Index is down, or with Err, its stop
-// failed and something of it may still run (Cause kind "stop-failed").
+// failed and something of it may still run (KindStopFailed).
 type Stopped struct {
 	ID    LeaseID
 	Index int
@@ -151,7 +151,7 @@ type Lowered struct {
 	Plan  FrozenPlan
 	Asked map[string]string
 	Key   Key
-	Err   *Cause // unsatisfiable, mismatch or no recipe
+	Err   *Refusal // unsatisfiable, mismatch, no recipe, bad params
 }
 
 // Exited: a proc of a lease died. Step is a plan step's or an added proc's
@@ -390,23 +390,11 @@ type StopCall struct {
 	Key  Key
 }
 
-// Code is a reply's outcome; the CLI maps it to an exit code (§4.1).
-type Code uint8
-
-const (
-	OK          Code = iota
-	Refused          // 2
-	StillWait        // 3
-	StartFail        // 4
-	ForeignCode      // 5
-	Mismatch         // 6
-)
-
+// Reply answers a request: with Refusal, its failure; without, its result.
 type Reply struct {
 	Req     ReqID
 	Lease   LeaseID
-	Code    Code
-	Line    string
+	Refusal *Refusal
 	Exports []EnvVar
 	Ports   []uint16 // an open's requested ports
 	Warn    []string

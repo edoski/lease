@@ -123,15 +123,15 @@ func (h *harness) send(in func(core.ReqID) core.Input, max time.Duration) (core.
 
 // get is `lease get pg <params> name=<name>`: Lower, then a core.Get.
 func (h *harness) get(name string, params map[string]any, m pg.Machine) (core.Reply, error) {
-	lw, err := pg.Lower(params, m)
-	if err != nil {
-		return core.Reply{}, err
+	lw, rf := pg.Lower(params, m)
+	if rf != nil {
+		return core.Reply{}, rf
 	}
 	t0 := time.Now()
 	r, err := h.send(func(req core.ReqID) core.Input {
 		return core.Get{Req: req, Now: now(), Owner: h.owner, Caller: h.owner, Name: name, Ident: lw.Ident, Plan: lw.Plan, Asked: lw.Asked, Key: newKey()}
 	}, 700*time.Second)
-	if err == nil && r.Code == core.OK {
+	if err == nil && r.Refusal == nil {
 		h.mu.Lock()
 		h.readyAt[r.Lease] = time.Since(t0)
 		h.mu.Unlock()
@@ -145,8 +145,8 @@ func (h *harness) rm(id core.LeaseID) error {
 	if err != nil {
 		return err
 	}
-	if r.Code != core.OK {
-		return fmt.Errorf("rm %s: %s", id, r.Line)
+	if r.Refusal != nil {
+		return fmt.Errorf("rm %s: %w", id, r.Refusal)
 	}
 	for deadline := time.Now().Add(120 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if h.lease(id) == nil {
@@ -268,14 +268,14 @@ func env(vars []core.EnvVar) []string {
 func (h *harness) start(e core.StartStep) core.Input {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(e.Within)*time.Second)
 	defer cancel()
-	fail := func(kind string, err error) core.Input {
+	fail := func(kind core.CauseKind, err error) core.Input {
 		return core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: kind, Line: err.Error()}}
 	}
 	switch st := e.Step.(type) {
 	case core.Dir:
 		path := filepath.Join(string(h.root), string(e.Key), st.Name)
 		if err := os.MkdirAll(path, 0o700); err != nil {
-			return fail("job", err)
+			return fail(core.KindJob, err)
 		}
 		var fi os.FileInfo
 		fi, _ = os.Stat(path)
@@ -287,7 +287,7 @@ func (h *harness) start(e core.StartStep) core.Input {
 		h.got[e.ID] = got
 		h.mu.Unlock()
 		if err != nil {
-			return fail("not-ready", err)
+			return fail(core.KindNotReady, err)
 		}
 		return core.Started{ID: e.ID, Index: e.Index, Run: cl}
 	case core.Proc:
@@ -297,22 +297,22 @@ func (h *harness) start(e core.StartStep) core.Input {
 		dir := filepath.Join(string(h.root), string(e.Key))
 		logf, err := os.OpenFile(filepath.Join(dir, st.Name+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
-			return fail("job", err)
+			return fail(core.KindJob, err)
 		}
 		defer logf.Close()
 		ph, err := h.p.Spawn(e.Key, st.Name, platform.SpawnSpec{Exe: st.Exe, Argv: words(st.Argv), Env: env(e.Env), Dir: core.AbsPath(dir), Stdio: [3]*os.File{nil, logf, logf}})
 		if err != nil {
-			return fail("job", err)
+			return fail(core.KindJob, err)
 		}
 		exit := h.p.Watch(ph)
 		if err := h.ready(ctx, e, st, exit); err != nil {
 			h.stop(e.Key, st, false)
-			return fail("not-ready", err)
+			return fail(core.KindNotReady, err)
 		}
 		ids, err := pg.AtReady(st.Name, core.AbsPath(dir), ph.Pid)
 		if err != nil {
 			h.stop(e.Key, st, false)
-			return fail("job", err)
+			return fail(core.KindJob, err)
 		}
 		go func() {
 			x := <-exit
@@ -320,7 +320,7 @@ func (h *harness) start(e core.StartStep) core.Input {
 		}()
 		return core.Started{ID: e.ID, Index: e.Index, Run: core.ProcUp{H: ph, Since: now(), SysV: ids}}
 	default:
-		return fail("job", fmt.Errorf("l5check runs no %T", st))
+		return fail(core.KindJob, fmt.Errorf("l5check runs no %T", st))
 	}
 }
 

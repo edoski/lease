@@ -85,16 +85,16 @@ func TestARestartWhoseKillFailsStartsNothing(t *testing.T) {
 	exe := core.AbsPath("/bin/sleep")
 	web := core.Proc{Name: "web", Exe: exe, Argv: []core.Word{"sleep", "60"}, Ready: core.ProbeNone{}}
 	in := d.startStep(core.StartStep{ID: "dev-k2345", Key: "k2345", Index: 1, Step: web, Cwd: core.AbsPath(root), Within: 5, Restart: true})
-	if f, ok := in.(core.StartFailed); !ok || f.Cause.Kind != core.StopFailed {
+	if f, ok := in.(core.StartFailed); !ok || f.Cause.Kind != core.KindStopFailed {
 		t.Fatalf("proc restart = %#v, want StartFailed{stop-failed}", in)
 	}
 	up := core.Job{Name: "up", Exe: exe, Argv: []core.Word{"sleep", "0"}, Ready: core.ProbeNone{}}
 	in = d.startStep(core.StartStep{ID: "dev-k2345", Key: "k2345", Index: 2, Step: up, Cwd: core.AbsPath(root), Within: 5, Restart: true})
-	if f, ok := in.(core.StartFailed); !ok || f.Cause.Kind != core.StopFailed {
+	if f, ok := in.(core.StartFailed); !ok || f.Cause.Kind != core.KindStopFailed {
 		t.Fatalf("job restart = %#v, want StartFailed{stop-failed}", in)
 	}
 	in = d.startAdded(core.StartAdded{ID: "dev-k2345", Key: "k2345", Name: "svc", Proc: web})
-	if f, ok := in.(core.AddedFailed); !ok || f.Cause.Kind != core.StopFailed {
+	if f, ok := in.(core.AddedFailed); !ok || f.Cause.Kind != core.KindStopFailed {
 		t.Fatalf("added start = %#v, want AddedFailed{stop-failed}", in)
 	}
 }

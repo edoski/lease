@@ -11,57 +11,57 @@ import (
 func (r *red) client(in Client) {
 	m, member := in.Peer.(LeaseMark)
 	if !in.PeerOK || !member {
-		r.refuse(in.Req, "", Refused, "refused: not a member")
+		r.refuse(in.Req, "", ClassRefused, "not a member")
 		return
 	}
 	l := r.s.Leases[m.ID]
 	if l == nil || isDeleting(l) {
-		r.refuse(in.Req, m.ID, Refused, "gone: %s", m.ID)
+		r.refuse(in.Req, m.ID, ClassGone, "%s", m.ID)
 		return
 	}
 	if _, release := in.Method.(ClientRelease); !release && !live(l) {
-		r.refuse(in.Req, l.ID, StillWait, "waiting: %s is %s; rerun after its next start", l.ID, kindOf(l.State))
+		r.refuse(in.Req, l.ID, ClassWaiting, "%s is %s; rerun after its next start", l.ID, kindOf(l.State))
 		return
 	}
 	switch c := in.Method.(type) {
 	case ClientPort:
 		if err := r.addable(l, c.Name); err != nil {
-			r.refuse(in.Req, l.ID, Refused, "refused: %v", err)
+			r.refuse(in.Req, l.ID, ClassRefused, "%v", err)
 			return
 		}
 		if a, ok := l.Added[c.Name]; ok {
 			if p, ok := a.Run.(PortClaimed); ok {
-				r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Ports: []uint16{p.Port}})
+				r.reply(Reply{Req: in.Req, Lease: l.ID, Ports: []uint16{p.Port}})
 				return
 			}
-			r.refuse(in.Req, l.ID, Refused, "conflict: %s is not a port", c.Name)
+			r.refuse(in.Req, l.ID, ClassConflict, "%s is not a port", c.Name)
 			return
 		}
 		p, ok := r.claim(Claim{Lease: l.ID})
 		if !ok {
-			r.refuse(in.Req, l.ID, Refused, "refused: no free port in the band")
+			r.refuse(in.Req, l.ID, ClassRefused, "no free port in the band")
 			return
 		}
 		l.Added[c.Name] = Added{Step: Port{Name: c.Name}, Run: PortClaimed{Port: p}}
 		r.touch(l)
-		r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Ports: []uint16{p}})
+		r.reply(Reply{Req: in.Req, Lease: l.ID, Ports: []uint16{p}})
 	case ClientSpawn:
 		if !strings.HasPrefix(string(c.Proc.Exe), "/") { // guard:I10
-			r.refuse(in.Req, l.ID, Refused, "refused: argv[0] %q is not absolute", c.Proc.Exe)
+			r.refuse(in.Req, l.ID, ClassRefused, "argv[0] %q is not absolute", c.Proc.Exe)
 			return
 		}
 		if err := r.spawnable(l, &c.Proc); err != nil {
-			r.refuse(in.Req, l.ID, Refused, "refused: %v", err)
+			r.refuse(in.Req, l.ID, ClassRefused, "%v", err)
 			return
 		}
 		name := c.Proc.Name
 		if a, ok := l.Added[name]; ok {
 			if _, proc := a.Step.(Proc); !proc {
-				r.refuse(in.Req, l.ID, Refused, "conflict: %s is not a proc", name)
+				r.refuse(in.Req, l.ID, ClassConflict, "%s is not a proc", name)
 				return
 			}
 			if _, up := a.Run.(ProcUp); up {
-				r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
+				r.reply(Reply{Req: in.Req, Lease: l.ID})
 				return
 			}
 		}
@@ -73,7 +73,7 @@ func (r *red) client(in Client) {
 	case ClientRelease:
 		a, ok := l.Added[c.Name]
 		if !ok {
-			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
+			r.reply(Reply{Req: in.Req, Lease: l.ID})
 			return
 		}
 		switch run := a.Run.(type) {
@@ -81,12 +81,12 @@ func (r *red) client(in Client) {
 			delete(r.s.Ports, run.Port)
 			delete(l.Added, c.Name)
 			r.touch(l)
-			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
+			r.reply(Reply{Req: in.Req, Lease: l.ID})
 		case ProcUp, ProcDown:
 			if down, ok := run.(ProcDown); ok && down.Exit.ByLease {
 				delete(l.Added, c.Name) // stopped, nothing left
 				r.touch(l)
-				r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
+				r.reply(Reply{Req: in.Req, Lease: l.ID})
 				return
 			}
 			// up, or down with what it left, or a stop that failed, still running
@@ -96,11 +96,11 @@ func (r *red) client(in Client) {
 			delete(l.Added, c.Name)
 			r.touch(l)
 			r.dropNeed(l, run.ID)
-			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
+			r.reply(Reply{Req: in.Req, Lease: l.ID})
 		default:
 			delete(l.Added, c.Name)
 			r.touch(l)
-			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
+			r.reply(Reply{Req: in.Req, Lease: l.ID})
 		}
 	}
 }
@@ -167,7 +167,7 @@ func (r *red) addedUp(l *Lease, in AddedUp) {
 	}
 	l.Added[in.Name] = Added{Step: a.Step, Run: in.Run}
 	r.touch(l)
-	r.answerAdded(l, in.Name, OK, "")
+	r.answerAdded(l, in.Name, nil)
 	if !live(l) { // a shed or a failed start's cleanup began while it started
 		r.stopOneAdded(l, in.Name)
 	}
@@ -176,13 +176,13 @@ func (r *red) addedUp(l *Lease, in AddedUp) {
 func (r *red) addedFailed(l *Lease, in AddedFailed) {
 	if a, ok := l.Added[in.Name]; ok {
 		var run StepRun = NotYet{}
-		if in.Cause.Kind == StopFailed { // guard:L1
+		if in.Cause.Kind == KindStopFailed { // guard:L1
 			run = ProcDown{} // the kill of what it left failed: a shed or a release stops it
 		}
 		l.Added[in.Name] = Added{Step: a.Step, Run: run}
 		r.touch(l)
 	}
-	r.answerAdded(l, in.Name, StartFail, in.Cause.Kind+": "+in.Cause.Line)
+	r.answerAdded(l, in.Name, Refuse(ClassStartFailed, "%s: %s", in.Cause.Kind, in.Cause.Line))
 }
 
 // addedStopped: a release removes the name; a shed keeps it, down, so the
@@ -206,7 +206,7 @@ func (r *red) addedStopped(l *Lease, in AddedStopped) {
 		l.Added[in.Name] = Added{Step: a.Step, Run: down}
 	}
 	r.touch(l)
-	r.answerAdded(l, in.Name, OK, "")
+	r.answerAdded(l, in.Name, nil)
 	if len(addedRunning(l)) > 0 {
 		return // the walk goes on once every added proc is stopped
 	}
@@ -239,7 +239,7 @@ func (r *red) addedStopFailed(l *Lease, name string, c Cause) {
 	}
 	r.touch(l)
 	if r.releasing(l, name) {
-		r.answerAdded(l, name, Refused, fmt.Sprintf("refused: %s: %s %s", StopFailed, name, c.Line))
+		r.answerAdded(l, name, Refuse(ClassRefused, "%s: %s %s", KindStopFailed, name, c.Line))
 		return
 	}
 	switch st := l.State.(type) {
@@ -259,11 +259,16 @@ func (r *red) releasing(l *Lease, name string) bool {
 	return slices.ContainsFunc(r.s.Waits[l.ID], func(w Wait) bool { return w.Added == name && w.Release })
 }
 
-func (r *red) answerAdded(l *Lease, name string, code Code, line string) {
+// answerAdded answers the client requests waiting on the added name: with
+// rf, or nil for done.
+func (r *red) answerAdded(l *Lease, name string, rf *Refusal) {
+	if rf != nil {
+		rf.Lease = l.ID
+	}
 	ws := r.s.Waits[l.ID][:0]
 	for _, w := range r.s.Waits[l.ID] {
 		if w.Added == name {
-			r.reply(Reply{Req: w.Req, Lease: l.ID, Code: code, Line: line})
+			r.reply(Reply{Req: w.Req, Lease: l.ID, Refusal: rf})
 			continue
 		}
 		ws = append(ws, w)
@@ -275,13 +280,13 @@ func (r *red) answerAdded(l *Lease, name string, code Code, line string) {
 // Lower like a need step's; other params are a conflict (§5.4).
 func (r *red) clientNeed(l *Lease, req ReqID, n Need) {
 	if err := r.addable(l, n.Name); err != nil {
-		r.refuse(req, l.ID, Refused, "refused: %v", err)
+		r.refuse(req, l.ID, ClassRefused, "%v", err)
 		return
 	}
 	if a, ok := l.Added[n.Name]; ok {
 		old, isNeed := a.Step.(Need)
 		if !isNeed || !sameNeed(old, n) {
-			r.refuse(req, l.ID, Refused, "conflict: %s was added with other params", n.Name)
+			r.refuse(req, l.ID, ClassConflict, "%s was added with other params", n.Name)
 			return
 		}
 		if h, held := a.Run.(NeedHeld); held {
@@ -327,23 +332,21 @@ func (r *red) addedLowered(l *Lease, in Lowered) {
 		}
 	}
 	if _, notYet := a.Run.(NotYet); !ok || !notYet {
-		r.refuse(in.Req, l.ID, Refused, "refused: %s changed while it was lowered; rerun", in.Added)
+		r.refuse(in.Req, l.ID, ClassRefused, "%s changed while it was lowered; rerun", in.Added)
 		return
 	}
 	if in.Err != nil {
 		delete(l.Added, in.Added)
 		r.touch(l)
-		code := StartFail
-		if in.Err.Kind == "mismatch" || strings.HasPrefix(in.Err.Line, "unsatisfiable") {
-			code = Mismatch
-		}
-		r.refuse(in.Req, l.ID, code, "%s", in.Err.Line)
+		rf := *in.Err
+		rf.Lease = l.ID
+		r.refuseWith(in.Req, &rf)
 		return
 	}
 	if !live(l) {
 		delete(l.Added, in.Added)
 		r.touch(l)
-		r.refuse(in.Req, l.ID, StillWait, "waiting: %s is %s; rerun after its next start", l.ID, kindOf(l.State))
+		r.refuse(in.Req, l.ID, ClassWaiting, "%s is %s; rerun after its next start", l.ID, kindOf(l.State))
 		return
 	}
 	name := l.Name + "." + in.Added
@@ -352,13 +355,13 @@ func (r *red) addedLowered(l *Lease, in Lowered) {
 		if c = r.create(0, l.Owner, name, in.Ident, in.Plan, in.Asked, in.Key); c == nil {
 			delete(l.Added, in.Added)
 			r.touch(l)
-			r.refuse(in.Req, l.ID, Refused, "refused: %s", name)
+			r.refuse(in.Req, l.ID, ClassRefused, "%s", name)
 			return
 		}
 	} else if c.Ident != in.Ident {
 		delete(l.Added, in.Added)
 		r.touch(l)
-		r.refuse(in.Req, l.ID, Refused, "conflict: %s was made with %q", c.ID, c.Ident)
+		r.refuse(in.Req, l.ID, ClassConflict, "%s was made with %q", c.ID, c.Ident)
 		return
 	}
 	l.Added[in.Added] = Added{Step: a.Step, Run: NeedHeld{ID: c.ID}}

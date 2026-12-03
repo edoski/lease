@@ -52,7 +52,7 @@ func (d *Daemon) doctor(c *wire.Conn, r *wire.Request) {
 	dirs := world.Dirs{Root: d.root}
 	folders, err := dirs.Folders()
 	if err != nil {
-		c.Write(wire.Reply{ID: r.ID, Code: wire.ExitUnavailable, Line: "unavailable: " + err.Error()})
+		c.Write(wire.Reply{ID: r.ID, Refusal: core.Refuse(core.ClassUnavailable, "%v", err)})
 		return
 	}
 	for k := range folders.Leases {
@@ -76,7 +76,7 @@ func (d *Daemon) doctor(c *wire.Conn, r *wire.Request) {
 			}
 		}
 		b, _ := json.Marshal(rep)
-		c.Write(wire.Reply{ID: r.ID, Code: wire.ExitOK, Body: b})
+		c.Write(wire.Reply{ID: r.ID, Body: b})
 	}()
 }
 

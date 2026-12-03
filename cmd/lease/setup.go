@@ -36,46 +36,46 @@ func setup(args []string) int {
 	}
 	root, err := config.Root()
 	if err != nil {
-		fail(wire1, err.Error(), nil)
+		refused(err.Error(), "")
 	}
 	if len(rest) > 0 {
 		switch rest[0] {
 		case "pg":
 			if len(rest) != 2 || !regexp.MustCompile(`^[0-9]{2}$`).MatchString(rest[1]) {
-				fail(wire1, "refused: bad params; next: lease setup pg <major>", nil)
+				refused("bad params", "lease setup pg <major>")
 			}
 			return setupPG(root, rest[1])
 		case "container":
 			return setupContainer()
 		}
-		fail(wire1, "refused: no setup "+rest[0]+"; next: lease setup, lease setup pg <major>, lease setup container", nil)
+		refused("no setup "+rest[0], "lease setup, lease setup pg <major>, lease setup container")
 	}
 	self, err := os.Executable()
 	if err != nil {
-		fail(wire1, err.Error(), nil)
+		refused(err.Error(), "")
 	}
 	if self, err = filepath.EvalSymlinks(self); err != nil {
-		fail(wire1, err.Error(), nil)
+		refused(err.Error(), "")
 	}
 	if uninstall {
 		if err := deactivate(root, label); err != nil {
-			fail(wire1, "refused: "+err.Error(), nil)
+			refused(err.Error(), "")
 		}
 		fmt.Println("UNINSTALLED=" + labelOr(label))
 		return 0
 	}
 	if err := os.MkdirAll(string(root), 0o700); err != nil {
-		fail(wire1, err.Error(), nil)
+		refused(err.Error(), "")
 	}
 	if err := os.Chmod(string(root), 0o700); err != nil {
-		fail(wire1, err.Error(), nil)
+		refused(err.Error(), "")
 	}
 	if err := writeConfig(root, self); err != nil {
-		fail(wire1, "refused: "+err.Error(), nil)
+		refused(err.Error(), "")
 	}
 	where, err := activate(root, label, self)
 	if err != nil {
-		fail(wire1, "refused: "+err.Error(), nil)
+		refused(err.Error(), "")
 	}
 	// launchd makes the socket a moment after the bootstrap returns; a
 	// client right after setup must find it
@@ -84,7 +84,7 @@ func setup(args []string) int {
 			break
 		}
 		if time.Now().After(deadline) {
-			fail(wire1, "refused: the activation made no socket at "+config.Socket(root)+" within 10s", nil)
+			refused("the activation made no socket at "+config.Socket(root)+" within 10s", "")
 		}
 	}
 	fmt.Println("INSTALLED=" + where)
@@ -92,8 +92,6 @@ func setup(args []string) int {
 	fmt.Println("SOCKET=" + config.Socket(root))
 	return 0
 }
-
-const wire1 = 2
 
 func labelOr(l string) string {
 	if l == "" {

@@ -276,7 +276,7 @@ func (o *oracle) stuckIdle() bool {
 		return false
 	}
 	for _, l := range sortedLeases(st) {
-		if _, stuck := core.Stuck(l); !stuck {
+		if core.Stuck(l) == nil {
 			return false
 		}
 	}
@@ -327,7 +327,7 @@ func (o *oracle) restarted(leases []core.Lease, obs core.Observed, effs []core.E
 func (o *oracle) noteUses(in core.Input, effs []core.Effect) {
 	st := o.s.st
 	for _, e := range effs {
-		if rep, ok := e.(core.Reply); ok && (rep.Code == core.Refused || rep.Code == core.Mismatch) {
+		if rep, ok := e.(core.Reply); ok && (rep.Refusal != nil && (rep.Refusal.Class.Exit() == 2 || rep.Refusal.Class.Exit() == 6)) {
 			switch in := in.(type) {
 			case core.Get:
 				if rep.Req == in.Req {
@@ -671,7 +671,7 @@ func (o *oracle) answered(a core.AskOwners, truth map[core.OwnerURI]bool, got ma
 // reply checks I6 and I8 on what a CLI is told.
 func (o *oracle) reply(rep core.Reply, r *req) {
 	s := o.s
-	if rep.Code != core.OK || rep.Lease == "" || rep.Exports == nil {
+	if rep.Refusal != nil || rep.Lease == "" || rep.Exports == nil {
 		return
 	}
 	if o.deleting[rep.Lease] {

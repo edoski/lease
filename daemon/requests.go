@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -35,12 +34,12 @@ func (d *Daemon) handle(c *wire.Conn, pid int, r *wire.Request, fds []int) {
 	case wire.OpDoctor:
 		d.doctor(c, r)
 	default:
-		c.Write(wire.Reply{ID: r.ID, Code: wire.ExitRefused, Line: "refused: unknown op " + r.Op})
+		refuse(c, r, core.Refuse(core.ClassRefused, "unknown op %s", r.Op))
 	}
 }
 
-func refuse(c *wire.Conn, r *wire.Request, code int, line string) {
-	c.Write(wire.Reply{ID: r.ID, Code: code, Line: line})
+func refuse(c *wire.Conn, r *wire.Request, rf *core.Refusal) {
+	c.Write(wire.Reply{ID: r.ID, Refusal: rf})
 }
 
 // callOf is the peer's call id: its own handle (§2).
@@ -99,14 +98,14 @@ func leaseIn(st *core.State, target string, owner core.OwnerURI) *core.Lease {
 func (d *Daemon) get(c *wire.Conn, pid int, r *wire.Request) {
 	owner, err := core.ParseOwner(r.Owner)
 	if r.Owner == "" || err != nil {
-		refuse(c, r, wire.ExitRefused, "refused: no owner (LEASE_OWNER and T3CODE_THREAD_ID are unset); next: lease run <recipe> -- <cmd>")
+		refuse(c, r, &core.Refusal{Class: core.ClassRefused, Cause: d.cfg.NoOwner(), Next: "lease run <recipe> -- <cmd>"})
 		return
 	}
 	var call core.CallID
 	if r.InCall {
 		id, _, ok := callOf(pid)
 		if !ok || d.exe.State().Calls[id] == nil {
-			refuse(c, r, wire.ExitRefused, "refused: the call is not open")
+			refuse(c, r, core.Refuse(core.ClassRefused, "the call is not open"))
 			return
 		}
 		call = id
@@ -118,7 +117,7 @@ func (d *Daemon) get(c *wire.Conn, pid int, r *wire.Request) {
 			d.post(func() {
 				d.lowering--
 				if err != nil || len(anc) == 0 {
-					refuse(c, r, wire.ExitRefused, fmt.Sprintf("refused: --for %s: %s has no known %s; next: lease get without --for", r.For, owner, r.For))
+					refuse(c, r, &core.Refusal{Class: core.ClassRefused, Cause: fmt.Sprintf("--for %s: %s has no known %s", r.For, owner, r.For), Next: "lease get without --for"})
 					d.maybeIdle()
 					return
 				}
@@ -154,15 +153,11 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 	}
 	d.lowering++
 	go func() {
-		pl, err := d.planFor(r, name, params)
+		pl, rf := d.planFor(r, name, params)
 		d.post(func() {
 			d.lowering--
-			if err != nil {
-				code := wire.ExitRefused
-				if pl.code != 0 {
-					code = pl.code
-				}
-				refuse(c, r, code, err.Error())
+			if rf != nil {
+				refuse(c, r, rf)
 				d.maybeIdle()
 				return
 			}
@@ -213,12 +208,12 @@ func (d *Daemon) byName(owner core.OwnerURI, name string) *core.Lease {
 func (d *Daemon) stopOrRm(c *wire.Conn, r *wire.Request) {
 	owner, err := core.ParseOwner(r.Owner)
 	if err != nil {
-		refuse(c, r, wire.ExitRefused, "refused: no owner (LEASE_OWNER and T3CODE_THREAD_ID are unset)")
+		refuse(c, r, core.Refuse(core.ClassRefused, "%s", d.cfg.NoOwner()))
 		return
 	}
 	l := d.leaseOf(r.Target, owner)
 	if l == nil {
-		refuse(c, r, wire.ExitRefused, fmt.Sprintf("gone: no lease %s; next: lease ls", r.Target))
+		refuse(c, r, core.Refuse(core.ClassGone, "no lease %s", r.Target))
 		return
 	}
 	caller := owner
@@ -244,7 +239,7 @@ func (d *Daemon) stopOrRm(c *wire.Conn, r *wire.Request) {
 
 func (d *Daemon) stopOrRmAs(c *wire.Conn, r *wire.Request, l *core.Lease, caller core.OwnerURI) {
 	if l == nil {
-		refuse(c, r, wire.ExitRefused, "gone: "+r.Target)
+		refuse(c, r, core.Refuse(core.ClassGone, "%s", r.Target))
 		return
 	}
 	id, p := d.newReq(c, r)
@@ -277,7 +272,7 @@ func (d *Daemon) open(c *wire.Conn, pid int, r *wire.Request, fds []int) {
 	id, h, ok := callOf(pid)
 	if !ok {
 		closeFds(fds)
-		refuse(c, r, wire.ExitRefused, "refused: cannot read the caller's process")
+		refuse(c, r, core.Refuse(core.ClassRefused, "cannot read the caller's process"))
 		return
 	}
 	owner, err := core.ParseOwner(r.Owner)
@@ -289,12 +284,12 @@ func (d *Daemon) open(c *wire.Conn, pid int, r *wire.Request, fds []int) {
 		l := d.leaseOf(r.Exec, owner)
 		if l == nil {
 			closeFds(fds)
-			refuse(c, r, wire.ExitRefused, fmt.Sprintf("gone: no lease %s; next: lease ls", r.Exec))
+			refuse(c, r, core.Refuse(core.ClassGone, "no lease %s", r.Exec))
 			return
 		}
 		if len(r.Argv) == 0 || !filepath.IsAbs(r.Argv[0]) || len(fds) < 3 {
 			closeFds(fds)
-			refuse(c, r, wire.ExitRefused, "refused: exec needs a command and its stdio")
+			refuse(c, r, core.Refuse(core.ClassRefused, "exec needs a command and its stdio"))
 			return
 		}
 		call.Exec = l.ID
@@ -312,7 +307,7 @@ func (d *Daemon) open(c *wire.Conn, pid int, r *wire.Request, fds []int) {
 	}
 	tmp := core.CallTmpDir(d.root, id)
 	if err := os.MkdirAll(string(tmp), 0o700); err != nil {
-		refuse(c, r, wire.ExitRefused, "refused: "+err.Error())
+		refuse(c, r, core.Refuse(core.ClassRefused, "%v", err))
 		return
 	}
 	known := d.exe.State().Calls[id] != nil
@@ -339,7 +334,7 @@ func closeFds(fds []int) {
 func (d *Daemon) end(c *wire.Conn, pid int, r *wire.Request) {
 	id, _, ok := callOf(pid)
 	if !ok {
-		refuse(c, r, wire.ExitRefused, "refused: cannot read the caller's process")
+		refuse(c, r, core.Refuse(core.ClassRefused, "cannot read the caller's process"))
 		return
 	}
 	_, open := d.exe.State().Calls[id]
@@ -353,7 +348,7 @@ func (d *Daemon) end(c *wire.Conn, pid int, r *wire.Request) {
 		return // its StopCall is in flight; Executed answers
 	}
 	delete(d.ends, id)
-	c.Write(wire.Reply{ID: r.ID, Code: wire.ExitOK})
+	c.Write(wire.Reply{ID: r.ID})
 }
 
 // execExited: an exec's command ended; its CLI gets the code.
@@ -375,7 +370,7 @@ func (d *Daemon) execDone(id core.CallID, code int) {
 	if cc == nil || cc.conn == nil {
 		return // the CLI re-attaches and reads the recorded exit
 	}
-	cc.conn.Write(wire.Reply{ID: cc.req, Code: wire.ExitOK, Exit: &code})
+	cc.conn.Write(wire.Reply{ID: cc.req, Exit: &code})
 }
 
 // ---------- the core's replies ----------
@@ -391,11 +386,10 @@ func (d *Daemon) Reply(rep core.Reply) {
 	if p.timer != nil {
 		p.timer.Stop()
 	}
-	out := wire.Reply{ID: p.req.ID, Code: exitOf(rep.Code), Lease: string(rep.Lease), Warn: rep.Warn, Ports: rep.Ports}
+	out := wire.Reply{ID: p.req.ID, Refusal: rep.Refusal, Lease: string(rep.Lease), Warn: rep.Warn, Ports: rep.Ports}
 	switch p.req.Op {
 	case wire.OpGet:
-		if rep.Code != core.OK {
-			out.Line = d.failLine(rep)
+		if rep.Refusal != nil {
 			out.Log = d.failLog(rep)
 			break
 		}
@@ -411,8 +405,7 @@ func (d *Daemon) Reply(rep core.Reply) {
 			out.Warn = append(out.Warn, fmt.Sprintf("%s runs %s at %s; you are at %s", l.ID, l.Plan.Source.Checkout, short(l.Plan.Source.Head), short(p.head)))
 		}
 	case wire.OpStop, wire.OpRm:
-		if rep.Code != core.OK {
-			out.Line = d.failLine(rep)
+		if rep.Refusal != nil {
 			break
 		}
 		p.until = "shed"
@@ -422,22 +415,14 @@ func (d *Daemon) Reply(rep core.Reply) {
 		d.until = append(d.until, p)
 		return
 	case wire.OpOpen:
-		if rep.Code != core.OK {
-			out.Line = d.failLine(rep)
+		if rep.Refusal != nil {
 			out.Log = d.failLog(rep)
-			if p.req.Exec != "" && out.Code != wire.ExitWaiting {
-				out.Code = wire.ExitRunFailed
-			}
 			break
 		}
 		out.Tmp = string(core.CallTmpDir(d.root, p.call))
 		out.Load = loadText(d.p.Load())
-		if p.req.Exec != "" {
-			out.Line = "started"
-		}
 	case wire.OpAPI:
-		if rep.Code != core.OK {
-			out.Line = d.failLine(rep)
+		if rep.Refusal != nil {
 			break
 		}
 		out.Body = d.apiBody(p, rep)
@@ -456,66 +441,6 @@ func loadText(l core.LoadStamp) string {
 	return fmt.Sprintf("%.1f/%d", float64(l.Load1Milli)/1000, l.Cores)
 }
 
-func exitOf(c core.Code) int {
-	switch c {
-	case core.OK:
-		return wire.ExitOK
-	case core.Refused:
-		return wire.ExitRefused
-	case core.StillWait:
-		return wire.ExitWaiting
-	case core.StartFail:
-		return wire.ExitStartFailed
-	case core.ForeignCode:
-		return wire.ExitForeign
-	case core.Mismatch:
-		return wire.ExitMismatch
-	}
-	return wire.ExitRefused
-}
-
-// failLine is the core's line with the next command to run (§4.2).
-func (d *Daemon) failLine(rep core.Reply) string {
-	line := trimLine(rep.Line)
-	if strings.Contains(line, "; next:") {
-		return line
-	}
-	switch rep.Code {
-	case core.StillWait:
-		return line + "; next: rerun the same command"
-	case core.StartFail:
-		step := d.failedStep(rep.Lease)
-		if step == "" {
-			return "start-failed: " + line + "; next: lease logs " + string(rep.Lease)
-		}
-		return "start-failed: " + line + "; next: lease logs " + string(rep.Lease) + " " + step
-	case core.ForeignCode:
-		if strings.Contains(line, "nothing listens") {
-			return line + "; next: rerun the same command, which restarts what stopped serving"
-		}
-		return line + "; next: lease why " + firstNumber(line)
-	case core.Mismatch:
-		return line + "; next: ask for what the machine resolves"
-	case core.OK, core.Refused:
-	}
-	if strings.HasPrefix(line, "conflict:") {
-		return line + "; next: lease get <recipe> name=<another name>"
-	}
-	if strings.HasPrefix(line, "gone:") {
-		return line + "; next: lease ls"
-	}
-	return line
-}
-
-func (d *Daemon) failedStep(id core.LeaseID) string {
-	if l := d.exe.State().Leases[id]; l != nil {
-		if f, ok := l.State.(core.Failed); ok {
-			return f.Step
-		}
-	}
-	return ""
-}
-
 func (d *Daemon) failLog(rep core.Reply) []string {
 	l := d.exe.State().Leases[rep.Lease]
 	if l == nil {
@@ -528,15 +453,6 @@ func (d *Daemon) failLog(rep core.Reply) []string {
 		return d.tail(l.Key, f.Step)
 	}
 	return nil
-}
-
-func firstNumber(s string) string {
-	for _, f := range strings.Fields(s) {
-		if _, err := strconv.Atoi(strings.Trim(f, ",;:()")); err == nil {
-			return strings.Trim(f, ",;:()")
-		}
-	}
-	return "<port>"
 }
 
 // exportsOf is the lease's exports, LEASE first, for an exec's command.
@@ -568,7 +484,7 @@ func (d *Daemon) api(c *wire.Conn, pid int, r *wire.Request) {
 	case "spawn":
 		p, err := parseSpawn(r.Body)
 		if err != nil {
-			refuse(c, r, wire.ExitRefused, "refused: "+err.Error())
+			refuse(c, r, core.Refuse(core.ClassRefused, "%v", err))
 			return
 		}
 		method = core.ClientSpawn{Proc: p}
@@ -576,7 +492,7 @@ func (d *Daemon) api(c *wire.Conn, pid int, r *wire.Request) {
 		d.need(c, r, m, ok)
 		return
 	default:
-		refuse(c, r, wire.ExitRefused, "contract: lease-client/1 has no method "+r.Method)
+		refuse(c, r, core.Refuse(core.ClassContract, "lease-client/1 has no method %s", r.Method))
 		return
 	}
 	id, _ := d.newReq(c, r)
@@ -635,12 +551,12 @@ func parseSpawn(b []byte) (core.Proc, error) {
 func (d *Daemon) hello(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 	lm, isLease := m.(core.LeaseMark)
 	if !ok || !isLease {
-		refuse(c, r, wire.ExitRefused, "refused: not a member")
+		refuse(c, r, core.Refuse(core.ClassRefused, "not a member"))
 		return
 	}
 	l := d.exe.State().Leases[lm.ID]
 	if l == nil {
-		refuse(c, r, wire.ExitRefused, "gone: "+string(lm.ID))
+		refuse(c, r, core.Refuse(core.ClassGone, "%s", lm.ID))
 		return
 	}
 	type added struct {
@@ -679,7 +595,7 @@ func (d *Daemon) hello(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 		}
 	}
 	b, _ := json.Marshal(out)
-	c.Write(wire.Reply{ID: r.ID, Code: wire.ExitOK, Lease: string(l.ID), Body: b})
+	c.Write(wire.Reply{ID: r.ID, Lease: string(l.ID), Body: b})
 }
 
 func (d *Daemon) stateOf(id core.LeaseID) string {
@@ -726,19 +642,19 @@ func (d *Daemon) need(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 		Params json.RawMessage `json:"params"`
 	}
 	if err := json.Unmarshal(r.Body, &b); err != nil || b.Name == "" || (b.Kind == "") == (b.Recipe == "") {
-		refuse(c, r, wire.ExitRefused, "refused: need takes {name, kind or recipe, params}")
+		refuse(c, r, core.Refuse(core.ClassRefused, "need takes {name, kind or recipe, params}"))
 		return
 	}
 	n := core.Need{Name: b.Name}
 	if b.Kind != "" {
 		if !slices.Contains(kinds, b.Kind) {
-			refuse(c, r, wire.ExitRefused, "refused: no kind "+b.Kind)
+			refuse(c, r, core.Refuse(core.ClassRefused, "no kind %s", b.Kind))
 			return
 		}
 		var params map[string]any
 		if len(b.Params) > 0 {
 			if err := json.Unmarshal(b.Params, &params); err != nil {
-				refuse(c, r, wire.ExitRefused, "refused: params: "+err.Error())
+				refuse(c, r, core.Refuse(core.ClassRefused, "params: %v", err))
 				return
 			}
 		}
@@ -748,7 +664,7 @@ func (d *Daemon) need(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 		params := map[string]string{}
 		if len(b.Params) > 0 {
 			if err := json.Unmarshal(b.Params, &params); err != nil {
-				refuse(c, r, wire.ExitRefused, "refused: a recipe need's params are strings")
+				refuse(c, r, core.Refuse(core.ClassRefused, "a recipe need's params are strings"))
 				return
 			}
 		}

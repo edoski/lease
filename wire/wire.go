@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"syscall"
+
+	"github.com/edoski/lease/core"
 )
 
 // Ops.
@@ -79,25 +81,12 @@ type Context struct {
 // LoginVars are the caller's variables every step gets, frozen at get (§5.2).
 var LoginVars = []string{"HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ"}
 
-// Exit codes (§4.1).
-const (
-	ExitOK          = 0
-	ExitRefused     = 2
-	ExitWaiting     = 3
-	ExitStartFailed = 4
-	ExitForeign     = 5
-	ExitMismatch    = 6
-	ExitUnavailable = 7
-	ExitRunFailed   = 125 // run and exec: the lease failed before the command
-)
-
 // Reply answers a request. A request may get more than one: an exec's open
 // is answered when its command starts and again with Exit when it ends.
 type Reply struct {
 	ID      uint64          `json:"id"`
-	Code    int             `json:"code"`
+	Refusal *core.Refusal   `json:"refusal,omitempty"` // the failure; the CLI prints its line (§4.2)
 	Lease   string          `json:"lease,omitempty"`
-	Line    string          `json:"line,omitempty"` // the error line after "lease: ", or a status
 	Exports [][2]string     `json:"exports,omitempty"`
 	Warn    []string        `json:"warn,omitempty"`
 	Ready   string          `json:"ready,omitempty"` // how the lease became ready

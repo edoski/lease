@@ -137,3 +137,24 @@ func OwnerFrom(from []string, lookup func(string) (string, bool)) string {
 	}
 	return ""
 }
+
+// NoOwner is the cause of a refusal for want of an owner: the variables
+// [owner] from reads, none of whose templates is complete.
+func (c *Config) NoOwner() string {
+	var vars []string
+	for _, t := range c.Owner.From {
+		os.Expand(t, func(k string) string {
+			if !slices.Contains(vars, k) {
+				vars = append(vars, k)
+			}
+			return ""
+		})
+	}
+	switch len(vars) {
+	case 0:
+		return "no owner ([owner] from is empty)"
+	case 1:
+		return "no owner (" + vars[0] + " is unset)"
+	}
+	return "no owner (" + strings.Join(vars[:len(vars)-1], ", ") + " and " + vars[len(vars)-1] + " are unset)"
+}

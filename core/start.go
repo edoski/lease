@@ -42,7 +42,7 @@ func (r *red) next(l *Lease) {
 		case Port:
 			p, ok := r.claim(Claim{Lease: l.ID})
 			if !ok {
-				r.fail(l, i, Cause{"foreign", "no free port in the band"}, nil)
+				r.fail(l, i, Cause{KindForeign, "no free port in the band"}, nil)
 				return
 			}
 			l.Runs[i] = PortClaimed{Port: p}
@@ -78,7 +78,7 @@ func (r *red) claim(c Claim) (uint16, bool) {
 func (r *red) startStep(l *Lease, i int, rerun bool) {
 	step, err := expandStep(r.s, l, l.Plan.Steps[i])
 	if err != nil {
-		r.fail(l, i, Cause{"job", err.Error()}, nil)
+		r.fail(l, i, Cause{KindJob, err.Error()}, nil)
 		return
 	}
 	_, notYet := l.Runs[i].(NotYet)
@@ -157,18 +157,30 @@ func (r *red) lowered(l *Lease, in Lowered) {
 		return
 	}
 	if in.Err != nil {
-		r.fail(l, in.Index, *in.Err, nil)
+		c := Cause{Kind: KindNeed, Line: in.Err.Cause}
+		switch in.Err.Class {
+		case ClassMismatch:
+			c.Kind = KindMismatch
+		case ClassUnsatisfiable:
+			c.Kind = KindUnsatisfiable
+		case ClassStartFailed:
+		default:
+			c.Line = string(in.Err.Class) + ": " + in.Err.Cause
+		}
+		rf := stepRefusal(l.ID, l.Plan.Steps[in.Index].StepName(), c)
+		rf.Next = in.Err.Next
+		r.failWith(l, in.Index, c, nil, rf)
 		return
 	}
 	name := l.Name + "." + l.Plan.Steps[in.Index].StepName()
 	c := r.byName(l.Owner, name)
 	if c == nil {
 		if c = r.create(0, l.Owner, name, in.Ident, in.Plan, in.Asked, in.Key); c == nil {
-			r.fail(l, in.Index, Cause{"need", "refused: " + name}, nil)
+			r.fail(l, in.Index, Cause{KindNeed, "refused: " + name}, nil)
 			return
 		}
 	} else if c.Ident != in.Ident {
-		r.fail(l, in.Index, Cause{"need", fmt.Sprintf("conflict: %s was made with %q", c.ID, c.Ident)}, nil)
+		r.fail(l, in.Index, Cause{KindNeed, fmt.Sprintf("conflict: %s was made with %q", c.ID, c.Ident)}, nil)
 		return
 	}
 	l.Runs[in.Index] = NeedHeld{ID: c.ID}
@@ -235,7 +247,7 @@ func (r *red) afterInFlight(l *Lease, st Shedding) {
 }
 
 func (r *red) startFailed(l *Lease, in StartFailed) {
-	if in.Cause.Kind == StopFailed { // guard:L1
+	if in.Cause.Kind == KindStopFailed { // guard:L1
 		mayRun(l, in.Index) // the kill of what it left failed
 	}
 	switch st := l.State.(type) {
@@ -258,19 +270,13 @@ func (r *red) startFailed(l *Lease, in StartFailed) {
 
 // fail enters Failed, answers the waiters and starts the cleanup.
 func (r *red) fail(l *Lease, i int, c Cause, tail []string) {
+	r.failWith(l, i, c, tail, stepRefusal(l.ID, l.Plan.Steps[i].StepName(), c))
+}
+
+// failWith is fail, answering the waiters with rf.
+func (r *red) failWith(l *Lease, i int, c Cause, tail []string, rf *Refusal) {
 	r.set(l, Failed{Step: l.Plan.Steps[i].StepName(), Cause: c, Tail: tail})
-	code := StartFail
-	switch c.Kind {
-	case "foreign":
-		code = ForeignCode
-	case "mismatch":
-		code = Mismatch
-	}
-	line := fmt.Sprintf("%s: %s: %s %s", l.ID, c.Kind, l.Plan.Steps[i].StepName(), c.Line)
-	if c.Kind == StopFailed {
-		line = StopFailedLine(l.ID, l.Plan.Steps[i].StepName(), c)
-	}
-	r.answerWaits(l, code, line)
+	r.answerWaits(l, rf)
 	r.failDependents(l)
 	r.cleanup(l)
 }
@@ -293,7 +299,8 @@ func highestUp(l *Lease) int {
 	return -1
 }
 
-func (r *red) answerWaits(l *Lease, code Code, line string) {
+// answerWaits answers every request waiting on l with rf.
+func (r *red) answerWaits(l *Lease, rf *Refusal) {
 	ws := r.s.Waits[l.ID]
 	delete(r.s.Waits, l.ID)
 	for _, w := range ws {
@@ -303,7 +310,7 @@ func (r *red) answerWaits(l *Lease, code Code, line string) {
 			delete(r.s.CallWaits, w.Call)
 		}
 		if req != 0 {
-			r.reply(Reply{Req: req, Lease: l.ID, Code: code, Line: line})
+			r.reply(Reply{Req: req, Lease: l.ID, Refusal: rf})
 		}
 	}
 }
@@ -312,7 +319,7 @@ func (r *red) failDependents(l *Lease) {
 	for _, d := range sortedLeases(r.s) {
 		if st, ok := d.State.(Starting); ok && st.Next < len(d.Runs) {
 			if h, ok := d.Runs[st.Next].(NeedHeld); ok && h.ID == l.ID {
-				r.fail(d, st.Next, Cause{"need", fmt.Sprintf("%s failed", l.ID)}, nil)
+				r.fail(d, st.Next, Cause{KindNeed, fmt.Sprintf("%s failed", l.ID)}, nil)
 			}
 		}
 	}
@@ -358,21 +365,26 @@ func (r *red) firstNotUp(l *Lease) int {
 }
 
 func (r *red) notMine(l *Lease, lst Listener) {
-	line := fmt.Sprintf("port %d answers from outside %s", lst.Port, l.ID)
+	c := Cause{KindForeign, fmt.Sprintf("port %d answers from outside %s", lst.Port, l.ID)}
+	next := ""
 	if !lst.Found {
-		line = fmt.Sprintf("nothing listens on port %d", lst.Port)
+		c.Line = fmt.Sprintf("nothing listens on port %d", lst.Port)
+		next = "rerun the same command, which restarts what stopped serving"
 	}
 	switch st := l.State.(type) {
 	case Starting:
 		if st.Next == len(l.Plan.Steps) {
-			r.fail(l, len(l.Plan.Steps)-1, Cause{"foreign", line}, nil)
+			last := len(l.Plan.Steps) - 1
+			rf := stepRefusal(l.ID, l.Plan.Steps[last].StepName(), c)
+			rf.Port, rf.Next = lst.Port, next
+			r.failWith(l, last, c, nil, rf)
 		}
 	case Ready:
 		// A launcher's leaves serve what the check found broken, and no
 		// exit names them.
 		staleLaunchers(l)
-		r.set(l, Degraded{Cause: Cause{"foreign", line}})
-		r.answerWaits(l, ForeignCode, "foreign: "+line)
+		r.set(l, Degraded{Cause: c})
+		r.answerWaits(l, &Refusal{Class: ClassForeign, Cause: c.Line, Next: next, Lease: l.ID, Port: lst.Port})
 	default:
 	}
 }
@@ -425,9 +437,9 @@ func (r *red) served(l *Lease) {
 			x := expander{s: r.s, l: l}
 			r.emit(l, StartExec{Call: c.ID, ID: l.ID, Key: l.Key, Mark: mark, Env: stepEnv(r.s, l, Proc{Name: mark.Step, Env: x.env(l.Plan.Env)})})
 		case w.Req != 0 && err != nil:
-			r.reply(Reply{Req: w.Req, Lease: l.ID, Code: StartFail, Line: err.Error()})
+			r.refuse(w.Req, l.ID, ClassStartFailed, "%v", err)
 		case w.Req != 0:
-			rep := Reply{Req: w.Req, Lease: l.ID, Code: OK, Exports: exports, Warn: objectWarns(r.s, l, 0)}
+			rep := Reply{Req: w.Req, Lease: l.ID, Exports: exports, Warn: objectWarns(r.s, l, 0)}
 			if w.Warn != "" {
 				rep.Warn = append([]string{w.Warn}, rep.Warn...)
 			}
@@ -542,9 +554,9 @@ func runsProcesses(st Step) bool {
 func (r *red) degrade(l *Lease, in Exited) {
 	r.touch(l)
 	if _, ok := l.State.(Ready); ok {
-		kind := "exit"
+		kind := KindExit
 		if in.Exit.OOM {
-			kind = "oom"
+			kind = KindOOM
 		}
 		r.set(l, Degraded{Step: in.Step, Cause: Cause{kind, fmt.Sprintf("exit %d", in.Exit.Code)}})
 	}

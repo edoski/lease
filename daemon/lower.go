@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/kinds/container"
 	"github.com/edoski/lease/kinds/pg"
 	"github.com/edoski/lease/wire"
 )
@@ -32,21 +31,20 @@ type planned struct {
 	plan        core.FrozenPlan
 	asked       map[string]string
 	inputs      map[string]core.Hash
-	code        int // the exit code of a refusal; 0 is 2
 }
 
 var kinds = []string{"pg", "container"}
 
 // planFor freezes the caller's recipe, or lowers a kind (§5.1, §5.2).
-func (d *Daemon) planFor(r *wire.Request, name string, params map[string]string) (planned, error) {
+func (d *Daemon) planFor(r *wire.Request, name string, params map[string]string) (planned, *core.Refusal) {
 	ctx := r.Ctx
 	if ctx == nil {
 		ctx = &wire.Context{}
 	}
 	if len(ctx.Bytes) > 0 {
-		f, blob, err := d.recipeFile(ctx.Bytes)
-		if err != nil {
-			return planned{}, err
+		f, blob, rf := d.recipeFile(ctx.Bytes)
+		if rf != nil {
+			return planned{}, rf
 		}
 		if _, ok := f.Recipes[r.Target]; ok {
 			return d.freeze(f, blob, ctx, r.Target, name, params, r.Args)
@@ -54,24 +52,24 @@ func (d *Daemon) planFor(r *wire.Request, name string, params map[string]string)
 	}
 	if slices.Contains(kinds, r.Target) {
 		if len(r.Args) > 0 {
-			return planned{}, fmt.Errorf("refused: bad params: %s passes no flags", r.Target)
+			return planned{}, core.Refuse(core.ClassRefused, "bad params: %s passes no flags", r.Target)
 		}
 		if name == "" {
 			name = r.Target
 		}
-		pl, err := d.lowerKind(r.Target, stringParams(params), core.AbsPath(ctx.Checkout), "", ctx.PATH, maxOf(r.Max))
+		pl, rf := d.lowerKind(r.Target, stringParams(params), core.AbsPath(ctx.Checkout), "", ctx.PATH, maxOf(r.Max))
 		pl.name = name
 		pl.plan.Login = loginOf(ctx.Login)
-		return pl, err
+		return pl, rf
 	}
 	if ctx.File == "" {
 		where := ctx.Cwd
 		if ctx.Checkout != "" {
 			where = ctx.Checkout
 		}
-		return planned{}, fmt.Errorf("no-recipe: %s has no lease.toml at this commit; next: lease get pg major=17, or the repo's own tooling", where)
+		return planned{}, &core.Refusal{Class: core.ClassNoRecipe, Cause: where + " has no lease.toml at this commit", Next: "lease get pg major=17, or the repo's own tooling"}
 	}
-	return planned{}, fmt.Errorf("no-recipe: %s has no recipe %s; next: lease ls, or a recipe of that file", ctx.File, r.Target)
+	return planned{}, &core.Refusal{Class: core.ClassNoRecipe, Cause: ctx.File + " has no recipe " + r.Target, Next: "lease ls, or a recipe of that file"}
 }
 
 func maxOf(m float64) time.Duration {
@@ -92,7 +90,7 @@ func stringParams(p map[string]string) map[string]any {
 var recipeMu sync.Mutex
 
 // recipeFile parses a lease.toml, cached by its content.
-func (d *Daemon) recipeFile(b []byte) (*core.RecipeFile, core.Hash, error) {
+func (d *Daemon) recipeFile(b []byte) (*core.RecipeFile, core.Hash, *core.Refusal) {
 	sum := sha256.Sum256(b)
 	blob := core.Hash(hex.EncodeToString(sum[:]))
 	recipeMu.Lock()
@@ -102,22 +100,19 @@ func (d *Daemon) recipeFile(b []byte) (*core.RecipeFile, core.Hash, error) {
 	}
 	f, err := core.ParseRecipes(b)
 	if err != nil {
-		if errors.Is(err, core.ErrContract) {
-			return nil, "", fmt.Errorf("contract: %v; next: upgrade lease", err)
-		}
-		return nil, "", fmt.Errorf("refused: lease.toml: %v", err)
+		return nil, "", refusalOf(err, "lease.toml: ")
 	}
 	d.recipes[blob] = f
 	return f, blob, nil
 }
 
 // freeze turns a recipe and a request into the lease's plan (§5.2).
-func (d *Daemon) freeze(f *core.RecipeFile, blob core.Hash, ctx *wire.Context, recipe, name string, params map[string]string, args []string) (planned, error) {
+func (d *Daemon) freeze(f *core.RecipeFile, blob core.Hash, ctx *wire.Context, recipe, name string, params map[string]string, args []string) (planned, *core.Refusal) {
 	res := map[string]core.AbsPath{}
 	for _, prog := range f.Programs(recipe) {
 		p, err := look(prog, ctx.PATH, ctx.Cwd)
 		if err != nil {
-			return planned{}, fmt.Errorf("toolchain: %s is not on your PATH; next: install it, or fix PATH", prog)
+			return planned{}, &core.Refusal{Class: core.ClassToolchain, Cause: prog + " is not on your PATH", Next: "install it, or fix PATH"}
 		}
 		res[prog] = p
 	}
@@ -127,18 +122,26 @@ func (d *Daemon) freeze(f *core.RecipeFile, blob core.Hash, ctx *wire.Context, r
 		Source: core.PlanSource{Path: core.AbsPath(ctx.File), Blob: blob, Checkout: core.AbsPath(ctx.Checkout), Head: ctx.Head},
 	})
 	if err != nil {
-		line := err.Error()
-		if !strings.Contains(line, ":") || strings.HasPrefix(line, "step ") || strings.HasPrefix(line, "export ") || strings.HasPrefix(line, "env ") {
-			line = "refused: " + line
-		}
-		return planned{}, errors.New(line)
+		return planned{}, refusalOf(err, "")
 	}
 	if name == "" {
 		name = recipe
 	}
 	pl := planned{name: name, ident: ident, plan: plan}
-	pl.inputs, err = d.jobInputs(plan)
-	return pl, err
+	if pl.inputs, err = d.jobInputs(plan); err != nil {
+		return planned{}, core.Refuse(core.ClassRefused, "%v", err)
+	}
+	return pl, nil
+}
+
+// refusalOf is err as the refusal it is, or a refusal of class refused whose
+// cause is err's text after prefix.
+func refusalOf(err error, prefix string) *core.Refusal {
+	var rf *core.Refusal
+	if errors.As(err, &rf) {
+		return rf
+	}
+	return core.Refuse(core.ClassRefused, "%s%v", prefix, err)
 }
 
 // jobInputs is each job's inputs hash now, from the stat cache.
@@ -166,10 +169,10 @@ func (d *Daemon) inputsOf(l *core.Lease) map[string]core.Hash {
 }
 
 // lowerKind lowers a pg or container request.
-func (d *Daemon) lowerKind(kind string, params map[string]any, checkout core.AbsPath, family, pathEnv string, max time.Duration) (planned, error) {
+func (d *Daemon) lowerKind(kind string, params map[string]any, checkout core.AbsPath, family, pathEnv string, max time.Duration) (planned, *core.Refusal) {
 	switch kind {
 	case "pg":
-		lw, err := pg.Lower(params, pg.Machine{
+		lw, rf := pg.Lower(params, pg.Machine{
 			Root: d.root, SocketLimit: d.p.Layout().SocketLimit, PATH: pathEnv, Checkout: checkout, Family: family,
 			Toolchains: d.toolchains(),
 			Look:       func(name string) (core.AbsPath, error) { return look(name, pathEnv, string(checkout)) },
@@ -181,49 +184,24 @@ func (d *Daemon) lowerKind(kind string, params map[string]any, checkout core.Abs
 				return d.inputs.hash(string(checkout), gs)
 			},
 		})
-		if err != nil {
-			var u *pg.Unsatisfiable
-			if errors.As(err, &u) {
-				return planned{code: wire.ExitMismatch}, err
-			}
-			return planned{}, prefixed(err)
+		if rf != nil {
+			return planned{}, rf
 		}
 		return planned{ident: lw.Ident, plan: lw.Plan, asked: lw.Asked}, nil
 	case "container":
 		if d.ctr == nil {
-			return planned{code: wire.ExitMismatch}, errors.New("unsatisfiable: no container engine on this machine; next: lease setup container")
+			return planned{}, &core.Refusal{Class: core.ClassUnsatisfiable, Cause: "no container engine on this machine", Next: "lease setup container"}
 		}
-		raw, err := json.Marshal(params)
-		if err != nil {
-			return planned{}, err
-		}
+		raw, _ := json.Marshal(params) // decoded from JSON or k=v words: it cannot fail
 		ctx, cancel := context.WithTimeout(context.Background(), max)
 		defer cancel()
-		lw, err := d.ctr.Lower(ctx, raw, checkout)
-		if err != nil {
-			c := container.CauseOf(err, "need")
-			code := wire.ExitRefused
-			if c.Kind == "mismatch" || strings.HasPrefix(c.Line, "unsatisfiable") {
-				code = wire.ExitMismatch
-			}
-			return planned{code: code}, errors.New(c.Line)
+		lw, rf := d.ctr.Lower(ctx, raw, checkout)
+		if rf != nil {
+			return planned{}, rf
 		}
 		return planned{ident: lw.Ident, plan: lw.Plan, asked: lw.Asked}, nil
 	}
-	return planned{}, fmt.Errorf("no-recipe: no kind %s", kind)
-}
-
-func prefixed(err error) error {
-	s := err.Error()
-	for _, p := range []string{"refused:", "unsatisfiable:", "socket path:", "toolchain:", "bad params:"} {
-		if strings.HasPrefix(s, p) {
-			if p == "bad params:" || p == "socket path:" {
-				return errors.New("refused: " + s)
-			}
-			return err
-		}
-	}
-	return errors.New("refused: " + s)
+	return planned{}, core.Refuse(core.ClassNoRecipe, "no kind %s", kind)
 }
 
 // toolchains probes [pg.bin] once per daemon (docs/postgres.md).
@@ -252,8 +230,8 @@ func (d *Daemon) toolchains() map[string]pg.Toolchain {
 // plan (§5.1).
 func (d *Daemon) lower(e core.Lower) core.Input {
 	out := core.Lowered{ID: e.ID, Index: e.Index, Added: e.Added, Req: e.Req, Key: newKey(d.root)}
-	failed := func(kind string, err error) core.Input {
-		out.Err = &core.Cause{Kind: kind, Line: err.Error()}
+	failed := func(rf *core.Refusal) core.Input {
+		out.Err = rf
 		return out
 	}
 	recipe := ""
@@ -264,43 +242,39 @@ func (d *Daemon) lower(e core.Lower) core.Input {
 	case core.NeedRecipe:
 		b, err := os.ReadFile(string(e.Source.Path))
 		if err != nil {
-			return failed("checkout-gone", fmt.Errorf("%s is gone since the lease started", e.Source.Path))
+			return failed(core.Refuse(core.ClassStartFailed, "%s is gone since the lease started", e.Source.Path))
 		}
-		f, blob, err := d.recipeFile(b)
-		if err != nil || blob != e.Source.Blob {
-			return failed("need", fmt.Errorf("%s changed since the lease started; next: lease rm %s, then get it again", e.Source.Path, e.ID))
+		f, blob, rf := d.recipeFile(b)
+		if rf != nil || blob != e.Source.Blob {
+			return failed(&core.Refusal{Class: core.ClassStartFailed, Cause: fmt.Sprintf("%s changed since the lease started", e.Source.Path), Next: fmt.Sprintf("lease rm %s, then get it again", e.ID)})
 		}
 		home, _ := os.UserHomeDir()
 		ctx := &wire.Context{Cwd: string(e.Source.Checkout), Checkout: string(e.Source.Checkout), Head: e.Source.Head,
 			File: string(e.Source.Path), PATH: e.PATH, Home: home, Login: loginMap(e.Login)}
-		pl, err := d.freeze(f, blob, ctx, t.Recipe, e.Name, t.Params, nil)
-		if err != nil {
-			return failed("need", err)
+		pl, rf := d.freeze(f, blob, ctx, t.Recipe, e.Name, t.Params, nil)
+		if rf != nil {
+			return failed(rf)
 		}
 		out.Plan, out.Ident = pl.plan, pl.ident
 		return out
 	case core.NeedKind:
 		var params map[string]any
 		if err := json.Unmarshal(t.Params, &params); err != nil {
-			return failed("need", err)
+			return failed(core.Refuse(core.ClassRefused, "params: %v", err))
 		}
 		family := ""
 		if e.Source.Checkout != "" {
 			family = repoID(string(e.Source.Checkout)) + "#" + recipe + "." + e.Need.Name
 		}
-		pl, err := d.lowerKind(t.Kind, params, e.Source.Checkout, family, e.PATH, 10*time.Minute)
-		if err != nil {
-			kind := "need"
-			if pl.code == wire.ExitMismatch {
-				kind = "mismatch"
-			}
-			return failed(kind, err)
+		pl, rf := d.lowerKind(t.Kind, params, e.Source.Checkout, family, e.PATH, 10*time.Minute)
+		if rf != nil {
+			return failed(rf)
 		}
 		out.Plan, out.Ident, out.Asked = pl.plan, pl.ident, pl.asked
 		out.Plan.Login = e.Login
 		return out
 	}
-	return failed("need", errors.New("unknown need"))
+	return failed(core.Refuse(core.ClassStartFailed, "unknown need"))
 }
 
 // loginOf is the caller's login variables in the order steps get them.

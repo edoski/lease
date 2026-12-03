@@ -63,10 +63,10 @@ exit 2
 
 ## no owner, the default [owner] from
 $ lease get dev
-lease: refused: no owner (LEASE_OWNER and T3CODE_THREAD_ID are unset); next: lease run dev -- <cmd>
+lease: refused: no owner (LEASE_OWNER is unset); next: lease run dev -- <cmd>
 exit 2
 $ lease stop dev
-lease: refused: no owner (LEASE_OWNER and T3CODE_THREAD_ID are unset)
+lease: refused: no owner (LEASE_OWNER is unset)
 exit 2
 
 ## a config the CLI cannot read
@@ -91,7 +91,7 @@ lease: gone: no lease nosuch; next: lease ls
 exit 2
 $ lease exec nosuch -- /bin/echo
 lease: gone: no lease nosuch; next: lease ls
-exit 2
+exit 125
 
 ## --for with no owner source
 $ lease get --for parent dev
@@ -110,7 +110,7 @@ exit 2
 
 ## contract
 $ lease get dev
-lease: contract: contract: lease.toml says lease = 2, this lease reads 1; next: upgrade lease
+lease: contract: lease.toml says lease = 2, this lease reads 1; next: upgrade lease
 exit 2
 
 ## lease.toml unreadable
@@ -130,13 +130,13 @@ exit 2
 
 ## freeze refusals
 $ lease get dev frob=1
-lease: bad params: dev takes no frob
+lease: refused: bad params: dev takes no frob
 exit 2
 $ lease get dev --flag
-lease: bad params: dev passes no flags
+lease: refused: bad params: dev passes no flags
 exit 2
 $ lease get dir
-lease: bad dir "../x": a name inside the lease folder
+lease: refused: bad dir "../x": a name inside the lease folder
 exit 2
 $ lease get tpl
 lease: refused: step web: ${frob} names nothing this recipe declares
@@ -176,10 +176,10 @@ exit 6
 
 ## container refusals
 $ lease get container image=nope
-lease: image nope for linux/arm64: nope: not found
-exit 2
+lease: unsatisfiable: image nope for linux/arm64: nope: not found
+exit 6
 $ lease get container frob=1
-lease: container takes no frob
+lease: refused: bad params: container takes no frob
 exit 2
 
 ## a job fails
@@ -206,7 +206,7 @@ exit 4
 
 ## a container has other resources
 $ lease get dev
-lease: dev-k0001: mismatch: web k2345-web has 2 CPUs, 4 asked; next: ask for what the machine resolves
+lease: mismatch: dev-k0001: web k2345-web has 2 CPUs, 4 asked; next: ask for what the machine resolves
 exit 6
 
 ## a restart cannot stop the leftovers
@@ -216,12 +216,12 @@ exit 4
 
 ## foreign at start
 $ lease get dev
-lease: dev-k0001: foreign: web port 21999 answers from outside dev-k0001; next: lease why 21999
+lease: foreign: dev-k0001: web port 21999 answers from outside dev-k0001; next: lease why 21999
 exit 5
 
 ## nothing listens at start
 $ lease get dev
-lease: dev-k0001: foreign: web nothing listens on port 21999; next: rerun the same command, which restarts what stopped serving
+lease: foreign: dev-k0001: web nothing listens on port 21999; next: rerun the same command, which restarts what stopped serving
 exit 5
 
 ## foreign once ready
@@ -231,7 +231,7 @@ $ lease get dev
 lease: foreign: port 21999 answers from outside dev-k0001; next: lease why 21999
 exit 5
 $ lease get dev
-lease: dev-k0001: foreign: web nothing listens on port 21999; next: rerun the same command, which restarts what stopped serving
+lease: foreign: dev-k0001: web nothing listens on port 21999; next: rerun the same command, which restarts what stopped serving
 exit 5
 
 ## conflict
@@ -323,7 +323,7 @@ exit 0
 
 ## a need is unsatisfiable
 $ lease get dev
-lease: dev-k0001: mismatch: db unsatisfiable: pg major=16: this machine's packages give 17; next: lease get pg major=17
+lease: unsatisfiable: dev-k0001: db pg major=16: this machine's packages give 17; next: lease get pg major=17
 exit 6
 
 ## a need fails
@@ -333,10 +333,10 @@ exit 4
 
 ## a need's recipe changed or is gone
 $ lease get app
-lease: app-k0001: need: base $TMP/co/lease.toml changed since the lease started; next: lease rm app-k0001, then get it again
+lease: start-failed: app-k0001: need: base $TMP/co/lease.toml changed since the lease started; next: lease rm app-k0001, then get it again
 exit 4
 $ lease get app name=app2
-lease: start-failed: app2-k0002: checkout-gone: base $TMP/co/lease.toml is gone since the lease started; next: lease logs app2-k0002 base
+lease: start-failed: app2-k0002: need: base $TMP/co/lease.toml is gone since the lease started; next: lease logs app2-k0002 base
 exit 4
 $ lease get dev
 exit 0
@@ -390,14 +390,14 @@ $ lease api need {"name":"db","kind":"pg","params":{"major":"16"}}
 lease: unsatisfiable: pg major=16: this machine's packages give 17; next: lease get pg major=17
 exit 6
 $ lease api need {"name":"db","kind":"pg","params":{"frob":"1"}}
-lease: start-failed: refused: bad params: pg takes no frob; next: lease logs dev-k0001
-exit 4
+lease: refused: bad params: pg takes no frob
+exit 2
 $ lease api need {"name":"db","kind":"container","params":{"image":"redis"}}
 lease: unsatisfiable: no container engine on this machine; next: lease setup container
 exit 6
 $ lease api need {"name":"db","recipe":"frob"}
-lease: start-failed: no-recipe: frob; next: lease logs dev-k0001
-exit 4
+lease: no-recipe: frob
+exit 2
 $ lease api need {"name":"db","recipe":"dev","params":{"flavour":1}}
 lease: refused: a recipe need's params are strings
 exit 2

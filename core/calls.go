@@ -16,7 +16,7 @@ func (r *red) open(in Open) {
 			if c.Exec == "" && in.Call.Exec != "" {
 				l := s.Leases[in.Call.Exec]
 				if l == nil || isDeleting(l) {
-					r.refuse(in.Req, in.Call.Exec, Refused, "gone: %s", in.Call.Exec)
+					r.refuse(in.Req, in.Call.Exec, ClassGone, "%s", in.Call.Exec)
 					return
 				}
 				c.Exec = in.Call.Exec
@@ -43,7 +43,7 @@ func (r *red) open(in Open) {
 			for _, q := range c.Ports {
 				delete(s.Ports, q)
 			}
-			r.refuse(in.Req, "", Refused, "refused: no free port in the band")
+			r.refuse(in.Req, "", ClassRefused, "no free port in the band")
 			return
 		}
 		c.Ports = append(c.Ports, p)
@@ -62,7 +62,7 @@ func (r *red) open(in Open) {
 	if l == nil || isDeleting(l) {
 		r.calls = append(r.calls, JournalCall{Call: c.Clone()})
 		r.end(c.ID)
-		r.refuse(in.Req, c.Exec, Refused, "gone: %s", c.Exec)
+		r.refuse(in.Req, c.Exec, ClassGone, "%s", c.Exec)
 		return
 	}
 	r.holdByCall(l, c.ID)
@@ -161,7 +161,7 @@ func (r *red) admit() {
 		}
 		req := s.CallWaits[id]
 		delete(s.CallWaits, id)
-		r.reply(Reply{Req: req, Code: OK, Ports: c.Ports})
+		r.reply(Reply{Req: req, Ports: c.Ports})
 	}
 }
 

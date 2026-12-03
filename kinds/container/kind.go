@@ -38,21 +38,26 @@ type Kind struct {
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
-// Error is a refusal at Lower or a failed start, with its core cause and,
-// for a start, the object's last log lines.
+// Error is a failed start, with its core cause and the object's last log
+// lines.
 type Error struct {
 	Cause core.Cause
 	Tail  []string
 }
 
-func (e *Error) Error() string { return e.Cause.Kind + ": " + e.Cause.Line }
+func (e *Error) Error() string { return string(e.Cause.Kind) + ": " + e.Cause.Line }
 
-func refuse(kind, f string, a ...any) error {
+func refuse(kind core.CauseKind, f string, a ...any) error {
 	return &Error{Cause: core.Cause{Kind: kind, Line: fmt.Sprintf(f, a...)}}
 }
 
-// CauseOf maps an error from Lower or Start to the cause the core records.
-func CauseOf(err error, fallback string) core.Cause {
+// badParams refuses a need's params at Lower.
+func badParams(f string, a ...any) *core.Refusal {
+	return core.Refuse(core.ClassRefused, "bad params: "+f, a...)
+}
+
+// CauseOf maps an error from Start to the cause the core records.
+func CauseOf(err error, fallback core.CauseKind) core.Cause {
 	var e *Error
 	if errors.As(err, &e) {
 		return e.Cause
@@ -80,17 +85,19 @@ var params = []string{"image", "build", "platform", "cmd", "env", "ports", "data
 // Lower turns a need's params (canonical JSON) into the container lease's
 // plan: scratch, a data folder if asked, one band port per published port,
 // and the object. It pulls a named image once, with --platform, and freezes
-// its digest. checkout is where a build's relative context lives.
-func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Lowered, error) {
+// its digest. checkout is where a build's relative context lives. A request
+// it cannot plan is refused: bad params, or unsatisfiable when the engine
+// has no such image.
+func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Lowered, *core.Refusal) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var p map[string]any
 	if err := dec.Decode(&p); err != nil {
-		return Lowered{}, refuse("params", "container params: %v", err)
+		return Lowered{}, badParams("container params: %v", err)
 	}
 	for key := range p {
 		if !slices.Contains(params, key) {
-			return Lowered{}, refuse("params", "container takes no %s", key)
+			return Lowered{}, badParams("container takes no %s", key)
 		}
 	}
 	s := Spec{Platform: k.Platform}
@@ -100,7 +107,7 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 		s.Platform, _ = v.(string)
 	}
 	if !platform.MatchString(s.Platform) {
-		return Lowered{}, refuse("params", "platform %q: want linux/<arch>[/<variant>]", s.Platform)
+		return Lowered{}, badParams("platform %q: want linux/<arch>[/<variant>]", s.Platform)
 	}
 	resolved["platform"] = s.Platform
 
@@ -108,19 +115,19 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	build, hasBuild := p["build"].(map[string]any)
 	switch {
 	case hasImage == hasBuild:
-		return Lowered{}, refuse("params", "container needs exactly one of image and build")
+		return Lowered{}, badParams("container needs exactly one of image and build")
 	case hasImage:
 		pinned, err := k.Driver.Resolve(ctx, image, s.Platform)
 		if err != nil {
-			return Lowered{}, refuse("unsatisfiable", "image %s for %s: %v", image, s.Platform, err)
+			return Lowered{}, core.Refuse(core.ClassUnsatisfiable, "image %s for %s: %v", image, s.Platform, err)
 		}
 		s.Image = pinned
 		resolved["image"] = image
 		resolved["digest"] = pinned[strings.LastIndexByte(pinned, '@')+1:]
 	default:
-		b, err := buildOf(build, checkout)
-		if err != nil {
-			return Lowered{}, err
+		b, rf := buildOf(build, checkout)
+		if rf != nil {
+			return Lowered{}, rf
 		}
 		s.Build = b
 		resolved["build"] = b.Context
@@ -129,19 +136,19 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["cmd"]; ok {
 		cmd, ok := strs(v)
 		if !ok {
-			return Lowered{}, refuse("params", "cmd: want a list of strings")
+			return Lowered{}, badParams("cmd: want a list of strings")
 		}
 		s.Cmd = cmd
 	}
 	if v, ok := p["env"]; ok {
 		m, ok := v.(map[string]any)
 		if !ok {
-			return Lowered{}, refuse("params", "env: want a table of strings")
+			return Lowered{}, badParams("env: want a table of strings")
 		}
 		for name, val := range m {
 			str, ok := val.(string)
 			if !ok || !envName.MatchString(name) {
-				return Lowered{}, refuse("params", "env %s: want a name and a string", name)
+				return Lowered{}, badParams("env %s: want a name and a string", name)
 			}
 			s.Env = append(s.Env, name+"="+str)
 		}
@@ -150,12 +157,12 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["ports"]; ok {
 		m, ok := v.(map[string]any)
 		if !ok {
-			return Lowered{}, refuse("params", "ports: want { <name> = <container port> }")
+			return Lowered{}, badParams("ports: want { <name> = <container port> }")
 		}
 		for name, val := range m {
 			n, err := whole(val)
 			if !portName.MatchString(name) || err != nil || n < 1 || n > 65535 {
-				return Lowered{}, refuse("params", "port %s: want a name and a port from 1 to 65535", name)
+				return Lowered{}, badParams("port %s: want a name and a port from 1 to 65535", name)
 			}
 			s.Ports = append(s.Ports, Port{Name: name, Host: "${port." + name + "}", Container: uint16(n)})
 		}
@@ -164,7 +171,7 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["data"]; ok {
 		path, ok := v.(string)
 		if !ok || !strings.HasPrefix(path, "/") {
-			return Lowered{}, refuse("params", "data: want an absolute path inside the container")
+			return Lowered{}, badParams("data: want an absolute path inside the container")
 		}
 		s.Data = &Mount{Host: "${dir.data}", Path: path}
 	}
@@ -173,7 +180,7 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["cpus"]; ok {
 		n, err := whole(v)
 		if err != nil || n < 1 {
-			return Lowered{}, refuse("params", "cpus: want a whole number of CPUs")
+			return Lowered{}, badParams("cpus: want a whole number of CPUs")
 		}
 		s.CPUs = int(n)
 	}
@@ -184,13 +191,13 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["memory"]; ok {
 		mem, _ = v.(string)
 		if mem == "" {
-			return Lowered{}, refuse("params", "memory: want a size such as 512M or 4G")
+			return Lowered{}, badParams("memory: want a size such as 512M or 4G")
 		}
 	}
 	if mem != "" {
 		mib, err := MiB(mem)
 		if err != nil {
-			return Lowered{}, refuse("params", "memory %q: %v", mem, err)
+			return Lowered{}, badParams("memory %q: %v", mem, err)
 		}
 		s.MemoryMiB = mib
 		resolved["memory"] = mem
@@ -200,21 +207,18 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["ready_within"]; ok {
 		n, err := whole(v)
 		if err != nil || n < 1 || n > 3600 {
-			return Lowered{}, refuse("params", "ready_within: want 1 to 3600 seconds")
+			return Lowered{}, badParams("ready_within: want 1 to 3600 seconds")
 		}
 		within = core.Seconds(n)
 	}
 	if v, ok := p["ready"]; ok {
 		s.Ready, _ = v.(string)
 		if _, _, err := probeOf(s); err != nil {
-			return Lowered{}, refuse("params", "ready: %v", err)
+			return Lowered{}, badParams("ready: %v", err)
 		}
 	}
 
-	spec, err := json.Marshal(s)
-	if err != nil {
-		return Lowered{}, err
-	}
+	spec, _ := json.Marshal(s) // strings, numbers and lists of them: it cannot fail
 	plan := core.FrozenPlan{Root: k.Root, Resolved: resolved, Steps: []core.Step{core.Dir{Name: "scratch", Class: core.Scratch}}}
 	if s.Data != nil {
 		plan.Steps = append(plan.Steps, core.Dir{Name: "data", Class: core.Data})
@@ -228,19 +232,19 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	return Lowered{Plan: plan, Ident: "container " + string(raw), Asked: core.AskedOf(p)}, nil
 }
 
-func buildOf(b map[string]any, checkout core.AbsPath) (*Build, error) {
+func buildOf(b map[string]any, checkout core.AbsPath) (*Build, *core.Refusal) {
 	for key := range b {
 		if key != "context" && key != "file" {
-			return nil, refuse("params", "build takes no %s", key)
+			return nil, badParams("build takes no %s", key)
 		}
 	}
 	ctxDir, _ := b["context"].(string)
 	if ctxDir == "" {
-		return nil, refuse("params", "build: want a context")
+		return nil, badParams("build: want a context")
 	}
 	if !filepath.IsAbs(ctxDir) {
 		if checkout == "" {
-			return nil, refuse("params", "build: context %s is relative and there is no checkout", ctxDir)
+			return nil, badParams("build: context %s is relative and there is no checkout", ctxDir)
 		}
 		ctxDir = filepath.Join(string(checkout), ctxDir)
 	}
@@ -364,10 +368,10 @@ func (k Kind) serve(ctx context.Context, key core.Key, m core.LeaseMark, s Spec,
 		return core.ObjectUp{}, err
 	}
 	if s.CPUs > 0 && o.CPUs != s.CPUs {
-		return core.ObjectUp{}, refuse("mismatch", "%s has %d CPUs, %d asked", o.Name, o.CPUs, s.CPUs)
+		return core.ObjectUp{}, refuse(core.KindMismatch, "%s has %d CPUs, %d asked", o.Name, o.CPUs, s.CPUs)
 	}
 	if s.MemoryMiB > 0 && o.MemoryB != s.MemoryMiB<<20 {
-		return core.ObjectUp{}, refuse("mismatch", "%s has %d bytes of memory, %d MiB asked", o.Name, o.MemoryB, s.MemoryMiB)
+		return core.ObjectUp{}, refuse(core.KindMismatch, "%s has %d bytes of memory, %d MiB asked", o.Name, o.MemoryB, s.MemoryMiB)
 	}
 	own := func(p Port) string { return netip.AddrPortFrom(o.IP, p.Container).String() }
 	loop := func(p Port) (string, error) {
@@ -412,7 +416,7 @@ func (k Kind) serve(ctx context.Context, key core.Key, m core.LeaseMark, s Spec,
 			up.Out["addr."+p.Name] = own(p)
 			up.Warn = fmt.Sprintf("%s serves on its container address %s (localhost publishing failed on this Mac)", m.ID, o.IP)
 		default:
-			return core.ObjectUp{}, refuse("probe", "%s: published port %s does not answer: %v", o.Name, addr, err)
+			return core.ObjectUp{}, refuse(core.KindProbe, "%s: published port %s does not answer: %v", o.Name, addr, err)
 		}
 	}
 	return up, nil
@@ -426,9 +430,9 @@ func (k Kind) running(ctx context.Context, key core.Key, m core.LeaseMark) (Obje
 	case err != nil:
 		return o, err
 	case !ok:
-		return o, refuse("exit", "%s is gone after its create", Name(key, m.Step))
+		return o, refuse(core.KindExit, "%s is gone after its create", Name(key, m.Step))
 	case !o.Running:
-		return o, refuse("exit", "%s exited after its create", Name(key, m.Step))
+		return o, refuse(core.KindExit, "%s exited after its create", Name(key, m.Step))
 	}
 	return o, nil
 }
@@ -457,7 +461,7 @@ func (k Kind) wait(ctx context.Context, key core.Key, m core.LeaseMark, addr, pa
 		}
 		select {
 		case <-ctx.Done():
-			return refuse("not-ready", "%s: %s does not answer: %v", Name(key, m.Step), addr, err)
+			return refuse(core.KindNotReady, "%s: %s does not answer: %v", Name(key, m.Step), addr, err)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}

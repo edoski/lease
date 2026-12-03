@@ -2,7 +2,6 @@ package core
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -101,12 +100,16 @@ type tomlStep struct {
 	StopSignal  string            `toml:"stop_signal"`
 }
 
-// ErrContract is a lease.toml this core cannot read: another major, or a key
-// it does not know.
-var ErrContract = errors.New("contract")
+// contract refuses a lease.toml this core cannot read: another major, or a
+// key it does not know.
+func contract(format string, a ...any) *Refusal {
+	rf := Refuse(ClassContract, format, a...)
+	rf.Next = "upgrade lease"
+	return rf
+}
 
 // ParseRecipes parses a lease.toml's bytes. Unknown keys and any major but
-// Contract are refused.
+// Contract are refused, as a *Refusal of class contract.
 func ParseRecipes(b []byte) (*RecipeFile, error) {
 	var f tomlFile
 	md, err := toml.Decode(string(b), &f)
@@ -114,16 +117,16 @@ func ParseRecipes(b []byte) (*RecipeFile, error) {
 		return nil, fmt.Errorf("lease.toml: %w", err)
 	}
 	if f.Lease == nil {
-		return nil, fmt.Errorf("%w: lease.toml has no `lease = %d`", ErrContract, Contract)
+		return nil, contract("lease.toml has no `lease = %d`", Contract)
 	}
 	if *f.Lease != Contract {
-		return nil, fmt.Errorf("%w: lease.toml says lease = %d, this lease reads %d", ErrContract, *f.Lease, Contract)
+		return nil, contract("lease.toml says lease = %d, this lease reads %d", *f.Lease, Contract)
 	}
 	for _, k := range md.Undecoded() {
 		// ports, needs and output are free-form tables, checked below
 		free := len(k) > 3 && k[0] == "recipe" && (k[2] == "ports" || k[2] == "needs" || k[2] == "step" && k[3] == "output")
 		if !free {
-			return nil, fmt.Errorf("%w: lease.toml key %s is unknown", ErrContract, k)
+			return nil, contract("lease.toml key %s is unknown", k)
 		}
 	}
 	out := &RecipeFile{Recipes: map[string]Recipe{}}
@@ -332,11 +335,12 @@ func (f *RecipeFile) Programs(name string) []string {
 }
 
 // Freeze turns a recipe and a request into the lease's immutable plan, and
-// the lease's identity. Every bound, name and template is checked here.
+// the lease's identity. Every bound, name and template is checked here. A
+// recipe the file lacks is a *Refusal of class no-recipe.
 func (f *RecipeFile) Freeze(in FreezeInput) (FrozenPlan, string, error) {
 	r, ok := f.Recipes[in.Name]
 	if !ok {
-		return FrozenPlan{}, "", fmt.Errorf("no-recipe: %s", in.Name)
+		return FrozenPlan{}, "", Refuse(ClassNoRecipe, "%s", in.Name)
 	}
 	fz := freezer{r: r, in: in, params: map[string]string{}}
 	return fz.freeze()

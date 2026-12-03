@@ -223,7 +223,7 @@ func TestObjectSpecOutputsAndWarn(t *testing.T) {
 		default:
 		}
 	}
-	if rep == nil || rep.Code != OK {
+	if rep == nil || rep.Refusal != nil {
 		t.Fatalf("reply %+v", rep)
 	}
 	want := []EnvVar{{"LEASE", "s3-k2345"}, {"addr.web", "192.168.64.5:8080"}, {"id", "lease-k2345-ctr"}}

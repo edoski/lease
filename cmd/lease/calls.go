@@ -120,7 +120,7 @@ func run(args []string) int {
 		}
 	}
 	if len(cmd) == 0 {
-		fail(wire.ExitRefused, "refused: bad params: no command; next: lease run <recipe> -- <cmd…>", nil)
+		refused("bad params: no command", "lease run <recipe> -- <cmd…>")
 	}
 	var targets, ports []string
 	params := map[string]string{}
@@ -145,14 +145,14 @@ func run(args []string) int {
 		case strings.HasPrefix(a, "-") && len(targets) > 0:
 			passed = append(passed, a)
 		case strings.HasPrefix(a, "-"):
-			fail(wire.ExitRefused, "refused: bad params: no flag "+a+" before the target", nil)
+			refused("bad params: no flag "+a+" before the target", "")
 		case strings.Contains(a, "=") && len(targets) > 0:
 			k, v, _ := strings.Cut(a, "=")
 			params[k] = v
 		case len(targets) == 0:
 			targets = strings.Split(a, ",")
 		default:
-			fail(wire.ExitRefused, "refused: bad params: unexpected word "+a, nil)
+			refused("bad params: unexpected word "+a, "")
 		}
 	}
 	c := newClient()
@@ -162,15 +162,14 @@ func run(args []string) int {
 	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Max: max, Admitted: admitted(c.root)}
 	reattach := func() error {
 		rep := c.do(open, nil, nil)
-		if rep.Code != wire.ExitOK {
-			return fmt.Errorf("%s", rep.Line)
+		if rep.Refusal != nil {
+			return rep.Refusal
 		}
 		return nil
 	}
 	rep := c.do(open, nil, nil)
-	if rep.Code != wire.ExitOK {
-		failLine(rep.Line, rep.Log)
-		return rep.Code
+	if rep.Refusal != nil {
+		return failed(rep)
 	}
 	load0 = rep.Load
 	env := os.Environ()
@@ -192,13 +191,10 @@ func run(args []string) int {
 	ctx := context()
 	for _, t := range targets {
 		g := c.do(&wire.Request{Op: wire.OpGet, Owner: owner, Target: t, Params: params, Args: passed, Max: max, Ctx: ctx, InCall: true}, nil, reattach)
-		if g.Code != wire.ExitOK {
-			failLine(g.Line, g.Log)
+		if g.Refusal != nil {
+			code := callFailed(g)
 			c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
-			if g.Code == wire.ExitWaiting {
-				return g.Code
-			}
-			return wire.ExitRunFailed
+			return code
 		}
 		for _, kv := range g.Exports {
 			set(kv[0], kv[1])
@@ -246,7 +242,7 @@ func reportEnd(end wire.Reply) {
 func runChild(argv []string, env []string, tmp string) int {
 	path, err := exec.LookPath(argv[0])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "lease: refused: %s: %v\n", argv[0], err)
+		printRefusal(core.Refuse(core.ClassRefused, "%s: %v", argv[0], err), nil)
 		return 127
 	}
 	cmd := exec.Command(path, argv[1:]...)
@@ -264,7 +260,7 @@ func runChild(argv []string, env []string, tmp string) int {
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(sigs)
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "lease: refused: %v\n", err)
+		printRefusal(core.Refuse(core.ClassRefused, "%v", err), nil)
 		return 126
 	}
 	if setpgid {
@@ -322,16 +318,16 @@ func execVerb(args []string) int {
 		}
 	}
 	if target == "" || len(cmd) == 0 {
-		fail(wire.ExitRefused, "refused: bad params; next: lease exec <lease> -- <cmd…>", nil)
+		refused("bad params", "lease exec <lease> -- <cmd…>")
 	}
 	exe := cmd[0]
 	if !filepath.IsAbs(exe) {
 		p, err := exec.LookPath(exe)
 		if err != nil {
-			fail(wire.ExitRefused, fmt.Sprintf("refused: %s is not on your PATH", exe), nil)
+			refused(exe+" is not on your PATH", "")
 		}
 		if exe, err = filepath.Abs(p); err != nil {
-			fail(wire.ExitRefused, "refused: "+err.Error(), nil)
+			refused(err.Error(), "")
 		}
 	}
 	argv := append([]string{exe}, cmd[1:]...)
@@ -347,9 +343,8 @@ func execVerb(args []string) int {
 	}()
 	for {
 		rep := c.do(open, stdio, nil)
-		if rep.Code != wire.ExitOK {
-			failLine(rep.Line, rep.Log)
-			return rep.Code
+		if rep.Refusal != nil {
+			return callFailed(rep)
 		}
 		if rep.Exit != nil {
 			end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)

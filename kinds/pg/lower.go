@@ -38,12 +38,6 @@ type Lowered struct {
 	Asked map[string]string
 }
 
-// Unsatisfiable: the packages cannot give what was asked. Line names what
-// they can give, Next the nearest request that works.
-type Unsatisfiable struct{ Field, Line, Next string }
-
-func (u *Unsatisfiable) Error() string { return "unsatisfiable: " + u.Line + "; next: " + u.Next }
-
 // Step names in a pg lease's plan.
 const (
 	StepTemplate = "template"
@@ -78,18 +72,20 @@ type run struct {
 
 // Lower turns a pg request into its plan (docs/design.md §5.1): Dir scratch,
 // Dir data, Dir sock, Port pg, the template's clone into data, and the
-// postmaster, stopped by INT, ready when pg_isready answers.
-func Lower(params map[string]any, m Machine) (Lowered, error) {
+// postmaster, stopped by INT, ready when pg_isready answers. A request it
+// cannot plan is refused: bad params, or unsatisfiable when the machine's
+// packages cannot give it, naming the nearest request that works.
+func Lower(params map[string]any, m Machine) (Lowered, *core.Refusal) {
 	p, err := parse(params)
 	if err != nil {
-		return Lowered{}, err
+		return Lowered{}, core.Refuse(core.ClassRefused, "%v", err)
 	}
-	tc, err := pick(p, m.Toolchains)
-	if err != nil {
-		return Lowered{}, err
+	tc, rf := pick(p, m.Toolchains)
+	if rf != nil {
+		return Lowered{}, rf
 	}
 	if n := len(m.Root) + 1 + 5 + 1 + len("sock") + 1 + socketTail; n > m.SocketLimit { // I11
-		return Lowered{}, fmt.Errorf("socket path: %s/<key>/sock plus %d bytes is %d, over %d", m.Root, socketTail, n, m.SocketLimit)
+		return Lowered{}, core.Refuse(core.ClassRefused, "socket path: %s/<key>/sock plus %d bytes is %d, over %d", m.Root, socketTail, n, m.SocketLimit)
 	}
 	sp := spec{
 		Major: tc.Major, Bin: tc.Bin, User: p.user, Password: p.password,
@@ -97,11 +93,11 @@ func Lower(params map[string]any, m Machine) (Lowered, error) {
 	}
 	if t := p.template; t != nil && len(t.run) > 0 {
 		if m.Checkout == "" {
-			return Lowered{}, fmt.Errorf("bad params: a pg template's run needs a checkout")
+			return Lowered{}, core.Refuse(core.ClassRefused, "bad params: a pg template's run needs a checkout")
 		}
 		exe, err := m.Look(t.run[0])
 		if err != nil {
-			return Lowered{}, fmt.Errorf("toolchain: template run %s: %w", t.run[0], err)
+			return Lowered{}, core.Refuse(core.ClassToolchain, "template run %s: %v", t.run[0], err)
 		}
 		r := &run{Argv: append([]string{string(exe)}, t.run[1:]...), Env: t.env, Cwd: m.Checkout, Glob: t.inputs}
 		if t.cwd != "" {
@@ -109,15 +105,12 @@ func Lower(params map[string]any, m Machine) (Lowered, error) {
 		}
 		if len(t.inputs) > 0 {
 			if r.Hash, err = m.Inputs(t.inputs); err != nil {
-				return Lowered{}, fmt.Errorf("template inputs: %w", err)
+				return Lowered{}, core.Refuse(core.ClassRefused, "template inputs: %v", err)
 			}
 		}
 		sp.Run = r
 	}
-	b, err := json.Marshal(sp)
-	if err != nil {
-		return Lowered{}, err
-	}
+	b, _ := json.Marshal(sp) // strings and lists of them: it cannot fail
 	key, family := keys(tc, sp, p.template, m.Family)
 
 	first := p.databases[0]
@@ -212,7 +205,7 @@ func keys(tc Toolchain, sp spec, t *template, recipe string) (core.Hash, string)
 
 // pick is the toolchain of the asked major with every asked extension, or
 // the refusal that names what the machine's packages give.
-func pick(p params, tcs map[string]Toolchain) (Toolchain, error) {
+func pick(p params, tcs map[string]Toolchain) (Toolchain, *core.Refusal) {
 	has := func(tc Toolchain) bool {
 		for _, e := range p.extensions {
 			if _, ok := tc.Ext[e]; !ok {
@@ -231,19 +224,16 @@ func pick(p params, tcs map[string]Toolchain) (Toolchain, error) {
 		}
 	}
 	sort.Slice(fit, func(i, j int) bool { return num(fit[i]) < num(fit[j]) })
-	with, field := "", "major"
+	with := ""
 	if len(p.extensions) > 0 {
 		with = " with " + strings.Join(p.extensions, ",")
-		if _, ok := tcs[p.major]; ok {
-			field = "extensions"
-		}
 	}
 	asked := "pg major=" + p.major
 	if len(p.extensions) > 0 {
 		asked += " extensions=" + strings.Join(p.extensions, ",")
 	}
 	if len(fit) == 0 {
-		return Toolchain{}, &Unsatisfiable{Field: field, Line: asked + ": this machine's packages give no major" + with, Next: "lease setup pg " + p.major}
+		return Toolchain{}, &core.Refusal{Class: core.ClassUnsatisfiable, Cause: asked + ": this machine's packages give no major" + with, Next: "lease setup pg " + p.major}
 	}
 	near := fit[0]
 	for _, m := range fit {
@@ -255,7 +245,7 @@ func pick(p params, tcs map[string]Toolchain) (Toolchain, error) {
 	if len(p.extensions) > 0 {
 		next += " extensions=" + strings.Join(p.extensions, ",")
 	}
-	return Toolchain{}, &Unsatisfiable{Field: field, Line: asked + ": this machine's packages give " + and(fit) + with, Next: next}
+	return Toolchain{}, &core.Refusal{Class: core.ClassUnsatisfiable, Cause: asked + ": this machine's packages give " + and(fit) + with, Next: next}
 }
 
 func num(s string) int { n, _ := strconv.Atoi(s); return n }

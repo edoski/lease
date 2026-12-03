@@ -47,7 +47,7 @@ func effectOf[T Effect](effs []Effect) (T, bool) {
 	return zero, false
 }
 
-var survived = &Cause{Kind: StopFailed, Line: "1 process survives KILL"}
+var survived = &Cause{Kind: KindStopFailed, Line: "1 process survives KILL"}
 
 // A shed whose stop fails leaves the step reading as one that may run and
 // the lease Degraded{stop-failed}. Nothing retries it on its own; an owner
@@ -59,14 +59,14 @@ func TestFailedStopDegradesAndWaitsForAnOutsideEvent(t *testing.T) {
 		t.Fatalf("lease stop issued %#v, want the proc's stop", stop)
 	}
 	Reduce(s, Stopped{ID: l.ID, Index: proc, Err: survived})
-	if d, ok := l.State.(Degraded); !ok || d.Cause.Kind != StopFailed || d.Step != "redis" {
+	if d, ok := l.State.(Degraded); !ok || d.Cause.Kind != KindStopFailed || d.Step != "redis" {
 		t.Fatalf("after the failed stop the lease is %#v, want Degraded{redis, stop-failed}", l.State)
 	}
 	if down, ok := l.Runs[proc].(ProcDown); !ok || down.Exit.ByLease || !needsStop(l, proc) {
 		t.Fatalf("the proc reads %#v; it may still run, so a stop must still name it", l.Runs[proc])
 	}
-	if line, stuck := Stuck(l); !stuck || line != "stop-failed: dev-k2345: redis 1 process survives KILL; next: lease rm dev-k2345" {
-		t.Fatalf("Stuck: %q, %v", line, stuck)
+	if rf := Stuck(l); rf == nil || rf.Error() != "stop-failed: dev-k2345: redis 1 process survives KILL; next: lease rm dev-k2345" {
+		t.Fatalf("Stuck: %+v", rf)
 	}
 	active := map[OwnerURI]Answer{owner: {Phase: Active, Known: true, Fresh: true}}
 	for s.asking { // the batches in flight read the owner active: wanted, so no retry
@@ -132,7 +132,7 @@ func TestFailedDeleteStaysAtItsStep(t *testing.T) {
 		t.Fatal("the retry is not recorded as in flight")
 	}
 	effs = Reduce(s, Rm{Req: 3, Caller: owner, ID: l.ID})
-	if _, ok := effectOf[DeleteStep](effs); !ok || replyTo(effs, 3) == nil || replyTo(effs, 3).Code != OK {
+	if _, ok := effectOf[DeleteStep](effs); !ok || replyTo(effs, 3) == nil || replyTo(effs, 3).Refusal != nil {
 		t.Fatal("the owner's rm did not retry the stuck delete")
 	}
 }

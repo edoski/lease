@@ -555,7 +555,7 @@ const t3Config = `[owner]
 from = ["$LEASE_OWNER", "t3:thread/$T3CODE_THREAD_ID"]
 `
 
-var survives = core.Cause{Kind: core.StopFailed, Line: "kill k2345/web: 1 processes survive SIGKILL"}
+var survives = core.Cause{Kind: core.KindStopFailed, Line: "kill k2345/web: 1 processes survive SIGKILL"}
 
 var lineCases = []lineCase{
 	// ---------- the CLI's own ----------
@@ -613,17 +613,17 @@ run = ["${frob}"]
 
 	// ---------- the core's ----------
 	{name: "a job fails", toml: devToml, steps: []func(*lines){
-		failStep("up", core.Cause{Kind: "job", Line: "up exited 1"}, "npm ERR! missing script: up", "exit 1"),
+		failStep("up", core.Cause{Kind: core.KindJob, Line: "up exited 1"}, "npm ERR! missing script: up", "exit 1"),
 		run("get", "dev"), run("run", "dev", "--", "true"),
 	}},
 	{name: "a proc is not ready", toml: devToml, steps: []func(*lines){
-		failStep("web", core.Cause{Kind: "not-ready", Line: "web not ready within its bound"}), run("get", "dev"),
+		failStep("web", core.Cause{Kind: core.KindNotReady, Line: "web not ready within its bound"}), run("get", "dev"),
 	}},
 	{name: "a program is gone", toml: devToml, steps: []func(*lines){
-		failStep("web", core.Cause{Kind: "toolchain", Line: "/bin/sleep is gone since the lease started"}), run("get", "dev"),
+		failStep("web", core.Cause{Kind: core.KindToolchain, Line: "/bin/sleep is gone since the lease started"}), run("get", "dev"),
 	}},
 	{name: "a container has other resources", toml: devToml, steps: []func(*lines){
-		failStep("web", core.Cause{Kind: "mismatch", Line: "k2345-web has 2 CPUs, 4 asked"}), run("get", "dev"),
+		failStep("web", core.Cause{Kind: core.KindMismatch, Line: "k2345-web has 2 CPUs, 4 asked"}), run("get", "dev"),
 	}},
 	{name: "a restart cannot stop the leftovers", toml: devToml, steps: []func(*lines){
 		failStep("web", survives), run("get", "dev"),
@@ -698,7 +698,7 @@ run = ["${frob}"]
 		run("get", "dev"),
 	}},
 	{name: "a need fails", toml: "lease = 1\n[recipe.dev]\nneeds = { db = { use = \"pg\", major = \"17\" } }\n[[recipe.dev.step]]\nproc = \"web\"\nrun = [\"true\"]\n", steps: []func(*lines){
-		failStep("postgres", core.Cause{Kind: "exit", Line: "postgres exited 1 before ready"}), run("get", "dev"),
+		failStep("postgres", core.Cause{Kind: core.KindExit, Line: "postgres exited 1 before ready"}), run("get", "dev"),
 	}},
 	{name: "a need's recipe changed or is gone", toml: appToml, steps: []func(*lines){
 		script(func(h *lines, e core.Effect) (core.Input, bool) {
@@ -749,7 +749,7 @@ run = ["${frob}"]
 			switch s := e.(type) {
 			case core.StartAdded:
 				if s.Name == "bad" {
-					return core.AddedFailed{ID: s.ID, Name: s.Name, Cause: core.Cause{Kind: "exit", Line: "exited before ready"}}, true
+					return core.AddedFailed{ID: s.ID, Name: s.Name, Cause: core.Cause{Kind: core.KindExit, Line: "exited before ready"}}, true
 				}
 			case core.StopAdded:
 				return core.AddedStopped{ID: s.ID, Name: s.Name, Err: &survives}, true

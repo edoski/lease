@@ -290,7 +290,7 @@ func TestExecutorWritesPlansAtCreateAndShed(t *testing.T) {
 	if err := x.Deliver(get(2)); err != nil {
 		t.Fatal(err)
 	}
-	if len(m.replies) != 2 || m.replies[1].Code != core.OK {
+	if len(m.replies) != 2 || m.replies[1].Refusal != nil {
 		t.Fatalf("replies %+v", m.replies)
 	}
 	if !slices.Equal(pl.wrote, []string{"starting"}) || slices.Contains(log.syncs, true) {

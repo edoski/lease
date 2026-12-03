@@ -1,7 +1,6 @@
 package core
 
 import (
-	"fmt"
 	"slices"
 )
 
@@ -140,7 +139,7 @@ func (r *red) apply(in Input) {
 	case ExecStarted:
 		if req, ok := s.CallWaits[in.Call]; ok {
 			delete(s.CallWaits, in.Call)
-			r.reply(Reply{Req: req, Code: OK})
+			r.reply(Reply{Req: req})
 		}
 	}
 }
@@ -186,11 +185,20 @@ func (r *red) outside() { r.trig, r.trigOut = true, true }
 
 func (r *red) reply(rep Reply) { r.replies = append(r.replies, rep) }
 
-func (r *red) refuse(req ReqID, id LeaseID, code Code, format string, a ...any) {
+// refuse answers req with a refusal of class c about lease id, if anyone
+// asked.
+func (r *red) refuse(req ReqID, id LeaseID, c Class, format string, a ...any) {
+	rf := Refuse(c, format, a...)
+	rf.Lease = id
+	r.refuseWith(req, rf)
+}
+
+// refuseWith answers req with rf, about its lease, if anyone asked.
+func (r *red) refuseWith(req ReqID, rf *Refusal) {
 	if req == 0 {
 		return
 	}
-	r.reply(Reply{Req: req, Lease: id, Code: code, Line: fmt.Sprintf(format, a...)})
+	r.reply(Reply{Req: req, Lease: rf.Lease, Refusal: rf})
 }
 
 func (r *red) flush() []Effect {
@@ -286,7 +294,7 @@ func (r *red) settle() {
 			}
 			switch st := l.State.(type) {
 			case Starting, Ready, Degraded, Failed:
-				if d, ok := st.(Degraded); ok && d.Cause.Kind == StopFailed {
+				if d, ok := st.(Degraded); ok && d.Cause.Kind == KindStopFailed {
 					continue // retried by retryStuck, never here: each failure would issue the next stop at once
 				}
 				before := kindOf(l.State)

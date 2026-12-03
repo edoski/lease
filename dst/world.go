@@ -212,7 +212,7 @@ func (w *World) tryKill(ps []*wproc, why string) *core.Cause {
 	if len(ps) > 0 && (w.killFails > 0 || w.sim.now < w.killFailsUntil) {
 		w.killFails = max(w.killFails-1, 0)
 		w.sim.Stats.KillsFailed++
-		return &core.Cause{Kind: core.StopFailed, Line: fmt.Sprintf("%d processes survive KILL", len(ps))}
+		return &core.Cause{Kind: core.KindStopFailed, Line: fmt.Sprintf("%d processes survive KILL", len(ps))}
 	}
 	w.kill(ps, why)
 	return nil

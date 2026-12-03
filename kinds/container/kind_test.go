@@ -52,7 +52,7 @@ func (f *fake) Logs(context.Context, core.Key, core.LeaseMark, int) ([]string, e
 	return nil, nil
 }
 
-func lower(t *testing.T, k Kind, params string) (Lowered, error) {
+func lower(t *testing.T, k Kind, params string) (Lowered, *core.Refusal) {
 	t.Helper()
 	var p map[string]any
 	if err := json.Unmarshal([]byte(params), &p); err != nil {
@@ -174,8 +174,8 @@ func TestLowerRefusals(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", params, err, want)
 		}
-		if c := CauseOf(err, "x"); c.Kind != "params" {
-			t.Errorf("%s: cause %+v", params, c)
+		if err != nil && (err.Class != core.ClassRefused || !strings.HasPrefix(err.Cause, "bad params: ")) {
+			t.Errorf("%s: %+v, want refused: bad params", params, err)
 		}
 	}
 }

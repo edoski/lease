@@ -27,25 +27,25 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 	}
 	if r.Op == wire.OpState {
 		b, _ := json.Marshal(d.snapshot(d.exe.State()))
-		c.Write(wire.Reply{ID: r.ID, Code: wire.ExitOK, Body: b})
+		c.Write(wire.Reply{ID: r.ID, Body: b})
 		return
 	}
 	st := copyState(d.exe.State())
 	d.lowering++ // the idle exit waits for the reply
 	go func() {
-		var text string
-		code := wire.ExitOK
+		var out wire.Reply
 		switch r.Op {
 		case wire.OpLs:
-			text = d.ls(st, r)
+			out.Text = d.ls(st, r)
 		case wire.OpWhy:
-			text, code = d.why(st, r.What)
+			out.Text = d.why(st, r.What)
 		case wire.OpLogs:
-			text, code = d.logs(st, r)
+			out.Text, out.Refusal = d.logs(st, r)
 		case wire.OpOwns:
-			text = d.owns(st, r.Pids)
+			out.Text = d.owns(st, r.Pids)
 		}
-		c.Write(wire.Reply{ID: r.ID, Code: code, Text: text})
+		out.ID = r.ID
+		c.Write(out)
 		d.post(func() { d.lowering--; d.maybeIdle() })
 	}()
 }
@@ -114,8 +114,8 @@ func (d *Daemon) ls(st *core.State, r *wire.Request) string {
 			}
 		}
 		fmt.Fprintf(&b, "%-24s %-16s %-9s %-5s %-40s %s\n", l.ID, l.Name, core.StateName(l.State), ago(l.LastUse), head, l.Owner)
-		if line, stuck := core.Stuck(l); stuck {
-			fmt.Fprintf(&b, "    %s\n", line)
+		if rf := core.Stuck(l); rf != nil {
+			fmt.Fprintf(&b, "    %s\n", rf.Error())
 		}
 		if r.All {
 			why, holders := ownerAndHolders(st, l)
@@ -177,42 +177,42 @@ func sizeText(n int64) string {
 
 // why: a lease's owner, holders, state, resolved versions and tools; a pid,
 // port or path no lease owns is "not leased", with its listener (§4.1).
-func (d *Daemon) why(st *core.State, what string) (string, int) {
+func (d *Daemon) why(st *core.State, what string) string {
 	if l := st.Leases[core.LeaseID(what)]; l != nil {
-		return d.whyLease(st, l), wire.ExitOK
+		return d.whyLease(st, l)
 	}
 	if n, err := strconv.Atoi(what); err == nil && n > 0 {
 		if c, ok := st.Ports[uint16(n)]; ok && n <= 65535 {
 			if c.Lease != "" {
 				if l := st.Leases[c.Lease]; l != nil {
-					return fmt.Sprintf("port %d is claimed by %s\n%s", n, c.Lease, d.whyLease(st, l)), wire.ExitOK
+					return fmt.Sprintf("port %d is claimed by %s\n%s", n, c.Lease, d.whyLease(st, l))
 				}
 			}
-			return fmt.Sprintf("port %d is claimed by call %s\n", n, c.Call), wire.ExitOK
+			return fmt.Sprintf("port %d is claimed by call %s\n", n, c.Call)
 		}
 		if m, h, ok := d.p.MemberOf(n); ok {
 			switch m := m.(type) {
 			case core.LeaseMark:
 				if l := st.Leases[m.ID]; l != nil {
-					return fmt.Sprintf("pid %d (%s) is step %s of %s\n%s", n, procName(h.Pid), m.Step, m.ID, d.whyLease(st, l)), wire.ExitOK
+					return fmt.Sprintf("pid %d (%s) is step %s of %s\n%s", n, procName(h.Pid), m.Step, m.ID, d.whyLease(st, l))
 				}
 			case core.CallMark:
 				owner := "?"
 				if c := st.Calls[m.ID]; c != nil {
 					owner = c.Owner.String()
 				}
-				return fmt.Sprintf("pid %d (%s) runs in call %s of %s\n", n, procName(h.Pid), m.ID, owner), wire.ExitOK
+				return fmt.Sprintf("pid %d (%s) runs in call %s of %s\n", n, procName(h.Pid), m.ID, owner)
 			}
 		}
 		if n <= 65535 {
 			if pid, cmd := portListener(uint16(n)); pid > 0 {
-				return fmt.Sprintf("not leased: port %d answers from pid %d (%s)\n", n, pid, cmd), wire.ExitOK
+				return fmt.Sprintf("not leased: port %d answers from pid %d (%s)\n", n, pid, cmd)
 			}
 		}
 		if _, err := os.FindProcess(n); err == nil && procName(n) != "?" && procName(n) != "" {
-			return fmt.Sprintf("not leased: pid %d (%s)\n", n, procName(n)), wire.ExitOK
+			return fmt.Sprintf("not leased: pid %d (%s)\n", n, procName(n))
 		}
-		return fmt.Sprintf("not leased: nothing answers on %d\n", n), wire.ExitOK
+		return fmt.Sprintf("not leased: nothing answers on %d\n", n)
 	}
 	if abs, err := filepath.Abs(what); err == nil {
 		rel, err := filepath.Rel(string(d.root), abs)
@@ -220,13 +220,13 @@ func (d *Daemon) why(st *core.State, what string) (string, int) {
 			k := core.Key(strings.Split(rel, string(filepath.Separator))[0])
 			for _, l := range st.Leases {
 				if l.Key == k {
-					return fmt.Sprintf("%s is in %s's folder\n%s", abs, l.ID, d.whyLease(st, l)), wire.ExitOK
+					return fmt.Sprintf("%s is in %s's folder\n%s", abs, l.ID, d.whyLease(st, l))
 				}
 			}
 		}
-		return fmt.Sprintf("not leased: %s\n", abs), wire.ExitOK
+		return fmt.Sprintf("not leased: %s\n", abs)
 	}
-	return "not leased: " + what + "\n", wire.ExitOK
+	return "not leased: " + what + "\n"
 }
 
 // ownerAndHolders is a lease's owner answer, "unknown" when it has none,
@@ -254,9 +254,10 @@ func (d *Daemon) whyLease(st *core.State, l *core.Lease) string {
 	if dg, ok := l.State.(core.Degraded); ok {
 		fmt.Fprintf(&b, "degraded: %s: %s %s\n", dg.Step, dg.Cause.Kind, dg.Cause.Line)
 	}
-	if dl, ok := l.State.(core.Deleting); ok && dl.Stuck != nil {
-		line, _ := core.Stuck(l)
-		fmt.Fprintf(&b, "deleting, stuck: %s\n", line)
+	if _, ok := l.State.(core.Deleting); ok {
+		if rf := core.Stuck(l); rf != nil {
+			fmt.Fprintf(&b, "deleting, stuck: %s\n", rf.Error())
+		}
 	}
 	fmt.Fprintf(&b, "holders: %s; want: %s; idle %s\n", orNone(holders), gradeText(core.Want(st, l)), ago(l.LastUse))
 	if l.Plan.Source.Checkout != "" {
@@ -311,10 +312,10 @@ func runText(r core.StepRun) string {
 }
 
 // logs prints a lease's step logs, the last Tail lines of each.
-func (d *Daemon) logs(st *core.State, r *wire.Request) (string, int) {
+func (d *Daemon) logs(st *core.State, r *wire.Request) (string, *core.Refusal) {
 	l := leaseIn(st, r.Target, ownerOrZero(r.Owner))
 	if l == nil {
-		return "lease: gone: no lease " + r.Target + "; next: lease ls\n", wire.ExitRefused
+		return "", core.Refuse(core.ClassGone, "no lease %s", r.Target)
 	}
 	tail := r.Tail
 	if tail <= 0 {
@@ -342,7 +343,7 @@ func (d *Daemon) logs(st *core.State, r *wire.Request) (string, int) {
 			b.WriteString(line + "\n")
 		}
 	}
-	return b.String(), wire.ExitOK
+	return b.String(), nil
 }
 
 func ownerOrZero(s string) core.OwnerURI {

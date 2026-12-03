@@ -62,3 +62,21 @@ func TestRootIsLeaseRootOrHome(t *testing.T) {
 		t.Error("a relative LEASE_ROOT was accepted")
 	}
 }
+
+func TestNoOwnerNamesTheVariablesOwnerFromReads(t *testing.T) {
+	for _, c := range []struct {
+		from []string
+		want string
+	}{
+		{DefaultFrom, "no owner (LEASE_OWNER is unset)"},
+		{[]string{"$LEASE_OWNER", "t3:thread/$T3CODE_THREAD_ID"}, "no owner (LEASE_OWNER and T3CODE_THREAD_ID are unset)"},
+		{[]string{"$LEASE_OWNER", "x:${A}/${B}", "y:$A"}, "no owner (LEASE_OWNER, A and B are unset)"},
+		{[]string{}, "no owner ([owner] from is empty)"},
+	} {
+		var cfg Config
+		cfg.Owner.From = c.from
+		if got := cfg.NoOwner(); got != c.want {
+			t.Errorf("from = %q: %q, want %q", c.from, got, c.want)
+		}
+	}
+}

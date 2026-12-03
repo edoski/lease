@@ -47,14 +47,14 @@ func deactivate(root core.AbsPath, label string) error {
 // names its bin folder in [pg.bin] (§5.1).
 func setupPG(root core.AbsPath, major string) int {
 	if err := runShown("brew", "install", "postgresql@"+major, "pgvector"); err != nil {
-		fail(4, "start-failed: brew install postgresql@"+major+" pgvector: "+err.Error(), nil)
+		refuse(core.Refuse(core.ClassStartFailed, "brew install postgresql@%s pgvector: %v", major, err))
 	}
 	bin := "/opt/homebrew/opt/postgresql@" + major + "/bin"
 	if _, err := os.Stat(filepath.Join(bin, "postgres")); err != nil {
-		fail(6, fmt.Sprintf("unsatisfiable: Homebrew has no postgresql@%s at %s", major, bin), nil)
+		refuse(core.Refuse(core.ClassUnsatisfiable, "Homebrew has no postgresql@%s at %s", major, bin))
 	}
 	if err := setConfigLine(root, "pg.bin", fmt.Sprintf("%q", major), fmt.Sprintf("%q", bin)); err != nil {
-		fail(2, "refused: "+err.Error(), nil)
+		refused(err.Error(), "")
 	}
 	fmt.Printf("PG=%s BIN=%s\n", major, bin)
 	return 0
@@ -66,12 +66,12 @@ func setupPG(root core.AbsPath, major string) int {
 func setupContainer() int {
 	if _, err := lookExe("container"); err != nil {
 		if err := runShown("brew", "install", "container"); err != nil {
-			fail(4, "start-failed: brew install container: "+err.Error(), nil)
+			refuse(core.Refuse(core.ClassStartFailed, "brew install container: %v", err))
 		}
 	}
 	_, wasUp := output("container", "system", "status")
 	if err := runShown("container", "system", "start", "--enable-kernel-install"); err != nil {
-		fail(4, "start-failed: container system start: "+err.Error(), nil)
+		refuse(core.Refuse(core.ClassStartFailed, "container system start: %v", err))
 	}
 	if wasUp != nil { // setup started it: stop it again, unless a container runs
 		if out, err := output("container", "ls", "--quiet"); err == nil && out == "" {

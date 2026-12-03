@@ -399,7 +399,7 @@ Internal verbs: `lease daemon`, `lease setup`, `lease doctor`, `lease owns <pidâ
 
 `idle` puts any future shed trigger on evidence: after a few weeks of journals, count leases idle for more than N hours in open threads and the memory they held. Until that shows harm, the owner's phase is the only trigger.
 
-Exit codes: 0 ok; 2 refused (rights, held, conflict, bad params, no owner, no recipe, socket path, `gone`); 3 still waiting at `--max`, rerun the same command; 4 start failed, or a stop or delete failed (`stop-failed`); 5 foreign (something outside the lease answers on its port, URL or address); 6 mismatch or unsatisfiable; 7 daemon unavailable. `run` and `exec` return the command's code, or 125 when the lease failed first.
+Exit codes: 0 ok; 2 refused (rights, held, conflict, bad params, no owner, no recipe, socket path, `gone`); 3 still waiting at `--max`, rerun the same command; 4 start failed, or a stop or delete failed (`stop-failed`); 5 foreign (something outside the lease answers on its port, URL or address); 6 mismatch or unsatisfiable; 7 daemon unavailable. `run` and `exec` return the command's code, 3 while still waiting at `--max`, or 125 when the lease failed or was refused first.
 
 ### 4.2 Error and warning lines
 
@@ -425,6 +425,8 @@ WARN=s3-4kd2p serves on its container address 192.168.64.5 (localhost publishing
 ```
 
 The first warning is lane A's `serves` field: a PASS against another branch's stack was a measured harm (F4).
+
+In the code a failure is one value, `core.Refusal{Class, Cause, Next, Lease, Step, Port}`, from the core, the daemon, the kinds and the CLI alike. `Class` is the word after `lease: `, and `Class.Exit()` is the exit-code table of Â§4.1. `Next` is set where a refusal knows the command; otherwise its class names one from the facts the refusal carries (`gone`: `lease ls`; `waiting`: rerun; `start-failed`: `lease logs <Lease> <Step>`; `stop-failed`: `lease rm <Lease>`; `foreign`: `lease why <Port>`; `conflict`; `mismatch`). The wire carries the refusal's fields, and the CLI prints `lease: ` and `Refusal.Error()` in one place. The no-owner refusal names the variables `[owner] from` reads, so the first line above is what T3's `[owner] from` gives. `daemon/testdata/lines.golden` pins every line the program prints, with its exit code.
 
 ### 4.3 Cost of each command
 

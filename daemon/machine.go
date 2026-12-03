@@ -111,7 +111,7 @@ func (d *Daemon) stopFailed(what string, err error) *core.Cause {
 		return nil
 	}
 	d.logf("%s: %v", what, err)
-	return &core.Cause{Kind: core.StopFailed, Line: err.Error()}
+	return &core.Cause{Kind: core.KindStopFailed, Line: err.Error()}
 }
 
 // ---------- steps ----------
@@ -140,7 +140,7 @@ func words(ws []core.Word) []string {
 	return out
 }
 
-func fail(e core.StartStep, kind string, err error) core.Input {
+func fail(e core.StartStep, kind core.CauseKind, err error) core.Input {
 	return core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: kind, Line: err.Error()}}
 }
 
@@ -151,28 +151,28 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 	case core.Dir:
 		run, err := d.mkdir(e.Key, st.Name)
 		if err != nil {
-			return fail(e, "job", err)
+			return fail(e, core.KindJob, err)
 		}
 		return core.Started{ID: e.ID, Index: e.Index, Run: run}
 	case core.Template:
 		if st.Kind != "pg" {
-			return fail(e, "job", fmt.Errorf("no template kind %q", st.Kind))
+			return fail(e, core.KindJob, fmt.Errorf("no template kind %q", st.Kind))
 		}
 		cl, _, err := d.store.Start(ctx, d.p, e.Key, st, env(e.Env))
 		if errors.Is(err, pg.ErrLeftovers) {
-			return fail(e, core.StopFailed, err)
+			return fail(e, core.KindStopFailed, err)
 		}
 		if err != nil {
-			return fail(e, "not-ready", err)
+			return fail(e, core.KindNotReady, err)
 		}
 		return core.Started{ID: e.ID, Index: e.Index, Run: cl}
 	case core.Object:
 		if d.ctr == nil {
-			return fail(e, "toolchain", errors.New("no container engine on this machine; next: lease setup container"))
+			return fail(e, core.KindToolchain, errors.New("no container engine on this machine"))
 		}
 		up, err := d.ctr.Start(ctx, e.Key, e.Mark, st.Spec)
 		if err != nil {
-			c := container.CauseOf(err, "job")
+			c := container.CauseOf(err, core.KindJob)
 			var ce *container.Error
 			var tail []string
 			if errors.As(err, &ce) {
@@ -185,12 +185,12 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 	case core.Proc:
 		if e.Restart {
 			if err := d.stopProcs(e.Key, st.Name, st.Stop, st.StopSignal, e.Hook, e.Env, string(e.Cwd)); err != nil {
-				return fail(e, core.StopFailed, err) // never a second copy over what still runs
+				return fail(e, core.KindStopFailed, err) // never a second copy over what still runs
 			}
 		}
 		h, exit, err := d.spawn(e.Key, st.Name, st.Exe, st.Argv, e.Env, string(e.Cwd), nil)
 		if err != nil {
-			return fail(e, "exit", err)
+			return fail(e, core.KindExit, err)
 		}
 		if err := d.ready(ctx, e.Key, st.Name, st.Ready, e.ReadyPort, e.Env, exit); err != nil {
 			c := killedAfter(causeOf(err), d.p.Kill(e.Key, st.Name, "KILL", 0))
@@ -205,7 +205,7 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 	case core.Job:
 		return d.startJob(ctx, e, st)
 	default:
-		return fail(e, "job", fmt.Errorf("no start for %T", st))
+		return fail(e, core.KindJob, fmt.Errorf("no start for %T", st))
 	}
 }
 
@@ -213,10 +213,10 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 // when that kill failed too, the step may still run, and the cause says so,
 // so the core keeps it as one that does (§2.2).
 func killedAfter(c core.Cause, kill error) core.Cause {
-	if kill == nil || c.Kind == core.StopFailed {
+	if kill == nil || c.Kind == core.KindStopFailed {
 		return c
 	}
-	return core.Cause{Kind: core.StopFailed, Line: fmt.Sprintf("%v, after %s: %s", kill, c.Kind, c.Line)}
+	return core.Cause{Kind: core.KindStopFailed, Line: fmt.Sprintf("%v, after %s: %s", kill, c.Kind, c.Line)}
 }
 
 func causeOf(err error) core.Cause {
@@ -224,12 +224,12 @@ func causeOf(err error) core.Cause {
 	if errors.As(err, &c) {
 		return c.c
 	}
-	return core.Cause{Kind: "not-ready", Line: err.Error()}
+	return core.Cause{Kind: core.KindNotReady, Line: err.Error()}
 }
 
 type causeErr struct{ c core.Cause }
 
-func (c *causeErr) Error() string { return c.c.Kind + ": " + c.c.Line }
+func (c *causeErr) Error() string { return string(c.c.Kind) + ": " + c.c.Line }
 
 // mkdir makes a lease folder, refusing a link where it should be (I14).
 func (d *Daemon) mkdir(k core.Key, name string) (core.DirMade, error) {
@@ -262,7 +262,7 @@ func devIno(path string) (uint64, uint64, error) {
 // spawn starts one process of a step, its output appended to the step's log.
 func (d *Daemon) spawn(k core.Key, step string, exe core.AbsPath, argv []core.Word, vars []core.EnvVar, cwd string, stdout *os.File) (core.ProcHandle, <-chan core.ExitInfo, error) {
 	if _, err := os.Stat(string(exe)); err != nil {
-		return core.ProcHandle{}, nil, &causeErr{core.Cause{Kind: "toolchain", Line: fmt.Sprintf("%s is gone since the lease started", exe)}}
+		return core.ProcHandle{}, nil, &causeErr{core.Cause{Kind: core.KindToolchain, Line: fmt.Sprintf("%s is gone since the lease started", exe)}}
 	}
 	logf, err := d.openLog(k, step)
 	if err != nil {
@@ -330,12 +330,12 @@ func (d *Daemon) ready(ctx context.Context, k core.Key, step string, pr core.Pro
 		return nil
 	case core.ProbeTCP:
 		if port == 0 {
-			return &causeErr{core.Cause{Kind: "probe", Line: "ready names no port " + pr.Port}}
+			return &causeErr{core.Cause{Kind: core.KindProbe, Line: "ready names no port " + pr.Port}}
 		}
 		try = func() bool { return dialOK(ctx, int(port)) }
 	case core.ProbeHTTP:
 		if port == 0 {
-			return &causeErr{core.Cause{Kind: "probe", Line: "ready names no port " + pr.Port}}
+			return &causeErr{core.Cause{Kind: core.KindProbe, Line: "ready names no port " + pr.Port}}
 		}
 		try = func() bool { return httpOK(ctx, int(port), pr.Path) }
 	case core.ProbeCmd:
@@ -362,9 +362,9 @@ func (d *Daemon) ready(ctx context.Context, k core.Key, step string, pr core.Pro
 		}
 		select {
 		case x := <-exit:
-			return &causeErr{core.Cause{Kind: "exit", Line: fmt.Sprintf("%s exited %d before ready", step, x.Code)}}
+			return &causeErr{core.Cause{Kind: core.KindExit, Line: fmt.Sprintf("%s exited %d before ready", step, x.Code)}}
 		case <-ctx.Done():
-			return &causeErr{core.Cause{Kind: "not-ready", Line: fmt.Sprintf("%s not ready within its bound", step)}}
+			return &causeErr{core.Cause{Kind: core.KindNotReady, Line: fmt.Sprintf("%s not ready within its bound", step)}}
 		case <-time.After(wait): // the readiness bound's retry, not a lifecycle timer
 		}
 	}
@@ -444,7 +444,7 @@ func (d *Daemon) startJob(ctx context.Context, e core.StartStep, st core.Job) co
 	converge := st.Leaves && st.Converges && e.Restart
 	if e.Restart && !converge {
 		if err := d.stopProcs(e.Key, st.Name, st.Stop, "TERM", e.Hook, e.Env, cwd); err != nil {
-			return fail(e, core.StopFailed, err)
+			return fail(e, core.KindStopFailed, err)
 		}
 	}
 	out, err := d.runJob(ctx, e, st, cwd)
@@ -464,7 +464,7 @@ func (d *Daemon) startJob(ctx context.Context, e core.StartStep, st core.Job) co
 	}
 	hash, err := d.inputs.hash(string(e.Checkout), st.Inputs)
 	if err != nil {
-		return fail(e, "job", err)
+		return fail(e, core.KindJob, err)
 	}
 	return core.Started{ID: e.ID, Index: e.Index, Run: core.JobDone{InputsHash: hash, Out: out}}
 }
@@ -496,10 +496,10 @@ func (d *Daemon) runJob(ctx context.Context, e core.StartStep, st core.Job, cwd 
 			printed, _ = os.ReadFile(outPath) // at the exit: what the job printed, before any leaf writes
 		}
 		if x.Code != 0 || x.Signal != "" {
-			return nil, &causeErr{core.Cause{Kind: "job", Line: fmt.Sprintf("%s exited %d%s", st.Name, x.Code, sigText(x.Signal))}}
+			return nil, &causeErr{core.Cause{Kind: core.KindJob, Line: fmt.Sprintf("%s exited %d%s", st.Name, x.Code, sigText(x.Signal))}}
 		}
 	case <-ctx.Done():
-		c := core.Cause{Kind: "not-ready", Line: fmt.Sprintf("job %s not done within %ds", st.Name, e.Within)}
+		c := core.Cause{Kind: core.KindNotReady, Line: fmt.Sprintf("job %s not done within %ds", st.Name, e.Within)}
 		return nil, &causeErr{killedAfter(c, d.p.Kill(e.Key, st.Name, "KILL", 0))}
 	}
 	if err := d.ready(ctx, e.Key, st.Name, st.Ready, e.ReadyPort, e.Env, nil); err != nil {
@@ -511,7 +511,7 @@ func (d *Daemon) runJob(ctx context.Context, e core.StartStep, st core.Job, cwd 
 	case core.OutputFile:
 		b, err := os.ReadFile(string(st.Output.File))
 		if err != nil {
-			return nil, &causeErr{core.Cause{Kind: "job", Line: fmt.Sprintf("%s wrote no %s", st.Name, st.Output.File)}}
+			return nil, &causeErr{core.Cause{Kind: core.KindJob, Line: fmt.Sprintf("%s wrote no %s", st.Name, st.Output.File)}}
 		}
 		return flatten(b)
 	case core.OutputNone:
@@ -546,7 +546,7 @@ func lastJSON(b []byte) []byte {
 func flatten(b []byte) (map[string]string, error) {
 	var v any
 	if err := json.Unmarshal(b, &v); err != nil {
-		return nil, &causeErr{core.Cause{Kind: "job", Line: "its output is no JSON document"}}
+		return nil, &causeErr{core.Cause{Kind: core.KindJob, Line: "its output is no JSON document"}}
 	}
 	out := map[string]string{}
 	var walk func(prefix string, v any)
@@ -714,7 +714,7 @@ func (d *Daemon) startAdded(e core.StartAdded) core.Input {
 	// idempotent by mark: what a start lost in a crash left goes first, and
 	// a start never spawns a second copy over what survives that kill
 	if err := d.p.Kill(e.Key, e.Name, "KILL", 0); err != nil {
-		return core.AddedFailed{ID: e.ID, Name: e.Name, Cause: core.Cause{Kind: core.StopFailed, Line: err.Error()}}
+		return core.AddedFailed{ID: e.ID, Name: e.Name, Cause: core.Cause{Kind: core.KindStopFailed, Line: err.Error()}}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(e.Proc.ReadyWithin)*time.Second)
 	defer cancel()

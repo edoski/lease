@@ -139,9 +139,9 @@ func (l *Lease) Respec(t *testing.T, k container.Kind, params map[string]any) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	low, err := k.Lower(ctx, raw, "")
-	if err != nil {
-		t.Fatalf("lower: %v", err)
+	low, rf := k.Lower(ctx, raw, "")
+	if rf != nil {
+		t.Fatalf("lower: %v", rf)
 	}
 	for _, st := range low.Plan.Steps {
 		switch st := st.(type) {
