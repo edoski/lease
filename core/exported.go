@@ -19,11 +19,11 @@ func Stuck(l *Lease) *Refusal {
 		}
 	case Deleting:
 		if st.Stuck != nil {
-			step := "folder"
-			if st.Next >= 0 && st.Next < len(l.Plan.Steps) {
-				step = l.Plan.Steps[st.Next].StepName()
-			}
-			return stepRefusal(l.ID, step, *st.Stuck)
+			return stepRefusal(l.ID, l.Plan.Steps[st.Next].StepName(), *st.Stuck)
+		}
+	case Removing:
+		if st.Stuck != nil {
+			return stepRefusal(l.ID, "folder", *st.Stuck)
 		}
 	default:
 	}
@@ -32,6 +32,16 @@ func Stuck(l *Lease) *Refusal {
 
 // StateName is a lease state's name as `lease ls` prints it.
 func StateName(st LeaseState) string { return kindOf(st) }
+
+// IsStarting: a start is in flight, a step's, a need's lowering or the
+// listener check.
+func IsStarting(st LeaseState) bool { return kindOf(st) == "starting" }
+
+// IsShedding: a shed's stop, or what was in flight as it began, runs.
+func IsShedding(st LeaseState) bool { return kindOf(st) == "shedding" }
+
+// IsDeleting: committed to delete (I5); no use can stop it now.
+func IsDeleting(st LeaseState) bool { return kindOf(st) == "deleting" }
 
 // ParseProbe reads a readiness hook, the one parser of the word for a
 // recipe's step, a client's spawn and a container: tcp:<port>,

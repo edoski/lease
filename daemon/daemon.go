@@ -408,7 +408,7 @@ func (d *Daemon) afterReduce() {
 		done := l == nil
 		resumed := false
 		if p.until == untilShed && l != nil {
-			_, shedding := l.State.(core.Shedding)
+			shedding := core.IsShedding(l.State)
 			_, shed := l.State.(core.Shed)
 			resumed = !shedding && !shed
 			done = !shedding // shed, deleting, or a use resumed it meanwhile
@@ -506,11 +506,11 @@ func (d *Daemon) idle() bool {
 		if !d.exe.Idle(id) || supervises(l) {
 			return false
 		}
-		switch st := l.State.(type) {
-		case core.Starting, core.Shedding:
+		switch l.State.(type) {
+		case core.Starting, core.Checking, core.Shedding, core.SheddingAdded:
 			return false
-		case core.Deleting:
-			if st.Stuck == nil {
+		case core.Deleting, core.Removing:
+			if core.Stuck(l) == nil {
 				return false // a stuck delete waits for the next start's retry, which needs this exit
 			}
 		case core.Ready, core.Degraded, core.Failed, core.Shed:
@@ -520,7 +520,7 @@ func (d *Daemon) idle() bool {
 }
 
 func supervises(l *core.Lease) bool {
-	for _, run := range l.Runs {
+	for i, run := range l.Runs {
 		switch run := run.(type) {
 		case core.ProcUp:
 			return true
@@ -531,6 +531,10 @@ func supervises(l *core.Lease) bool {
 		case core.ObjectUp:
 			if run.Running {
 				return true
+			}
+		case core.Lost:
+			if _, obj := l.Plan.Steps[i].(core.Object); obj {
+				return true // an object whose start a crash cut may run
 			}
 		default:
 		}

@@ -11,10 +11,8 @@ import (
 // up reports whether step i of l is up.
 func (r *red) up(l *Lease, i int) bool {
 	switch run := l.Runs[i].(type) {
-	case DirMade, PortClaimed, ProcUp:
+	case DirMade, PortClaimed, ProcUp, Cloned:
 		return true
-	case Cloned:
-		return run.Key != ""
 	case JobDone:
 		return run.Live
 	case ObjectUp:
@@ -26,7 +24,7 @@ func (r *red) up(l *Lease, i int) bool {
 		}
 		_, ready := c.State.(Ready)
 		return ready
-	case NotYet, ProcDown:
+	case NotYet, ProcDown, Lost:
 		return false
 	}
 	return false
@@ -56,7 +54,7 @@ func (r *red) next(l *Lease) {
 			return
 		}
 	}
-	r.set(l, Starting{Next: len(l.Plan.Steps)})
+	r.set(l, Checking{})
 	r.check(l)
 }
 
@@ -151,7 +149,7 @@ func (r *red) lowered(l *Lease, in Lowered) {
 		}
 	case Shedding:
 		if st.Next == i {
-			r.afterInFlight(l, st)
+			r.afterInFlight(l, st.Resume)
 		}
 		return
 	default:
@@ -214,7 +212,7 @@ func (r *red) started(l *Lease, in Started) {
 		}
 	case Shedding:
 		if st.Next == in.Index {
-			r.afterInFlight(l, st)
+			r.afterInFlight(l, st.Resume)
 		}
 	default:
 	}
@@ -233,14 +231,15 @@ func (r *red) restartAfter(l *Lease, j int) {
 		case ObjectUp:
 			run.Running = false
 			l.Runs[k] = run
-		case NotYet, DirMade, PortClaimed, ProcDown, NeedHeld, Cloned:
+		case NotYet, DirMade, PortClaimed, ProcDown, NeedHeld, Cloned, Lost:
 		}
 	}
 }
 
-// afterInFlight: step Next's start or lowering returned while shedding.
-func (r *red) afterInFlight(l *Lease, st Shedding) {
-	if st.Resume {
+// afterInFlight: what was in flight as the shed began returned, or a
+// shed's stop did: resume starts the lease, else the shed goes on.
+func (r *red) afterInFlight(l *Lease, resume bool) {
+	if resume {
 		r.next(l)
 		return
 	}
@@ -282,23 +281,31 @@ func (r *red) failWith(l *Lease, i int, c Cause, tail []string, rf *Refusal) {
 	r.cleanup(l)
 }
 
-// cleanup stops the highest step still up after a failed start, hook first.
+// cleanup stops what still runs after a failed start: the added procs
+// first, then the highest step that may run, hook first.
 func (r *red) cleanup(l *Lease) {
+	if len(addedRunning(l)) > 0 {
+		r.stopAddedProcs(l)
+		return
+	}
 	if j := highestUp(l); j >= 0 {
 		r.stopStep(l, j)
 	}
 }
 
-// highestUp is the highest step that may still run, len(Steps) standing for
-// the added procs, or -1: what a shed or a failed start's cleanup stops next.
+// highestUp is the highest step that may still run, or -1: what a shed or
+// a failed start's cleanup stops once no added proc runs.
 func highestUp(l *Lease) int {
-	for j := len(l.Runs); j >= 0; j-- {
+	for j := len(l.Runs) - 1; j >= 0; j-- {
 		if needsStop(l, j) {
 			return j
 		}
 	}
 	return -1
 }
+
+// running: something of l may still run, an added proc or a step.
+func running(l *Lease) bool { return len(addedRunning(l)) > 0 || highestUp(l) >= 0 }
 
 // answerWaits answers every request waiting on l with rf.
 func (r *red) answerWaits(l *Lease, rf *Refusal) {
@@ -318,7 +325,7 @@ func (r *red) answerWaits(l *Lease, rf *Refusal) {
 
 func (r *red) failDependents(l *Lease) {
 	for _, d := range sortedLeases(r.s) {
-		if st, ok := d.State.(Starting); ok && st.Next < len(d.Runs) {
+		if st, ok := d.State.(Starting); ok {
 			if h, ok := d.Runs[st.Next].(NeedHeld); ok && h.ID == l.ID {
 				r.fail(d, st.Next, Cause{Kind: KindNeed, Line: fmt.Sprintf("%s failed", l.ID)}, nil)
 			}
@@ -338,11 +345,8 @@ func (r *red) checked(l *Lease, in Checked) {
 			return
 		}
 	}
-	switch st := l.State.(type) {
-	case Starting:
-		if st.Next != len(l.Plan.Steps) {
-			return
-		}
+	switch l.State.(type) {
+	case Checking:
 		if k := r.firstNotUp(l); k >= 0 {
 			r.next(l)
 			return
@@ -372,14 +376,12 @@ func (r *red) notMine(l *Lease, lst Listener) {
 		c.Line = fmt.Sprintf("nothing listens on port %d", lst.Port)
 		next = "rerun the same command, which restarts what stopped serving"
 	}
-	switch st := l.State.(type) {
-	case Starting:
-		if st.Next == len(l.Plan.Steps) {
-			last := len(l.Plan.Steps) - 1
-			rf := stepRefusal(l.ID, l.Plan.Steps[last].StepName(), c)
-			rf.Port, rf.Next = lst.Port, next
-			r.failWith(l, last, c, nil, rf)
-		}
+	switch l.State.(type) {
+	case Checking:
+		last := len(l.Plan.Steps) - 1
+		rf := stepRefusal(l.ID, l.Plan.Steps[last].StepName(), c)
+		rf.Port, rf.Next = lst.Port, next
+		r.failWith(l, last, c, nil, rf)
 	case Ready:
 		// A launcher's leaves serve what the check found broken, and no
 		// exit names them.
@@ -482,7 +484,7 @@ func objectWarns(s *State, l *Lease, depth int) []string {
 // awaited: a starting lease waits on l as its need.
 func (r *red) awaited(l *Lease) bool {
 	for _, d := range sortedLeases(r.s) {
-		if st, ok := d.State.(Starting); ok && st.Next < len(d.Runs) {
+		if st, ok := d.State.(Starting); ok {
 			if h, ok := d.Runs[st.Next].(NeedHeld); ok && h.ID == l.ID {
 				return true
 			}
@@ -493,7 +495,7 @@ func (r *red) awaited(l *Lease) bool {
 
 func (r *red) readyDependents(l *Lease) {
 	for _, d := range sortedLeases(r.s) {
-		if st, ok := d.State.(Starting); ok && st.Next < len(d.Runs) {
+		if st, ok := d.State.(Starting); ok {
 			if h, ok := d.Runs[st.Next].(NeedHeld); ok && h.ID == l.ID {
 				r.next(d)
 			}

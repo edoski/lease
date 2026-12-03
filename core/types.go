@@ -157,9 +157,13 @@ type Added struct {
 
 type LeaseState interface{ leaseState() }
 
-// Starting: Runs[:Next] are up. Next == len(Steps) means the listener check
-// (I8) is in flight.
+// Starting: Runs[:Next] are up; step Next's start, or its need's
+// lowering, is in flight.
 type Starting struct{ Next int }
+
+// Checking: every step is up; the listener check (I8) is in flight.
+type Checking struct{}
+
 type Ready struct {
 	At   Instant
 	Load LoadStamp
@@ -186,24 +190,37 @@ type Shedding struct {
 	Resume bool
 }
 
+// SheddingAdded: the added procs' stops are in flight; they stop before
+// any step. Resume as Shedding's.
+type SheddingAdded struct{ Resume bool }
+
 // Shed: EndedSeen is 0, or the batch whose Ended read was journaled.
 type Shed struct{ EndedSeen uint64 }
 
-// Deleting: committed; no use can stop it now. Next == -1 means the lease
-// folder's removal is in flight. Stuck: step Next's delete failed; nothing
-// after it runs until the next daemon start or `lease rm` retries it.
+// Deleting: committed; no use can stop it now. Step Next's delete is in
+// flight. Stuck: it failed; nothing after it runs until the next daemon
+// start or `lease rm` retries it.
 type Deleting struct {
 	Next  int
 	Stuck *Cause `json:",omitempty"`
 }
 
-func (Starting) leaseState() {}
-func (Ready) leaseState()    {}
-func (Degraded) leaseState() {}
-func (Failed) leaseState()   {}
-func (Shedding) leaseState() {}
-func (Shed) leaseState()     {}
-func (Deleting) leaseState() {}
+// Removing: committed, every step deleted; the lease folder's removal is
+// in flight. Stuck as Deleting's.
+type Removing struct {
+	Stuck *Cause `json:",omitempty"`
+}
+
+func (Starting) leaseState()      {}
+func (Checking) leaseState()      {}
+func (Ready) leaseState()         {}
+func (Degraded) leaseState()      {}
+func (Failed) leaseState()        {}
+func (Shedding) leaseState()      {}
+func (SheddingAdded) leaseState() {}
+func (Shed) leaseState()          {}
+func (Deleting) leaseState()      {}
+func (Removing) leaseState()      {}
 
 // Cause is why a step failed, or why its stop left something running.
 type Cause struct {
@@ -509,12 +526,16 @@ type NeedHeld struct{ ID LeaseID }
 
 // Cloned: the template Key was cloned in, by Mode ("cow" or "copy"; empty
 // when a start kept the clone an earlier one made).
-// Cloned{} with no Key is a start a crash cut: its build may have left
-// processes, which a shed, a delete or the next start stops.
 type Cloned struct {
 	Key  Hash
 	Mode CloneMode
 }
+
+// Lost: something of the step may run, and no handle names it: its start
+// was in flight when the daemon died, or the kill of what its failed start
+// left failed. It is not up; a shed, a delete or the next start stops it
+// first, and that start is a restart.
+type Lost struct{}
 
 func (NotYet) stepRun()      {}
 func (DirMade) stepRun()     {}
@@ -525,6 +546,7 @@ func (JobDone) stepRun()     {}
 func (ObjectUp) stepRun()    {}
 func (NeedHeld) stepRun()    {}
 func (Cloned) stepRun()      {}
+func (Lost) stepRun()        {}
 
 // ProcHandle: Unit is a systemd scope, else "".
 type ProcHandle struct {

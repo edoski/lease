@@ -82,7 +82,7 @@ func (r *red) client(in Client) {
 			delete(l.Added, c.Name)
 			r.touch(l)
 			r.reply(Reply{Req: in.Req, Lease: l.ID})
-		case ProcUp, ProcDown:
+		case ProcUp, ProcDown, Lost:
 			if down, ok := run.(ProcDown); ok && down.Exit.ByLease {
 				delete(l.Added, c.Name) // stopped, nothing left
 				r.touch(l)
@@ -108,9 +108,9 @@ func (r *red) client(in Client) {
 // live: a lease a client may add to; a shedding or shed one is not.
 func live(l *Lease) bool {
 	switch l.State.(type) {
-	case Starting, Ready, Degraded:
+	case Starting, Checking, Ready, Degraded:
 		return true
-	case Failed, Shedding, Shed, Deleting:
+	case Failed, Shedding, SheddingAdded, Shed, Deleting, Removing:
 	}
 	return false
 }
@@ -177,7 +177,7 @@ func (r *red) addedFailed(l *Lease, in AddedFailed) {
 	if a, ok := l.Added[in.Name]; ok {
 		var run StepRun = NotYet{}
 		if in.Cause.Kind == KindStopFailed { // guard:L1
-			run = ProcDown{} // the kill of what it left failed: a shed or a release stops it
+			run = Lost{} // the kill of what it left failed: a shed or a release stops it
 		}
 		l.Added[in.Name] = Added{Step: a.Step, Run: run}
 		r.touch(l)
@@ -211,15 +211,8 @@ func (r *red) addedStopped(l *Lease, in AddedStopped) {
 		return // the walk goes on once every added proc is stopped
 	}
 	switch st := l.State.(type) {
-	case Shedding:
-		if st.Next != len(l.Plan.Steps) {
-			return
-		}
-		if st.Resume {
-			r.next(l)
-			return
-		}
-		r.shedNext(l)
+	case SheddingAdded:
+		r.afterInFlight(l, st.Resume)
 	case Failed:
 		r.cleanupNext(l)
 	default:
@@ -242,12 +235,8 @@ func (r *red) addedStopFailed(l *Lease, name string, c Cause) {
 		r.answerAdded(l, name, Refuse(ClassRefused, "%s: %s %s", KindStopFailed, name, c.Line))
 		return
 	}
-	switch st := l.State.(type) {
-	case Shedding:
-		if st.Next != len(l.Plan.Steps) {
-			return
-		}
-	case Failed:
+	switch l.State.(type) {
+	case SheddingAdded, Failed:
 	default:
 		return
 	}

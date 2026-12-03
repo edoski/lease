@@ -226,7 +226,7 @@ func MisreadCorrects(seed uint64, window core.Instant) (reached string, err erro
 	}
 	r.onReduce = func(core.Input) {
 		switch st := r.st.Leases[r.ID].State.(type) {
-		case core.Shedding:
+		case core.Shedding, core.SheddingAdded:
 			reached = max(reached, "1 shed")
 		case core.Shed:
 			if st.EndedSeen != 0 {

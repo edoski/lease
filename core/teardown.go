@@ -11,11 +11,6 @@ import (
 func (r *red) shed(l *Lease) {
 	switch st := l.State.(type) {
 	case Starting:
-		n := len(l.Plan.Steps)
-		if st.Next == n {
-			r.shedNext(l)
-			return
-		}
 		inFlight := true
 		if _, isNeed := l.Plan.Steps[st.Next].(Need); isNeed {
 			_, held := l.Runs[st.Next].(NeedHeld)
@@ -26,14 +21,14 @@ func (r *red) shed(l *Lease) {
 			return
 		}
 		r.shedNext(l)
-	case Ready, Degraded:
+	case Checking, Ready, Degraded:
 		r.shedNext(l)
 	case Failed:
-		if highestUp(l) >= 0 {
+		if running(l) {
 			return // the cleanup finishes first; settle sheds after
 		}
 		r.finishShed(l)
-	case Shedding, Shed, Deleting:
+	case Shedding, SheddingAdded, Shed, Deleting, Removing:
 	}
 }
 
@@ -61,6 +56,8 @@ func addedRunning(l *Lease) []string {
 			if !run.Exit.ByLease {
 				names = append(names, name)
 			}
+		case Lost:
+			names = append(names, name)
 		default:
 		}
 	}
@@ -78,12 +75,10 @@ func sortedAdded(l *Lease) []string {
 
 // needsStop: step j may have something running that a shed or a failed
 // start's cleanup stops. A proc that died on its own may have left children;
-// one the core stopped has left nothing. A finished plain job leaves nothing. Index
-// len(Steps) stands for the added procs, which a launcher started and which
-// stop first.
+// one the core stopped has left nothing. A finished plain job leaves nothing.
 func needsStop(l *Lease, j int) bool {
-	if j == len(l.Plan.Steps) {
-		return len(addedRunning(l)) > 0
+	if _, lost := l.Runs[j].(Lost); lost {
+		return true
 	}
 	switch st := l.Plan.Steps[j].(type) {
 	case Proc:
@@ -104,19 +99,22 @@ func needsStop(l *Lease, j int) bool {
 	case Dir:
 		_, made := l.Runs[j].(DirMade)
 		return made && st.Class == Scratch
-	case Template:
-		c, cut := l.Runs[j].(Cloned)
-		return cut && c.Key == "" // a clone is its folder's content; a cut build may still run
-	case Port, Need:
-		return false
+	case Template, Port, Need:
+		return false // a clone is its folder's content
 	}
 	return false
 }
 
-// shedNext stops the highest step that still runs, or ends the shed. A
-// stopped step no longer counts, so the shed walks down without a cursor and
-// also covers steps above one that was starting, as in an input rerun.
+// shedNext stops the added procs that still run, else the highest step
+// that does, or ends the shed. A stopped step no longer counts, so the shed
+// walks down without a cursor and also covers steps above one that was
+// starting, as in an input rerun.
 func (r *red) shedNext(l *Lease) {
+	if len(addedRunning(l)) > 0 {
+		r.set(l, SheddingAdded{})
+		r.stopAddedProcs(l)
+		return
+	}
 	if j := highestUp(l); j >= 0 {
 		r.set(l, Shedding{Next: j})
 		r.stopStep(l, j)
@@ -125,13 +123,15 @@ func (r *red) shedNext(l *Lease) {
 	r.finishShed(l)
 }
 
-func (r *red) stopStep(l *Lease, j int) {
-	if j == len(l.Plan.Steps) {
-		for _, name := range addedRunning(l) {
-			r.stopOneAdded(l, name)
-		}
-		return
+// stopAddedProcs stops every added proc that may still run, at once: a
+// launcher started them, so they stop before any step.
+func (r *red) stopAddedProcs(l *Lease) {
+	for _, name := range addedRunning(l) {
+		r.stopOneAdded(l, name)
 	}
+}
+
+func (r *red) stopStep(l *Lease, j int) {
 	st := l.Plan.Steps[j]
 	if x, err := expandStep(r.s, l, st); err == nil {
 		st = x // as its start got it; as frozen when a template no longer expands, since the stop must run
@@ -144,6 +144,7 @@ func (r *red) stopped(l *Lease, j int) {
 	if j < 0 || j >= len(l.Runs) {
 		return
 	}
+	_, lost := l.Runs[j].(Lost)
 	switch st := l.Plan.Steps[j].(type) {
 	case Proc:
 		switch run := l.Runs[j].(type) {
@@ -152,20 +153,26 @@ func (r *red) stopped(l *Lease, j int) {
 		case ProcDown:
 			run.Exit.ByLease = true
 			l.Runs[j] = run
+		case Lost:
+			l.Runs[j] = ProcDown{Exit: ExitInfo{ByLease: true}}
 		default:
 		}
 	case Job:
-		if run, ok := l.Runs[j].(JobDone); ok && (st.Leaves || !run.Live) {
+		if run, ok := l.Runs[j].(JobDone); ok && (st.Leaves || !run.Live) || lost {
 			l.Runs[j] = NotYet{} // stopped before its result was current, or a launcher whose hook ran
 		}
 	case Object:
-		if o, ok := l.Runs[j].(ObjectUp); ok {
+		switch o := l.Runs[j].(type) {
+		case ObjectUp:
 			l.Runs[j] = ObjectUp{H: o.H}
+		case Lost:
+			l.Runs[j] = ObjectUp{} // stopped, and kept for the delete to destroy
+		default:
 		}
 	case Dir:
 		l.Runs[j] = NotYet{}
 	case Template:
-		if c, ok := l.Runs[j].(Cloned); ok && c.Key == "" {
+		if lost {
 			l.Runs[j] = NotYet{}
 		}
 	case Port, Need:
@@ -176,11 +183,7 @@ func (r *red) stopped(l *Lease, j int) {
 		if st.Next != j {
 			return
 		}
-		if st.Resume {
-			r.next(l)
-			return
-		}
-		r.shedNext(l)
+		r.afterInFlight(l, st.Resume)
 	case Failed:
 		r.cleanupNext(l)
 	default:
@@ -238,11 +241,11 @@ func (r *red) retryStuck() {
 			if st.Cause.Kind == KindStopFailed && want(s, l) <= GradeShed {
 				r.shedNext(l)
 			}
-		case Deleting:
-			if st.Stuck != nil {
+		case Deleting, Removing:
+			if deleteStuck(l) {
 				r.reissue(l)
 			}
-		case Starting, Ready, Failed, Shedding, Shed:
+		case Starting, Checking, Ready, Failed, Shedding, SheddingAdded, Shed:
 		}
 	}
 	for _, id := range sortedEnding(s) {
@@ -258,7 +261,7 @@ func (r *red) retryStuck() {
 // or a dependent that waited for it starts the lease.
 func (r *red) cleanupNext(l *Lease) {
 	r.cleanup(l)
-	if highestUp(l) < 0 && (len(r.s.Waits[l.ID]) > 0 || r.awaited(l)) {
+	if !running(l) && (len(r.s.Waits[l.ID]) > 0 || r.awaited(l)) {
 		r.next(l)
 	}
 }
@@ -316,10 +319,7 @@ func (r *red) dropped(e Effect) {
 			return
 		}
 		switch st := l.State.(type) {
-		case Shedding:
-			if st.Next != len(l.Plan.Steps) {
-				return
-			}
+		case SheddingAdded:
 			if st.Resume {
 				r.next(l)
 				return
@@ -340,7 +340,7 @@ func (r *red) dropped(e Effect) {
 // Its children, from need steps and a client's needs, go with it unless
 // something else holds them.
 func (r *red) commitDelete(l *Lease) {
-	r.set(l, Deleting{Next: len(l.Plan.Steps) - 1})
+	r.deleteNext(l, len(l.Plan.Steps)-1)
 	r.commit[l.ID] = true
 	r.answerWaits(l, Refuse(ClassGone, "%s is being deleted", l.ID))
 	r.failDependents(l)
@@ -356,7 +356,6 @@ func (r *red) commitDelete(l *Lease) {
 			r.dropNeed(l, h.ID)
 		}
 	}
-	r.deleteNext(l, len(l.Plan.Steps)-1)
 }
 
 func (r *red) deleteNext(l *Lease, k int) {
@@ -367,7 +366,7 @@ func (r *red) deleteNext(l *Lease, k int) {
 		case Port:
 			continue // claims free when the delete ends
 		case Template:
-			if c, cut := l.Runs[j].(Cloned); !cut || c.Key != "" {
+			if _, lost := l.Runs[j].(Lost); !lost {
 				continue // the clone goes with its Data folder
 			}
 			r.set(l, Deleting{Next: j}) // a cut build's leftovers stop before the folder goes
@@ -382,7 +381,7 @@ func (r *red) deleteNext(l *Lease, k int) {
 			return
 		}
 	}
-	r.set(l, Deleting{Next: -1})
+	r.set(l, Removing{})
 	r.emit(l, RemoveLease{ID: l.ID, Key: l.Key})
 }
 
@@ -390,14 +389,14 @@ func (r *red) deleteNext(l *Lease, k int) {
 // at that step, and nothing after it runs, so the folder, its plan.json and
 // the port claims stay for the retry.
 func (r *red) deleteFailed(l *Lease, j int, c Cause) {
-	if st, ok := l.State.(Deleting); ok && st.Next == j && j >= 0 {
+	if st, ok := l.State.(Deleting); ok && st.Next == j {
 		r.set(l, Deleting{Next: j, Stuck: &c})
 	}
 }
 
 func (r *red) deleted(l *Lease, j int) {
 	st, ok := l.State.(Deleting)
-	if !ok || st.Next != j || j < 0 {
+	if !ok || st.Next != j {
 		return
 	}
 	l.Runs[j] = NotYet{}
@@ -407,14 +406,14 @@ func (r *red) deleted(l *Lease, j int) {
 // removeFailed: the folder's removal left something; it stays, with its
 // plan.json and the port claims, for the retry.
 func (r *red) removeFailed(l *Lease, c Cause) {
-	if st, ok := l.State.(Deleting); ok && st.Next == -1 {
-		r.set(l, Deleting{Next: -1, Stuck: &c})
+	if _, ok := l.State.(Removing); ok {
+		r.set(l, Removing{Stuck: &c})
 	}
 }
 
 // leaseRemoved: the lease's last effect is done; it is gone.
 func (r *red) leaseRemoved(l *Lease) {
-	if st, ok := l.State.(Deleting); !ok || st.Next != -1 {
+	if _, ok := l.State.(Removing); !ok {
 		return
 	}
 	s := r.s

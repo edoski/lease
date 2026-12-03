@@ -45,9 +45,9 @@ func gradeOfHolder(s *State, h Holder) Grade {
 		switch d.State.(type) {
 		case Shed:
 			return GradeShed
-		case Deleting:
+		case Deleting, Removing:
 			return GradeDelete
-		case Starting, Ready, Degraded, Failed, Shedding:
+		case Starting, Checking, Ready, Degraded, Failed, Shedding, SheddingAdded:
 			return GradeRun
 		}
 	case HeldByCall:

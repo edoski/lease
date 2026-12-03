@@ -29,7 +29,20 @@ func claimant(c Claim) string {
 	return ""
 }
 
-func isDeleting(l *Lease) bool { _, ok := l.State.(Deleting); return ok }
+func isDeleting(l *Lease) bool { return IsDeleting(l.State) }
+
+// deleteStuck: l's delete, of a step or of its folder, failed and waits
+// for a retry.
+func deleteStuck(l *Lease) bool {
+	switch st := l.State.(type) {
+	case Deleting:
+		return st.Stuck != nil
+	case Removing:
+		return st.Stuck != nil
+	case Starting, Checking, Ready, Degraded, Failed, Shedding, SheddingAdded, Shed:
+	}
+	return false
+}
 
 // create makes a lease in Starting, or refuses with a reply.
 func (r *red) create(req ReqID, owner OwnerURI, name, ident string, plan FrozenPlan, asked map[string]string, key Key) *Lease {
@@ -200,7 +213,7 @@ func (r *red) use(l *Lease, w Waiter, inputs map[string]Hash, caller OwnerURI, c
 		r.s.Waits[l.ID] = append(r.s.Waits[l.ID], w)
 	}
 	switch st := l.State.(type) {
-	case Starting:
+	case Starting, Checking:
 	case Ready:
 		if rerun {
 			r.rerun(l, j)
@@ -210,8 +223,11 @@ func (r *red) use(l *Lease, w Waiter, inputs map[string]Hash, caller OwnerURI, c
 	case Shedding:
 		st.Resume = true
 		r.set(l, st)
+	case SheddingAdded:
+		st.Resume = true
+		r.set(l, st)
 	case Failed:
-		if highestUp(l) >= 0 {
+		if running(l) {
 			return // the cleanup's stops finish first; the waiter starts it then
 		}
 		r.next(l)
@@ -273,7 +289,7 @@ func (r *red) stop(in Stop) {
 
 func (r *red) rm(in Rm) {
 	if l := r.s.Leases[in.ID]; l != nil && in.Caller == l.Owner {
-		if st, ok := l.State.(Deleting); ok && st.Stuck != nil {
+		if deleteStuck(l) {
 			r.reissue(l) // the owner retries the delete that failed
 			r.reply(Reply{Req: in.Req, Lease: l.ID})
 			return

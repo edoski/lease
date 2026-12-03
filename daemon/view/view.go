@@ -291,7 +291,7 @@ func (d View) whyLease(st *core.State, l *core.Lease) string {
 	if dg, ok := l.State.(core.Degraded); ok {
 		fmt.Fprintf(&b, "degraded: %s: %s %s\n", dg.Step, dg.Cause.Kind, dg.Cause.Line)
 	}
-	if _, ok := l.State.(core.Deleting); ok {
+	if core.IsDeleting(l.State) {
 		if rf := core.Stuck(l); rf != nil {
 			fmt.Fprintf(&b, "deleting, stuck: %s\n", rf.Error())
 		}
@@ -344,6 +344,8 @@ func runText(r core.StepRun) string {
 		return "holds " + string(r.ID)
 	case core.Cloned:
 		return "cloned " + string(r.Mode)
+	case core.Lost:
+		return "may run, its start cut"
 	}
 	return "?"
 }

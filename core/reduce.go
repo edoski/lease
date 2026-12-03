@@ -274,7 +274,7 @@ func sortedLeases(s *State) []*Lease {
 
 func kindOf(st LeaseState) string {
 	switch st.(type) {
-	case Starting:
+	case Starting, Checking:
 		return "starting"
 	case Ready:
 		return "ready"
@@ -282,11 +282,11 @@ func kindOf(st LeaseState) string {
 		return "degraded"
 	case Failed:
 		return "failed"
-	case Shedding:
+	case Shedding, SheddingAdded:
 		return "shedding"
 	case Shed:
 		return "shed"
-	case Deleting:
+	case Deleting, Removing:
 		return "deleting"
 	}
 	return ""
@@ -305,14 +305,14 @@ func (r *red) settle() {
 				continue
 			}
 			switch st := l.State.(type) {
-			case Starting, Ready, Degraded, Failed:
+			case Starting, Checking, Ready, Degraded, Failed:
 				if d, ok := st.(Degraded); ok && d.Cause.Kind == KindStopFailed {
 					continue // retried by retryStuck, never here: each failure would issue the next stop at once
 				}
 				before := kindOf(l.State)
 				r.shed(l)
 				moved = moved || kindOf(l.State) != before
-			case Shedding, Shed, Deleting:
+			case Shedding, SheddingAdded, Shed, Deleting, Removing:
 			}
 		}
 	}

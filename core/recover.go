@@ -98,7 +98,7 @@ func lost(l *Lease) {
 		mayRun(l, st.Next)
 	case Shedding:
 		mayRun(l, st.Next)
-	case Ready, Degraded, Failed, Shed, Deleting:
+	case Checking, Ready, Degraded, Failed, SheddingAdded, Shed, Deleting, Removing:
 	}
 }
 
@@ -124,14 +124,8 @@ func mayRun(l *Lease, i int) {
 		return
 	}
 	switch l.Plan.Steps[i].(type) {
-	case Proc:
-		l.Runs[i] = ProcDown{}
-	case Job:
-		l.Runs[i] = JobDone{}
-	case Object:
-		l.Runs[i] = ObjectUp{Running: true}
-	case Template:
-		l.Runs[i] = Cloned{}
+	case Proc, Job, Object, Template:
+		l.Runs[i] = Lost{}
 	case Dir, Port, Need:
 	}
 }
@@ -140,31 +134,38 @@ func mayRun(l *Lease, i int) {
 func (r *red) reissue(l *Lease) {
 	switch st := l.State.(type) {
 	case Starting:
-		if st.Next < len(l.Plan.Steps) {
-			if _, need := l.Plan.Steps[st.Next].(Need); !need {
-				r.startStep(l, st.Next, false)
-				return
-			}
+		if _, need := l.Plan.Steps[st.Next].(Need); !need {
+			r.startStep(l, st.Next, false)
+			return
 		}
+		r.next(l)
+	case Checking:
 		r.next(l)
 	case Shedding:
 		if needsStop(l, st.Next) {
 			r.stopStep(l, st.Next)
 			return
 		}
-		r.afterInFlight(l, st)
+		r.afterInFlight(l, st.Resume)
+	case SheddingAdded:
+		if len(addedRunning(l)) > 0 {
+			r.stopAddedProcs(l)
+			return
+		}
+		r.afterInFlight(l, st.Resume)
 	case Failed:
 		r.cleanup(l)
 	case Deleting:
 		if st.Stuck != nil {
 			r.set(l, Deleting{Next: st.Next}) // retried now
 		}
-		if st.Next < 0 {
-			r.emit(l, RemoveLease{ID: l.ID, Key: l.Key})
-			return
-		}
 		step := l.Plan.Steps[st.Next]
 		r.emit(l, DeleteStep{ID: l.ID, Key: l.Key, Index: st.Next, Step: step, Run: l.Runs[st.Next], Mark: LeaseMark{l.ID, step.StepName()}})
+	case Removing:
+		if st.Stuck != nil {
+			r.set(l, Removing{}) // retried now
+		}
+		r.emit(l, RemoveLease{ID: l.ID, Key: l.Key})
 	case Ready, Degraded, Shed:
 	}
 }

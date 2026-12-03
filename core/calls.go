@@ -177,7 +177,7 @@ func (r *red) outsideWork(head *Call) bool {
 		}
 	}
 	for _, l := range sortedLeases(s) {
-		if _, starting := l.State.(Starting); starting && !r.leaseInTree(l, head.ID) {
+		if IsStarting(l.State) && !r.leaseInTree(l, head.ID) {
 			return true
 		}
 	}

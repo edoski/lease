@@ -21,7 +21,7 @@ import (
 // header opens every journal: a magic and the record format's major.
 const (
 	magic  = "lease-journal/"
-	major  = "1"
+	major  = "2"
 	header = magic + major + "\n"
 )
 
@@ -29,9 +29,11 @@ const (
 // that changes a record's shape bumps major and keeps the previous one here,
 // with a decoder that converts its records to today's shape; Open then
 // rewrites the log in the new major once at start, and the release after
-// drops the converter (docs/design.md §3, Storage).
+// drops the converter (docs/design.md §3, Storage). Major 2 gave the
+// sentinels of major 1 variants of their own (decodeV1).
 var readers = map[string]func([]byte) (core.Effect, error){
 	major: decode,
+	"1":   decodeV1,
 }
 
 const maxRecord = 64 << 20
@@ -39,7 +41,7 @@ const maxRecord = 64 << 20
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
 // ErrFormat: the file is not a journal of this format.
-var ErrFormat = errors.New("journal: not a lease-journal/1 file")
+var ErrFormat = errors.New("journal: not a lease-journal/" + major + " file, nor one of a major this release converts")
 
 // File is where the log appends: an open file, or the simulation's disk.
 type File interface {

@@ -135,11 +135,12 @@ func Reconcile(leases []core.Lease, calls []core.Call, scan Scan) (Recovery, err
 }
 
 // rebuild turns a plan.json record into a shed lease: Shed when nothing of
-// it runs, else Shedding from its highest running step, so the core stops
-// what runs (hooks first) and then sheds. A port another record claims is
-// given up; the lease takes a new one when it next starts.
+// it runs, else shedding from its running added procs or its highest
+// running step, so the core stops what runs (hooks first) and then sheds.
+// A step that runs with no handle that names it is Lost. A port another
+// record claims is given up; the lease takes a new one when it next starts.
 func rebuild(l *core.Lease, live []string, ports map[uint16]bool) {
-	running := -1
+	running, added := -1, false
 	for i, st := range l.Plan.Steps {
 		if c, ok := l.Runs[i].(core.PortClaimed); ok {
 			if ports[c.Port] {
@@ -152,24 +153,30 @@ func rebuild(l *core.Lease, live []string, ports map[uint16]bool) {
 		}
 		switch st.(type) {
 		case core.Proc:
-			last := core.ProcHandle{}
-			if down, ok := l.Runs[i].(core.ProcDown); ok {
-				last = down.Last
+			if down, ok := l.Runs[i].(core.ProcDown); ok && down.Last != (core.ProcHandle{}) {
+				l.Runs[i] = core.ProcDown{Last: down.Last}
+			} else {
+				l.Runs[i] = core.Lost{}
 			}
-			l.Runs[i] = core.ProcDown{Last: last}
 		case core.Job:
-			done, _ := l.Runs[i].(core.JobDone)
-			done.Live = false
-			l.Runs[i] = done
+			if done, ok := l.Runs[i].(core.JobDone); ok {
+				done.Live = false
+				l.Runs[i] = done
+			} else {
+				l.Runs[i] = core.Lost{}
+			}
 		case core.Object:
-			o, _ := l.Runs[i].(core.ObjectUp)
-			o.Running = true
-			l.Runs[i] = o
+			if o, ok := l.Runs[i].(core.ObjectUp); ok && o.H != (core.DriverHandle{}) {
+				o.Running = true
+				l.Runs[i] = o
+			} else {
+				l.Runs[i] = core.Lost{}
+			}
 		case core.Template:
-			if c, ok := l.Runs[i].(core.Cloned); ok && c.Key != "" {
+			if _, ok := l.Runs[i].(core.Cloned); ok {
 				continue // cloned: what carries its mark is no build of it
 			}
-			l.Runs[i] = core.Cloned{}
+			l.Runs[i] = core.Lost{}
 		case core.Dir, core.Port, core.Need:
 			continue
 		}
@@ -185,18 +192,21 @@ func rebuild(l *core.Lease, live []string, ports map[uint16]bool) {
 			ports[run.Port] = true
 		case core.ProcUp, core.ProcDown:
 			if slices.Contains(live, name) {
-				a.Run = core.ProcDown{}
+				a.Run = core.Lost{}
 				l.Added[name] = a
-				running = len(l.Plan.Steps)
+				added = true
 			}
 		default:
 		}
 	}
-	if running < 0 {
+	switch {
+	case added:
+		l.State = core.SheddingAdded{}
+	case running >= 0:
+		l.State = core.Shedding{Next: running}
+	default:
 		l.State = core.Shed{}
-		return
 	}
-	l.State = core.Shedding{Next: running}
 }
 
 // adopt folds what the scan saw into a recorded lease: an added proc whose
@@ -206,7 +216,7 @@ func rebuild(l *core.Lease, live []string, ports map[uint16]bool) {
 func adopt(l *core.Lease, live []string) {
 	for name, a := range l.Added {
 		if _, notYet := a.Run.(core.NotYet); notYet && slices.Contains(live, name) {
-			a.Run = core.ProcDown{}
+			a.Run = core.Lost{}
 			l.Added[name] = a
 		}
 	}

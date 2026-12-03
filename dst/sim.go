@@ -563,6 +563,8 @@ func kindOf(st core.LeaseState) string {
 	switch st := st.(type) {
 	case core.Starting:
 		return fmt.Sprintf("starting%d", st.Next)
+	case core.Checking:
+		return "checking"
 	case core.Ready:
 		return "ready"
 	case core.Degraded:
@@ -574,10 +576,17 @@ func kindOf(st core.LeaseState) string {
 			return fmt.Sprintf("shedding%d-resume", st.Next)
 		}
 		return fmt.Sprintf("shedding%d", st.Next)
+	case core.SheddingAdded:
+		if st.Resume {
+			return "shedding-added-resume"
+		}
+		return "shedding-added"
 	case core.Shed:
 		return "shed"
 	case core.Deleting:
 		return fmt.Sprintf("deleting%d", st.Next)
+	case core.Removing:
+		return "removing"
 	}
 	return "?"
 }

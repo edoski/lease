@@ -207,6 +207,8 @@ func stateOut(s core.LeaseState) union {
 	switch s := s.(type) {
 	case core.Starting:
 		return tag("starting", s)
+	case core.Checking:
+		return tag("checking", s)
 	case core.Ready:
 		return tag("ready", s)
 	case core.Degraded:
@@ -215,10 +217,14 @@ func stateOut(s core.LeaseState) union {
 		return tag("failed", s)
 	case core.Shedding:
 		return tag("shedding", s)
+	case core.SheddingAdded:
+		return tag("shedding-added", s)
 	case core.Shed:
 		return tag("shed", s)
 	case core.Deleting:
 		return tag("deleting", s)
+	case core.Removing:
+		return tag("removing", s)
 	}
 	return union{}
 }
@@ -287,6 +293,8 @@ func runOut(r core.StepRun) union {
 		return tag("need", r)
 	case core.Cloned:
 		return tag("cloned", r)
+	case core.Lost:
+		return tag("lost", r)
 	}
 	return union{}
 }
@@ -464,6 +472,8 @@ func stateIn(u union) (core.LeaseState, error) {
 		return nil, nil
 	case "starting":
 		return as[core.Starting](u)
+	case "checking":
+		return as[core.Checking](u)
 	case "ready":
 		return as[core.Ready](u)
 	case "degraded":
@@ -472,10 +482,14 @@ func stateIn(u union) (core.LeaseState, error) {
 		return as[core.Failed](u)
 	case "shedding":
 		return as[core.Shedding](u)
+	case "shedding-added":
+		return as[core.SheddingAdded](u)
 	case "shed":
 		return as[core.Shed](u)
 	case "deleting":
 		return as[core.Deleting](u)
+	case "removing":
+		return as[core.Removing](u)
 	}
 	return nil, unknown("state", u)
 }
@@ -567,6 +581,8 @@ func runIn(u union) (core.StepRun, error) {
 		return as[core.NeedHeld](u)
 	case "cloned":
 		return as[core.Cloned](u)
+	case "lost":
+		return as[core.Lost](u)
 	}
 	return nil, unknown("step run", u)
 }
@@ -585,12 +601,27 @@ func admissionIn(u union) (core.Admission, error) {
 	return nil, unknown("admission", u)
 }
 
-// EncodeLease is one lease's record on its own: the content of plan.json.
-func EncodeLease(l *core.Lease) []byte { return encode(core.JournalLease{Lease: *l}) }
+// EncodeLease is one lease's record on its own, after the journal's
+// header: the content of plan.json.
+func EncodeLease(l *core.Lease) []byte {
+	return append([]byte(header), encode(core.JournalLease{Lease: *l})...)
+}
 
-// DecodeLease reads what EncodeLease wrote.
+// DecodeLease reads what EncodeLease wrote, through the reader of its
+// header's major. A plan.json with no header is lease-journal/1's, which
+// wrote the record alone.
 func DecodeLease(b []byte) (core.Lease, error) {
-	e, err := decode(b)
+	read, payload := readers["1"], b
+	if m, rest, ok := bytes.Cut(b, []byte("\n")); ok && bytes.HasPrefix(m, []byte(magic)) {
+		if read, ok = readers[string(m[len(magic):])]; !ok {
+			return core.Lease{}, ErrFormat
+		}
+		payload = rest
+	}
+	if read == nil {
+		return core.Lease{}, ErrFormat
+	}
+	e, err := read(payload)
 	if err != nil {
 		return core.Lease{}, err
 	}
@@ -599,4 +630,70 @@ func DecodeLease(b []byte) (core.Lease, error) {
 		return core.Lease{}, fmt.Errorf("not a lease record")
 	}
 	return jl.Lease, nil
+}
+
+// ---------- lease-journal/1 ----------
+
+// decodeV1 reads a lease-journal/1 record. Its shape is v2's but for the
+// sentinels v2 gave variants of their own, which fromV1 converts. Open
+// rewrites a v1 log in v2 at start, and plan.json is rewritten as its
+// lease changes; drop this in the release after the one that ships v2
+// (docs/design.md §3, Storage).
+func decodeV1(b []byte) (core.Effect, error) {
+	e, err := decode(b)
+	if jl, ok := e.(core.JournalLease); ok && err == nil {
+		fromV1(&jl.Lease)
+		return jl, nil
+	}
+	return e, err
+}
+
+// fromV1 converts v1's sentinels: Starting{len(Steps)} was the listener
+// check, Shedding{len(Steps)} the added procs' stops and Deleting{-1} the
+// folder's removal; a run with no key or handle (Cloned{}, a running
+// ObjectUp{}, JobDone{}, ProcDown{}) was a start a crash cut, or a kill
+// that failed: it may run, and no handle names it.
+func fromV1(l *core.Lease) {
+	n := len(l.Plan.Steps)
+	switch st := l.State.(type) {
+	case core.Starting:
+		if st.Next == n {
+			l.State = core.Checking{}
+		}
+	case core.Shedding:
+		if st.Next == n {
+			l.State = core.SheddingAdded{Resume: st.Resume}
+		}
+	case core.Deleting:
+		if st.Next == -1 {
+			l.State = core.Removing{Stuck: st.Stuck}
+		}
+	default:
+	}
+	for i, r := range l.Runs {
+		l.Runs[i] = runFromV1(r)
+	}
+	for name, a := range l.Added {
+		a.Run = runFromV1(a.Run)
+		l.Added[name] = a
+	}
+}
+
+func runFromV1(r core.StepRun) core.StepRun {
+	lost := false
+	switch r := r.(type) {
+	case core.Cloned:
+		lost = r.Key == ""
+	case core.ObjectUp:
+		lost = r.Running && r.H == (core.DriverHandle{})
+	case core.JobDone:
+		lost = r.InputsHash == "" && len(r.Out) == 0 && !r.Live
+	case core.ProcDown:
+		lost = r.Last == (core.ProcHandle{}) && r.Exit == (core.ExitInfo{}) && len(r.SysV) == 0
+	default:
+	}
+	if lost {
+		return core.Lost{}
+	}
+	return r
 }

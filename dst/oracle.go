@@ -100,7 +100,7 @@ func (o *oracle) wantOf(l *core.Lease) core.Grade {
 				switch d.State.(type) {
 				case core.Shed:
 					g = max(g, core.GradeShed)
-				case core.Deleting:
+				case core.Deleting, core.Removing:
 				default:
 					g = max(g, core.GradeRun)
 				}
@@ -475,7 +475,7 @@ func (o *oracle) liveHold(hs []core.Holder) bool {
 			}
 		case core.HeldByLease:
 			if d := st.Leases[h.ID]; d != nil {
-				if _, del := d.State.(core.Deleting); !del {
+				if !core.IsDeleting(d.State) {
 					return true
 				}
 			}
@@ -520,7 +520,7 @@ func (o *oracle) unique() {
 				claim(c.Port, string(l.ID))
 			}
 		}
-		if _, del := l.State.(core.Deleting); !del {
+		if !core.IsDeleting(l.State) {
 			k := l.Owner.String() + " " + l.Name
 			if other, ok := names[k]; ok {
 				o.s.violate("I7", "%s and %s share owner and name %q", other, l.ID, l.Name)
@@ -627,7 +627,7 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 				}
 			}
 			for _, l := range sortedLeases(st) {
-				if _, starting := l.State.(core.Starting); starting {
+				if core.IsStarting(l.State) {
 					s.violate("I18", "quiet %s held while %s starts", held.ID, l.ID)
 					return
 				}
@@ -777,7 +777,7 @@ func (o *oracle) outsideWork(st *core.State, head *core.Call) bool {
 		}
 	}
 	for _, l := range st.Leases {
-		if _, starting := l.State.(core.Starting); starting {
+		if core.IsStarting(l.State) {
 			return true
 		}
 	}
@@ -847,7 +847,7 @@ func (o *oracle) othersLive(l *core.Lease) bool {
 		case core.HeldByLease:
 			if d := o.s.st.Leases[h.ID]; d != nil {
 				switch d.State.(type) {
-				case core.Shed, core.Deleting:
+				case core.Shed, core.Deleting, core.Removing:
 				default:
 					return true
 				}

@@ -22,28 +22,34 @@ import (
 // variants lists every variant of each sealed interface a record holds.
 var variants = map[reflect.Type][]any{
 	reflect.TypeFor[core.Holder]():     {core.HeldByOwner{}, core.HeldByLease{}, core.HeldByCall{}},
-	reflect.TypeFor[core.LeaseState](): {core.Starting{}, core.Ready{}, core.Degraded{}, core.Failed{}, core.Shedding{}, core.Shed{}, core.Deleting{}},
+	reflect.TypeFor[core.LeaseState](): {core.Starting{}, core.Checking{}, core.Ready{}, core.Degraded{}, core.Failed{}, core.Shedding{}, core.SheddingAdded{}, core.Shed{}, core.Deleting{}, core.Removing{}},
 	reflect.TypeFor[core.Step]():       {core.Dir{}, core.Port{}, core.Proc{}, core.Job{}, core.Object{}, core.Need{}, core.Template{}},
 	reflect.TypeFor[core.Probe]():      {core.ProbeNone{}, core.ProbeTCP{}, core.ProbeHTTP{}, core.ProbeCmd{}},
 	reflect.TypeFor[core.NeedTarget](): {core.NeedRecipe{}, core.NeedKind{}},
-	reflect.TypeFor[core.StepRun]():    {core.NotYet{}, core.DirMade{}, core.PortClaimed{}, core.ProcUp{}, core.ProcDown{}, core.JobDone{}, core.ObjectUp{}, core.NeedHeld{}, core.Cloned{}},
+	reflect.TypeFor[core.StepRun]():    {core.NotYet{}, core.DirMade{}, core.PortClaimed{}, core.ProcUp{}, core.ProcDown{}, core.JobDone{}, core.ObjectUp{}, core.NeedHeld{}, core.Cloned{}, core.Lost{}},
 	reflect.TypeFor[core.Admission]():  {core.Light{}, core.QuietWaiting{}, core.QuietHeld{}},
 }
 
 // rounds is the most variants any sealed interface has: a lone interface
 // field takes variant k%len, so k over 0..rounds-1 reaches every one.
-var rounds = func() int {
+var rounds = roundsOf(variants)
+
+func roundsOf(vs map[reflect.Type][]any) int {
 	n := 0
-	for _, vs := range variants {
-		n = max(n, len(vs))
+	for _, v := range vs {
+		n = max(n, len(v))
 	}
 	return n
-}()
+}
 
 // fill sets every field of v to a non-zero value. A slice or a map key of a
 // sealed interface holds every variant; a lone interface field takes
 // variant k, so k over 0..rounds-1 covers them all.
-func fill(v reflect.Value, k int) {
+func fill(v reflect.Value, k int) { fillFrom(variants, v, k) }
+
+// fillFrom is fill over the variants vs: today's, or a former major's.
+func fillFrom(variants map[reflect.Type][]any, v reflect.Value, k int) {
+	fill := func(v reflect.Value, k int) { fillFrom(variants, v, k) }
 	t := v.Type()
 	if t == reflect.TypeFor[core.OwnerURI]() {
 		o, _ := core.ParseOwner("t3:thread/" + strconv.Itoa(k))
@@ -102,16 +108,19 @@ func fill(v reflect.Value, k int) {
 	}
 }
 
-func fullLease(k int) core.Lease {
+func fullLease(k int) core.Lease { return leaseOf(variants, k) }
+func fullCall(k int) core.Call   { return callOf(variants, k) }
+
+func leaseOf(vs map[reflect.Type][]any, k int) core.Lease {
 	var l core.Lease
-	fill(reflect.ValueOf(&l).Elem(), k)
+	fillFrom(vs, reflect.ValueOf(&l).Elem(), k)
 	l.ID = core.LeaseID("app-" + strconv.Itoa(k))
 	return l
 }
 
-func fullCall(k int) core.Call {
+func callOf(vs map[reflect.Type][]any, k int) core.Call {
 	var c core.Call
-	fill(reflect.ValueOf(&c).Elem(), k)
+	fillFrom(vs, reflect.ValueOf(&c).Elem(), k)
 	c.ID = core.CallID(strconv.Itoa(100+k) + "@1")
 	return c
 }
@@ -265,8 +274,8 @@ func (h history) check(t *testing.T, data []byte, why string) {
 			want, wantValid = h.want[i], b
 		}
 	}
-	if wantValid == 0 && len(data) >= len("lease-journal/1\n") {
-		wantValid = len("lease-journal/1\n")
+	if wantValid == 0 && len(data) >= len("lease-journal/2\n") {
+		wantValid = len("lease-journal/2\n")
 	}
 	if valid != wantValid || len(leases) != len(want.leases) || len(calls) != len(want.calls) {
 		t.Fatalf("%s: replay kept %d bytes, %d leases, %d calls; want %d bytes, %d, %d", why, valid, len(leases), len(calls), wantValid, len(want.leases), len(want.calls))
@@ -295,7 +304,7 @@ func TestCutAtEveryByte(t *testing.T) {
 // A byte flipped inside a record stops replay before that record.
 func TestCorruptRecordStopsReplay(t *testing.T) {
 	h := sampleHistory(t)
-	start := len("lease-journal/1\n")
+	start := len("lease-journal/2\n")
 	for i, end := range h.bounds {
 		for _, at := range []int{start, start + 4, start + 8, (start + end) / 2, end - 1} {
 			data := bytes.Clone(h.data)

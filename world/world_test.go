@@ -188,7 +188,7 @@ func TestReconcileAdoptsMarksOfRecordedLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := r.Leases[0]
-	if !reflect.DeepEqual(got.Added["svc"].Run, core.StepRun(core.ProcDown{})) || got.Runs[5].(core.ObjectUp).Running {
+	if got.Added["svc"].Run != core.StepRun(core.Lost{}) || got.Runs[5].(core.ObjectUp).Running {
 		t.Fatalf("added svc %#v, object %#v", got.Added["svc"].Run, got.Runs[5])
 	}
 	if l.Added["svc"].Run != (core.StepRun(core.NotYet{})) {

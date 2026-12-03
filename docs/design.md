@@ -171,13 +171,16 @@ type Lease struct {
 type Added struct{ Step Step; Run StepRun } // a Proc, Port or Need, journaled like a step
 
 type LeaseState interface{ leaseState() }
-type Starting struct{ Next int }                 // Runs[:Next] are up
+type Starting struct{ Next int }                 // Runs[:Next] are up; step Next starts
+type Checking struct{}                           // every step is up; the URL check (I8) runs
 type Ready    struct{ At Instant; Load LoadStamp }
 type Degraded struct{ Step string; Cause Cause } // a step or added proc died, a probe or a URL check failed
 type Failed   struct{ Step string; Cause Cause; Tail []string }
 type Shedding struct{ Next int; Resume bool }    // Resume: a user arrived; finish step Next, then start
+type SheddingAdded struct{ Resume bool }         // the added procs stop, before any step
 type Shed     struct{ EndedSeen uint64 }         // 0, or the batch whose Ended read was journaled
 type Deleting struct{ Next int }                 // committed: no use can stop it now
+type Removing struct{}                           // committed, every step deleted: the folder goes
 
 type Cause struct{ Kind, Line string } // "exit", "probe", "oom", "job", "foreign", "toolchain", "not-ready", "checkout-gone"
 
@@ -239,6 +242,7 @@ type JobDone     struct{ InputsHash Hash; Out map[string]string }
 type ObjectUp    struct{ H DriverHandle; Running bool }
 type NeedHeld    struct{ ID LeaseID }
 type Cloned      struct{ Key Hash; Mode CloneMode }       // "cow" or "copy"
+type Lost        struct{}                                 // may run, no handle names it: a start a crash cut
 
 type ProcHandle   struct{ Pid int; StartUs int64; Unit string } // Unit: a scope with systemd, else ""
 type DriverHandle struct{ Driver string; Version int; Ref []byte }
@@ -300,22 +304,24 @@ func want(s *State, l *Lease) Grade {
 | From | Input | To | Effects |
 |---|---|---|---|
 | (none) | `get` with a new (owner, name) | `Starting{0}` | journal the lease, write `plan.json`, make step 0 |
-| `Starting{i}` | step i up | `Starting{i+1}` or `Ready` | at the end: URL check (I8), print exports |
+| `Starting{i}` | step i up | `Starting{i+1}`, after the last step `Checking` | at `Checking`: URL check (I8) |
+| `Checking` | every port answers from the lease | `Ready` | print exports |
 | `Starting{i}` | step i failed, or not ready within its `ReadyWithin` | `Failed` | stop started steps in reverse (hooks first), keep logs |
 | `Ready` | a step's or added proc's exit (not one a client's pending release stopped), a failed re-probe or URL check | `Degraded` | none; the next use converges |
 | `Degraded`, `Failed`, `Shed` | use by owner or holder | `Starting{first not up}` | resume, same folder and claims. A launcher (`Leaves`) that converges reruns over what it left running; only if the rerun fails are its leftovers stopped, hook first, and it runs once more. A launcher with `Converges` false has its `stop` hook run first, then reruns (eve: 8.4 s, data kept, P3). A proc step's leftovers are stopped, hook first, before it restarts. A restart whose stop of the leftovers fails starts nothing: `Failed{stop-failed}` (exit 4), the step kept as one that may still run, so the cleanup stops it again and it never runs twice |
-| `Starting`, `Ready`, `Degraded`, `Failed` | want ≤ Shed, or `lease stop` | `Shedding{n-1}` | stop added procs; per step in reverse its `stop` hook (the step is journaled down the moment the hook returns), then its procs and objects; remove scratch; release needs |
-| `Shedding{i}` | use by owner or holder | `Shedding{i, Resume}` | none: step i's effect is in flight |
-| `Shedding{i, Resume}` | step i's effect returns | `Starting{first not up}` | remaining shed steps dropped |
-| `Shedding{i}`, `Failed` | step i's or an added proc's stop fails: a signal the platform refuses, processes that survive `KILL`, a stop hook's leftovers, a container the engine does not stop | `Degraded{i, stop-failed}` | the step reads as one that may still run (a proc `ProcDown` with `ByLease` false), so the next stop names it again; the walk stops; a use waiting to resume and the `lease stop` waiting on the shed get `stop-failed` (exit 4). The release rule never re-sheds it on its own: `lease stop`, a use, or an owner batch an outside event triggered while want ≤ Shed retries |
+| `Starting`, `Checking`, `Ready`, `Degraded`, `Failed` | want ≤ Shed, or `lease stop` | `SheddingAdded` while an added proc runs, then `Shedding{i}` from the highest step that runs | stop added procs; per step in reverse its `stop` hook (the step is journaled down the moment the hook returns), then its procs and objects; remove scratch; release needs |
+| `Shedding{i}`, `SheddingAdded` | use by owner or holder | the same with `Resume` | none: step i's effect, or the added procs' stops, are in flight |
+| `Shedding{i, Resume}`, `SheddingAdded{Resume}` | that effect returns | `Starting{first not up}` | remaining shed steps dropped |
+| `Shedding{i}`, `SheddingAdded`, `Failed` | step i's or an added proc's stop fails: a signal the platform refuses, processes that survive `KILL`, a stop hook's leftovers, a container the engine does not stop | `Degraded{i, stop-failed}` | the step reads as one that may still run (a proc `ProcDown` with `ByLease` false), so the next stop names it again; the walk stops; a use waiting to resume and the `lease stop` waiting on the shed get `stop-failed` (exit 4). The release rule never re-sheds it on its own: `lease stop`, a use, or an owner batch an outside event triggered while want ≤ Shed retries |
 | `Shedding{0}` | done | `Shed{0}`, or `Shed{batch}` if want = Delete | for `Shed{batch}`: journal `ended-seen` |
 | `Shed{0}` | an Ended read, want = Delete | `Shed{batch}` | the same |
 | `Shed{b}` | a fresh Ended read from a batch after `b` that an outside event triggered (§5.3), `Epoch` unchanged | `Deleting{n-1}` | journal and fsync the commit; the (owner, name) pair is free from here (I7); each need's child nothing else holds is deleted with it |
 | `Shed{b}` | any other answer, or the epoch moved | `Shed{0}` | none |
-| any but `Deleting` | `lease rm` by owner, no other holder | `Deleting{n-1}` | stop every step by its stop signal and grace, then `KILL`; no hooks; each need's child nothing else holds is deleted with it |
-| `Deleting{i}` | use of its id | `Deleting{i}` | refuse: `gone` (exit 2) |
-| `Deleting{i}` | step i's delete, or the folder's removal (i = -1), fails | `Deleting{i, Stuck}` | nothing after it runs: the folder, `plan.json` and the port claims stay, no tombstone; `lease rm` gets `stop-failed` (exit 4). The next daemon start, the owner's `lease rm`, or an owner batch an outside event triggered retries step i. A stuck delete does not keep the daemon up |
-| `Deleting{0}` | done | removed | reclaim recorded SysV ids (§5.1); on Linux stop `lease-<key>.slice`, which stays active while empty (P5); free ports and fixed claims; tombstone |
+| any but `Deleting`, `Removing` | `lease rm` by owner, no other holder | `Deleting{n-1}` | stop every step by its stop signal and grace, then `KILL`; no hooks; each need's child nothing else holds is deleted with it |
+| `Deleting{i}`, `Removing` | use of its id | the same | refuse: `gone` (exit 2) |
+| `Deleting{i}`, `Removing` | step i's delete, or the folder's removal, fails | `Deleting{i, Stuck}`, `Removing{Stuck}` | nothing after it runs: the folder, `plan.json` and the port claims stay, no tombstone; `lease rm` gets `stop-failed` (exit 4). The next daemon start, the owner's `lease rm`, or an owner batch an outside event triggered retries it. A stuck delete does not keep the daemon up |
+| `Deleting{0}` | done | `Removing` | remove the lease's folder |
+| `Removing` | done | removed | reclaim recorded SysV ids (§5.1); on Linux stop `lease-<key>.slice`, which stays active while empty (P5); free ports and fixed claims; tombstone |
 | `Starting`, `Ready` | a job's `Inputs` hash changed, seen at use, no other call or holder live | `Starting{that job}` | rerun it and every later step. With another user live: serve as is, `WARN=<job> inputs changed; rerun when free` |
 
 **Teardown racing a new user.** During `Shedding`, the current step's effect finishes, bounded by its hook's `Within`; the rest is dropped and the lease resumes, inside the caller's `--max`. A graceful stop is never cut short, because a half-run `stop` can leave a runtime's state inconsistent (inferred). During `Shed` with a pending confirm, every use bumps the epoch, so the confirm is dropped. During `Deleting`, the delete is committed and `get <id>` answers `gone`; `get <recipe>` from a live owner makes a new lease with a fresh key under the same name, while the old one finishes deleting.
@@ -370,7 +376,7 @@ The deterministic simulation (DST) drives the real reducer with a seeded schedul
 
 Each invariant has a DST seed that fails when its guard is removed. Liveness, checked once a run goes quiet, and at each stop's, delete's and failed start's completion (nothing the core records as stopped, removed or never started still runs): **L1**, if every reference of a lease is Ended, the lease ends with no marked process, object, port, folder or SysV id; the daemon re-asks owners in batches (§5.3), so this holds while the daemon runs, not only at activation. **L2**, after a crash or idle exit, one reconcile pass at the next start makes journal and world agree: a marked thing of a live lease or call is adopted, one of a deleting lease destroyed, one of a call whose CLI is gone stopped, and one with no record is matched to its folder's `plan.json` and destroyed only after the two-step rule says its owner ended.
 
-**Storage.** An append-only redo log: each record is the whole resulting state of one lease or call after a transition, checksummed, and replay keeps the last valid record per id and stops at the first bad one. A newer release reads an older release's records without running the old reducer; a release that changes a record's shape converts the log once at start, through a converter keyed by the header's major, and drops the converter in the next release. A record naming a field the reading release lacks is refused, never zero-filled, so a new field is omitted when unused and an older release still reads the records that do not use it. One `plan.json` per lease folder, written at create and shed. A plain `get` pays zero fsyncs; a destructive effect or a new driver object pays one (5 ms p50, 12 ms p99 on APFS, E4-mac). A call's records pay none: a daemon crash loses nothing in the page cache, and a machine crash takes the call's processes with it. On OVH's NVMe one journal append plus fsync costs 4.2 ms p50 and 5.3 to 8.3 ms p99, and on APFS through the real journal 4.2 ms p50 and 8.3 to 11.4 ms p99 (unit L2, `docs/world.md`).
+**Storage.** An append-only redo log: each record is the whole resulting state of one lease or call after a transition, checksummed, and replay keeps the last valid record per id and stops at the first bad one. A newer release reads an older release's records without running the old reducer; a release that changes a record's shape converts the log once at start, through a converter keyed by the header's major, and drops the converter in the next release (`lease-journal/2` gave the first major's sentinels, such as `Starting{len(Steps)}` for the listener check, states and runs of their own). A record naming a field the reading release lacks is refused, never zero-filled, so a new field is omitted when unused and an older release still reads the records that do not use it. One `plan.json` per lease folder, written at create and shed: the journal's header, then the lease's record; one with no header is the first major's. A plain `get` pays zero fsyncs; a destructive effect or a new driver object pays one (5 ms p50, 12 ms p99 on APFS, E4-mac). A call's records pay none: a daemon crash loses nothing in the page cache, and a machine crash takes the call's processes with it. On OVH's NVMe one journal append plus fsync costs 4.2 ms p50 and 5.3 to 8.3 ms p99, and on APFS through the real journal 4.2 ms p50 and 8.3 to 11.4 ms p99 (unit L2, `docs/world.md`).
 
 **Daemon lifetime.** The daemon is socket-activated and exits when it supervises nothing: no lease has a live process or object, no call is open, nothing is starting, shedding, deleting or building, and no work is in hand (a connection, an effect, an owner batch, a request being planned or read; each holds one busy token until it ends). A delete stuck on a failed kill does not count: the next start retries it. Shed leases need no supervisor; their owners are asked at the next activation. Two OS facts shape the exit (P5). launchd starts the job at bootstrap with no client waiting, so every activation begins with an idle check: one non-blocking `accept` (through `SyscallConn().Control` and `syscall.Accept`, since Go's `SetDeadline` returns without calling `accept`), and an exit if nothing is pending and nothing is supervised. On the Mac the daemon also never exits sooner than 1 s after its launch, the floor `ThrottleInterval` 1 needs. So with nothing leased, `lease` runs zero processes. The cost: a shed lease whose owner ended keeps its folder until the next `lease` call, hours on a machine used daily (inferred).
 
