@@ -832,6 +832,11 @@ func legShadow(t *h) error {
 // ---------- quiet (Daedalus) ----------
 
 func legQuiet(t *h) error {
+	// the plain run must outlast its light window inside the quiet call's
+	// hold, or it starts as the quiet call ends and runs beside nothing
+	if min := time.Duration(core.LightWaitMax)*time.Second + 15*time.Second; *quietDur < min {
+		return fmt.Errorf("-quiet-for %v is too short: the plain run waits up to %ds, so the quiet call must last at least %v", *quietDur, core.LightWaitMax, min)
+	}
 	dir := filepath.Join(t.root, "quiet")
 	os.MkdirAll(dir, 0o700)
 	chrome := chromePath()
