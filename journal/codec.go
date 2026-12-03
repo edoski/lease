@@ -408,7 +408,6 @@ func planIn(w wPlan) (core.FrozenPlan, error) {
 			p.Steps[i] = s
 		}
 	}
-	pgBeforeKinds(&p)
 	return p, nil
 }
 
@@ -417,8 +416,8 @@ func planIn(w wPlan) (core.FrozenPlan, error) {
 // postmaster by its name and its INT, and gave it 60 s and an at-ready
 // record. Without this, a pg lease live across the upgrade would stop with
 // the default 10 s and, once KILLed, leak its SysV ids. The values are pg's
-// at that release, written here because journal imports no kind. Drop this
-// in the release after the one that ships it (docs/design.md §3, Storage).
+// at that release, written here because journal imports no kind. Every
+// such plan is v1's, so fromV1 runs it, and it goes with decodeV1.
 func pgBeforeKinds(p *core.FrozenPlan) {
 	pg := false
 	for _, st := range p.Steps {
@@ -653,9 +652,11 @@ func decodeV1(b []byte) (core.Effect, error) {
 // folder's removal; a run with no key or handle (Cloned{}, a running
 // ObjectUp{}, JobDone{}, ProcDown{}) was a start a crash cut, or a kill
 // that failed: it may run, and no handle names it. And v1 wrote every word
-// as a string, its run-time templates as ${…}: the plan's are parsed here.
+// as a string, its run-time templates as ${…}: the plan's are parsed here;
+// and a pg plan from before steps carried their kind gets pg's.
 func fromV1(l *core.Lease) {
 	wordsFromV1(&l.Plan)
+	pgBeforeKinds(&l.Plan)
 	n := len(l.Plan.Steps)
 	switch st := l.State.(type) {
 	case core.Starting:
