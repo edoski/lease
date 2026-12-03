@@ -82,15 +82,7 @@ func leaseIn(st *core.State, target string, owner core.OwnerURI) *core.Lease {
 	if l := st.Leases[core.LeaseID(target)]; l != nil {
 		return l
 	}
-	var found *core.Lease
-	for _, l := range st.Leases {
-		if l.Owner == owner && l.Name == target {
-			if _, del := l.State.(core.Deleting); !del {
-				found = l
-			}
-		}
-	}
-	return found
+	return core.ByName(st, owner, target)
 }
 
 // ---------- get ----------
@@ -159,7 +151,7 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 				pl.name = name
 			}
 			id, p := d.newReq(c, r)
-			if l := d.byName(owner, pl.name); l != nil {
+			if l := core.ByName(d.exe.State(), owner, pl.name); l != nil {
 				p.reused = isReady(l) && l.Ident == pl.ident
 			}
 			if r.Ctx != nil {
@@ -186,15 +178,6 @@ func portSteps(p core.FrozenPlan) int {
 		}
 	}
 	return n
-}
-
-func (d *Daemon) byName(owner core.OwnerURI, name string) *core.Lease {
-	for _, l := range d.exe.State().Leases {
-		if _, del := l.State.(core.Deleting); !del && l.Owner == owner && l.Name == name {
-			return l
-		}
-	}
-	return nil
 }
 
 // ---------- stop, rm ----------
@@ -239,7 +222,7 @@ func (d *Daemon) stopOrRmAs(c *wire.Conn, r *wire.Request, l *core.Lease, caller
 	p.lease = l.ID
 	if dl, deleting := l.State.(core.Deleting); deleting && dl.Stuck == nil && r.Op == wire.OpRm && l.Owner == caller {
 		delete(d.pend, id) // already committed: answer once it is gone, as a retried rm
-		p.until = "gone"
+		p.until = untilGone
 		d.until = append(d.until, p)
 		return
 	}
@@ -399,9 +382,9 @@ func (d *Daemon) Reply(rep core.Reply) {
 		if rep.Refusal != nil {
 			break
 		}
-		p.until = "shed"
+		p.until = untilShed
 		if p.req.Op == wire.OpRm {
-			p.until = "gone"
+			p.until = untilGone
 		}
 		d.until = append(d.until, p)
 		return

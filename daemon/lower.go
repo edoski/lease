@@ -85,22 +85,27 @@ func stringParams(p map[string]string) map[string]any {
 	return out
 }
 
-var recipeMu sync.Mutex
+// recipeCache is the lease.toml files parsed so far, by their content.
+type recipeCache struct {
+	mu    sync.Mutex
+	files map[core.Hash]*core.RecipeFile
+}
 
 // recipeFile parses a lease.toml, cached by its content.
 func (d *Daemon) recipeFile(b []byte) (*core.RecipeFile, core.Hash, *core.Refusal) {
 	sum := sha256.Sum256(b)
 	blob := core.Hash(hex.EncodeToString(sum[:]))
-	recipeMu.Lock()
-	defer recipeMu.Unlock()
-	if f, ok := d.recipes[blob]; ok {
+	c := d.recipes
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if f, ok := c.files[blob]; ok {
 		return f, blob, nil
 	}
 	f, err := core.ParseRecipes(b)
 	if err != nil {
 		return nil, "", refusalOf(err, "lease.toml: ")
 	}
-	d.recipes[blob] = f
+	c.files[blob] = f
 	return f, blob, nil
 }
 
@@ -230,7 +235,7 @@ func (d *Daemon) lower(e core.Lower) core.Input {
 		}
 		family := ""
 		if e.Source.Checkout != "" {
-			family = repoID(string(e.Source.Checkout)) + "#" + recipe + "." + e.Need.Name
+			family = d.repoID(string(e.Source.Checkout)) + "#" + recipe + "." + e.Need.Name
 		}
 		pl, rf := d.lowerKind(t.Kind, params, e.Source.Checkout, family, e.PATH, 10*time.Minute)
 		if rf != nil {
@@ -262,12 +267,10 @@ func loginMap(vs []core.EnvVar) map[string]string {
 	return out
 }
 
-var repoIDs sync.Map
-
 // repoID names a checkout's repository the same in every worktree: its
 // root commit (kind.Machine.Family).
-func repoID(checkout string) string {
-	if v, ok := repoIDs.Load(checkout); ok {
+func (d *Daemon) repoID(checkout string) string {
+	if v, ok := d.repos.Load(checkout); ok {
 		return v.(string)
 	}
 	out, err := exec1("git", "-C", checkout, "rev-list", "--max-parents=0", "HEAD")
@@ -275,7 +278,7 @@ func repoID(checkout string) string {
 	if err != nil || id == "" {
 		id = "unknown"
 	}
-	repoIDs.Store(checkout, id)
+	d.repos.Store(checkout, id)
 	return id
 }
 

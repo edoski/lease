@@ -8,8 +8,9 @@ import (
 
 // Requests from CLIs: get, use, stop, rm, and --max.
 
-func (r *red) byName(owner OwnerURI, name string) *Lease {
-	for _, l := range sortedLeases(r.s) {
+// ByName is owner's lease called name, deleting ones aside: at most one (I7).
+func ByName(s *State, owner OwnerURI, name string) *Lease {
+	for _, l := range sortedLeases(s) {
 		if l.Owner == owner && l.Name == name && !isDeleting(l) { // guard:I7
 			return l
 		}
@@ -85,7 +86,7 @@ func (r *red) get(in Get) {
 		r.refuseWith(in.Req, &Refusal{Class: ClassRefused, Cause: fmt.Sprintf("--for %s, which has ended", in.Owner), Next: "lease get without --for"})
 		return
 	}
-	l := r.byName(in.Owner, in.Name)
+	l := ByName(r.s, in.Owner, in.Name)
 	if l == nil {
 		if l = r.create(in.Req, in.Owner, in.Name, in.Ident, in.Plan, in.Asked, in.Key); l == nil {
 			return

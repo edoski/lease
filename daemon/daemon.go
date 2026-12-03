@@ -74,11 +74,13 @@ type Daemon struct {
 	stopping  map[core.CallID]bool // StopCall in flight
 	until     []*pending           // stop and rm, answered once done
 	owners    *owners
-	recipes   map[core.Hash]*core.RecipeFile
 	members   map[core.Key][]core.ProcHandle // the last scan's members, for I8
 	exiting   bool
 
-	inputs *inputCache
+	// read off the loop too, each guarding itself
+	inputs  *inputCache
+	recipes *recipeCache
+	repos   sync.Map // a checkout -> its repository's id (repoID)
 
 	mu       sync.Mutex // guards objPorts, read by the I8 check
 	objPorts map[uint16]core.LeaseMark
@@ -103,12 +105,20 @@ type pending struct {
 	reused bool
 	timer  *time.Timer
 	lease  core.LeaseID
-	until  string // "shed" or "gone": stop and rm answer once their lease is
+	until  until // stop and rm: what they answer at
 	call   core.CallID
 	freed  int64
 	head   string // the caller's HEAD, for the drift warning
 	hold   *core.Lease
 }
+
+// until is what a stop or rm waits for before it answers.
+type until uint8
+
+const (
+	untilShed until = iota + 1 // the lease shed, deleting, or resumed by a use meanwhile
+	untilGone                  // the lease gone
+)
 
 // build is a daemon of deps with no executor yet.
 func build(deps Deps) *Daemon {
@@ -118,7 +128,7 @@ func build(deps Deps) *Daemon {
 		loop: make(chan func(), 4096),
 		pend: map[core.ReqID]*pending{}, calls: map[core.CallID]*callConn{},
 		ends: map[core.CallID][]*pending{}, stoppedOf: map[core.CallID][]string{},
-		execRoots: map[core.CallID][]core.ProcHandle{}, recipes: map[core.Hash]*core.RecipeFile{},
+		execRoots: map[core.CallID][]core.ProcHandle{}, recipes: &recipeCache{files: map[core.Hash]*core.RecipeFile{}},
 		members: map[core.Key][]core.ProcHandle{}, stopping: map[core.CallID]bool{},
 		objPorts: map[uint16]core.LeaseMark{}, inputs: newInputCache(),
 	}
@@ -389,7 +399,7 @@ func (d *Daemon) afterReduce() {
 		}
 		done := l == nil
 		resumed := false
-		if p.until == "shed" && l != nil {
+		if p.until == untilShed && l != nil {
 			_, shedding := l.State.(core.Shedding)
 			_, shed := l.State.(core.Shed)
 			resumed = !shedding && !shed
@@ -400,7 +410,7 @@ func (d *Daemon) afterReduce() {
 			continue
 		}
 		r := wire.Reply{ID: p.req.ID, Lease: string(p.lease)}
-		if p.until == "gone" {
+		if p.until == untilGone {
 			r.Text = fmt.Sprintf("REMOVED=%s FREED=%d", p.lease, p.freed)
 		} else {
 			r.Text = "SHED=" + string(p.lease)

@@ -350,7 +350,7 @@ func (r *red) addedLowered(l *Lease, in Lowered) {
 		return
 	}
 	name := l.Name + "." + in.Added
-	c := r.byName(l.Owner, name)
+	c := ByName(r.s, l.Owner, name)
 	if c == nil {
 		if c = r.create(0, l.Owner, name, in.Ident, in.Plan, in.Asked, in.Key); c == nil {
 			delete(l.Added, in.Added)
