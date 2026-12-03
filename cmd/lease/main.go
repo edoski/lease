@@ -15,6 +15,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -459,6 +460,9 @@ func api(args []string) int {
 	body := "{}"
 	if len(args) > 1 {
 		body = args[1]
+	}
+	if !json.Valid([]byte(body)) {
+		refused("bad params: the body is not JSON", "lease api <method> '<json>'")
 	}
 	c := newClient()
 	rep := c.do(&wire.Request{Op: wire.OpAPI, Method: args[0], Body: []byte(body)}, nil, nil)

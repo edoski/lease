@@ -69,7 +69,7 @@ The Mac's install, the window's checker (`scripts/shadowcheck`), the acting swit
 
 ## For E3 (eve's `lease` adapter)
 
-- `lease-client/1` is `lease api <method> '<json>'` from a member, or JSON lines on `~/.lease/d.sock` (`{"id":1,"op":"api","method":"…","body":{…}}`). The caller is whichever lease its peer pid is a member of.
+- `lease-client/1` is `lease api <method> '<json>'` from a member (a body that is no JSON is refused, `refused: bad params`), or JSON lines on `~/.lease/d.sock` (`{"id":1,"op":"api","method":"…","body":{…}}`). The caller is whichever lease its peer pid is a member of.
   - `hello` → `{protocol, lease, step, dir, dirs:{name:path}, methods, added:{name:{kind, state, port|pid|lease}}}`.
   - `port {name}` → `{port}`; `spawn {name, argv, cwd, env:{}, ready, ready_within, stop, stop_within, stop_signal}` → `{pid}` once ready, `argv[0]` absolute, `stop_signal` one of `TERM` (the default), `INT`, `QUIT`, `HUP` as in a recipe and anything else refused, `ready` as a recipe's (`tcp:<port name or number>`, `http:<port>/<path>` ready on a 2xx or 3xx, `cmd:<argv>`); `need {name, kind, params}` (or `recipe` with string params) → `{exports}` once the child lease is ready; `release {name}` → `{}`.
   - A `need`'s child is `<lease>.<name>`, held by the lease. Its `release`, and the lease's delete, delete the child when nothing else holds it: an explicit removal, like `rm`, outside I5's two reads. A recipe's `needs` child goes with its parent's delete the same way.
