@@ -479,6 +479,13 @@ func (noImage) Resolve(_ context.Context, ref, _ string) (string, error) {
 	return "", fmt.Errorf("%s: not found", ref)
 }
 
+// noEngineCause is how the container kind fails a start on a machine with
+// no engine.
+func noEngineCause() core.Cause {
+	_, f := container.Kind{Driver: noImage{}, NoEngine: true}.StartObject(context.Background(), "k0001", core.LeaseMark{}, nil)
+	return f.Cause
+}
+
 // ---------- step helpers ----------
 
 func run(args ...string) func(h *lines) { return func(h *lines) { h.cli(args...) } }
@@ -620,6 +627,9 @@ run = ["${frob}"]
 	{name: "no container engine", steps: []func(*lines){run("get", "container", "image=redis")}},
 	{name: "container refusals", steps: []func(*lines){
 		withContainers, run("get", "container", "image=nope"), run("get", "container", "frob=1"),
+	}},
+	{name: "a container start with no engine", steps: []func(*lines){
+		withContainers, failStep("ctr", noEngineCause()), run("get", "container", "image=redis"),
 	}},
 
 	// ---------- the core's ----------

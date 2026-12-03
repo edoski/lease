@@ -107,12 +107,13 @@ func Refuse(c Class, format string, a ...any) *Refusal {
 
 // stepRefusal is what a step's failure with cause c answers its waiters:
 // a failed start, a failed stop, a foreign listener or a mismatch, named by
-// lease and step. A start-failed line also names the cause's kind.
+// lease and step. A start-failed line also names the cause's kind. The
+// cause's own next command, when it has one, replaces the class's.
 func stepRefusal(id LeaseID, step string, c Cause) *Refusal {
 	class := c.Class()
 	cause := string(id) + ": " + step + " " + c.Line
 	if class == ClassStartFailed {
 		cause = string(id) + ": " + string(c.Kind) + ": " + step + " " + c.Line
 	}
-	return &Refusal{Class: class, Cause: cause, Lease: id, Step: step}
+	return &Refusal{Class: class, Cause: cause, Next: c.Next, Lease: id, Step: step}
 }

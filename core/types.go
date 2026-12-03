@@ -205,6 +205,7 @@ func (Deleting) leaseState() {}
 type Cause struct {
 	Kind CauseKind
 	Line string
+	Next string `json:",omitempty"` // the command that fixes it, when the cause knows one; else its class's
 }
 
 // CauseKind names a cause; its string is journaled.

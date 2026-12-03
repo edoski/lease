@@ -42,7 +42,7 @@ func (r *red) next(l *Lease) {
 		case Port:
 			p, ok := r.claim(Claim{Lease: l.ID})
 			if !ok {
-				r.fail(l, i, Cause{KindForeign, "no free port in the band"}, nil)
+				r.fail(l, i, Cause{Kind: KindForeign, Line: "no free port in the band"}, nil)
 				return
 			}
 			l.Runs[i] = PortClaimed{Port: p}
@@ -78,7 +78,7 @@ func (r *red) claim(c Claim) (uint16, bool) {
 func (r *red) startStep(l *Lease, i int, rerun bool) {
 	step, err := expandStep(r.s, l, l.Plan.Steps[i])
 	if err != nil {
-		r.fail(l, i, Cause{KindJob, err.Error()}, nil)
+		r.fail(l, i, Cause{Kind: KindJob, Line: err.Error()}, nil)
 		return
 	}
 	_, notYet := l.Runs[i].(NotYet)
@@ -176,11 +176,11 @@ func (r *red) lowered(l *Lease, in Lowered) {
 	c := r.byName(l.Owner, name)
 	if c == nil {
 		if c = r.create(0, l.Owner, name, in.Ident, in.Plan, in.Asked, in.Key); c == nil {
-			r.fail(l, in.Index, Cause{KindNeed, "refused: " + name}, nil)
+			r.fail(l, in.Index, Cause{Kind: KindNeed, Line: "refused: " + name}, nil)
 			return
 		}
 	} else if c.Ident != in.Ident {
-		r.fail(l, in.Index, Cause{KindNeed, fmt.Sprintf("conflict: %s was made with %q", c.ID, c.Ident)}, nil)
+		r.fail(l, in.Index, Cause{Kind: KindNeed, Line: fmt.Sprintf("conflict: %s was made with %q", c.ID, c.Ident)}, nil)
 		return
 	}
 	l.Runs[in.Index] = NeedHeld{ID: c.ID}
@@ -319,7 +319,7 @@ func (r *red) failDependents(l *Lease) {
 	for _, d := range sortedLeases(r.s) {
 		if st, ok := d.State.(Starting); ok && st.Next < len(d.Runs) {
 			if h, ok := d.Runs[st.Next].(NeedHeld); ok && h.ID == l.ID {
-				r.fail(d, st.Next, Cause{KindNeed, fmt.Sprintf("%s failed", l.ID)}, nil)
+				r.fail(d, st.Next, Cause{Kind: KindNeed, Line: fmt.Sprintf("%s failed", l.ID)}, nil)
 			}
 		}
 	}
@@ -365,7 +365,7 @@ func (r *red) firstNotUp(l *Lease) int {
 }
 
 func (r *red) notMine(l *Lease, lst Listener) {
-	c := Cause{KindForeign, fmt.Sprintf("port %d answers from outside %s", lst.Port, l.ID)}
+	c := Cause{Kind: KindForeign, Line: fmt.Sprintf("port %d answers from outside %s", lst.Port, l.ID)}
 	next := ""
 	if !lst.Found {
 		c.Line = fmt.Sprintf("nothing listens on port %d", lst.Port)
@@ -558,6 +558,6 @@ func (r *red) degrade(l *Lease, in Exited) {
 		if in.Exit.OOM {
 			kind = KindOOM
 		}
-		r.set(l, Degraded{Step: in.Step, Cause: Cause{kind, fmt.Sprintf("exit %d", in.Exit.Code)}})
+		r.set(l, Degraded{Step: in.Step, Cause: Cause{Kind: kind, Line: fmt.Sprintf("exit %d", in.Exit.Code)}})
 	}
 }

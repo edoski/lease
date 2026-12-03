@@ -182,6 +182,11 @@ $ lease get container frob=1
 lease: refused: bad params: container takes no frob
 exit 2
 
+## a container start with no engine
+$ lease get container image=redis
+lease: start-failed: container-k0001: toolchain: ctr no container engine on this machine; next: lease setup container
+exit 4
+
 ## a job fails
 $ lease get dev
 lease: start-failed: dev-k0001: job: up up exited 1; next: lease logs dev-k0001 up

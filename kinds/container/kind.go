@@ -344,7 +344,7 @@ func probeOf(s Spec) (*Port, string, error) {
 // and carries the object's last log lines.
 func (k Kind) StartObject(ctx context.Context, key core.Key, m core.LeaseMark, raw []byte) (core.ObjectUp, *kind.Failed) {
 	if k.NoEngine {
-		return core.ObjectUp{}, &kind.Failed{Cause: core.Cause{Kind: core.KindToolchain, Line: noEngine}}
+		return core.ObjectUp{}, &kind.Failed{Cause: core.Cause{Kind: core.KindToolchain, Line: noEngine, Next: "lease setup container"}}
 	}
 	var s Spec
 	if err := json.Unmarshal(raw, &s); err != nil {
