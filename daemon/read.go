@@ -118,16 +118,7 @@ func (d *Daemon) ls(st *core.State, r *wire.Request) string {
 			fmt.Fprintf(&b, "    %s\n", line)
 		}
 		if r.All {
-			a := st.Answers[l.Owner]
-			why := a.Why
-			if why == "" {
-				why = "unknown"
-			}
-			var holders []string
-			for h := range l.Holds {
-				holders = append(holders, holderText(h))
-			}
-			sort.Strings(holders)
+			why, holders := ownerAndHolders(st, l)
 			fmt.Fprintf(&b, "    owner: %s; holders: %s; want: %s; folder: %s\n", why, orNone(holders), gradeText(core.Want(st, l)), sizeText(duBytes(d.leaseDir(l.Key))))
 		}
 	}
@@ -238,10 +229,10 @@ func (d *Daemon) why(st *core.State, what string) (string, int) {
 	return "not leased: " + what + "\n", wire.ExitOK
 }
 
-func (d *Daemon) whyLease(st *core.State, l *core.Lease) string {
-	var b strings.Builder
-	a := st.Answers[l.Owner]
-	why := a.Why
+// ownerAndHolders is a lease's owner answer, "unknown" when it has none,
+// and its holders, sorted.
+func ownerAndHolders(st *core.State, l *core.Lease) (string, []string) {
+	why := st.Answers[l.Owner].Why
 	if why == "" {
 		why = "unknown"
 	}
@@ -250,6 +241,12 @@ func (d *Daemon) whyLease(st *core.State, l *core.Lease) string {
 		holders = append(holders, holderText(h))
 	}
 	sort.Strings(holders)
+	return why, holders
+}
+
+func (d *Daemon) whyLease(st *core.State, l *core.Lease) string {
+	var b strings.Builder
+	why, holders := ownerAndHolders(st, l)
 	fmt.Fprintf(&b, "lease %s (%s), %s, owner %s (%s)\n", l.ID, l.Ident, core.StateName(l.State), l.Owner, why)
 	if f, ok := l.State.(core.Failed); ok {
 		fmt.Fprintf(&b, "failed: %s: %s %s\n", f.Step, f.Cause.Kind, f.Cause.Line)

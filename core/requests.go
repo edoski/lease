@@ -246,46 +246,43 @@ func (r *red) rerun(l *Lease, j int) {
 }
 
 func (r *red) stop(in Stop) {
-	l := r.s.Leases[in.ID]
-	if l == nil || isDeleting(l) {
-		r.refuse(in.Req, in.ID, Refused, "gone: %s", in.ID)
-		return
+	if l := r.ownerEnds(in.Req, in.ID, in.Caller); l != nil {
+		r.shed(l)
+		r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Line: "shedding"})
 	}
-	if in.Caller != l.Owner {
-		r.refuse(in.Req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
-		return
-	}
-	if held(r.s, l) { // guard:I4
-		r.refuse(in.Req, l.ID, Refused, "refused: %s is held", l.ID)
-		return
-	}
-	r.shed(l)
-	r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Line: "shedding"})
 }
 
 func (r *red) rm(in Rm) {
-	l := r.s.Leases[in.ID]
-	if l != nil && in.Caller == l.Owner {
+	if l := r.s.Leases[in.ID]; l != nil && in.Caller == l.Owner {
 		if st, ok := l.State.(Deleting); ok && st.Stuck != nil {
 			r.reissue(l) // the owner retries the delete that failed
 			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Line: "removing " + string(l.ID)})
 			return
 		}
 	}
-	if l == nil || isDeleting(l) {
-		r.refuse(in.Req, in.ID, Refused, "gone: %s", in.ID)
-		return
+	if l := r.ownerEnds(in.Req, in.ID, in.Caller); l != nil {
+		r.commitDelete(l)
+		r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Line: "removed " + string(l.ID)})
 	}
-	if in.Caller != l.Owner {
-		r.refuse(in.Req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
-		return
+}
+
+// ownerEnds is the lease a stop or an rm may end: one not being deleted,
+// asked by its owner, that nothing holds. Otherwise it refuses and is nil.
+func (r *red) ownerEnds(req ReqID, id LeaseID, caller OwnerURI) *Lease {
+	l := r.s.Leases[id]
+	if l == nil || isDeleting(l) {
+		r.refuse(req, id, Refused, "gone: %s", id)
+		return nil
+	}
+	if caller != l.Owner {
+		r.refuse(req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
+		return nil
 	}
 	if held(r.s, l) { // guard:I4
-		r.refuse(in.Req, l.ID, Refused, "refused: %s is held", l.ID)
-		return
+		r.refuse(req, l.ID, Refused, "refused: %s is held", l.ID)
+		return nil
 	}
-	r.commitDelete(l)
-	r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Line: "removed " + string(l.ID)})
+	return l
 }
 
 func (r *red) expire(req ReqID) {
