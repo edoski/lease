@@ -577,7 +577,9 @@ func brief(in core.Input) string {
 	case core.Use:
 		return fmt.Sprintf("%s by %s call %s req=%d", in.ID, in.Caller, in.Call, in.Req)
 	case core.Open:
-		return fmt.Sprintf("call %s exec %s quiet %v req=%d", in.Call.ID, in.Call.Exec, in.Quiet, in.Req)
+		return fmt.Sprintf("call %s exec %s ask %T%v req=%d", in.Call.ID, in.Call.Exec, in.Ask, in.Ask, in.Req)
+	case core.Capacity:
+		return fmt.Sprintf("idle %d of %d using %v", in.IdleMilli, in.Cores, in.Using)
 	case core.End:
 		return string(in.Call)
 	case core.Exited:

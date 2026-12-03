@@ -538,31 +538,75 @@ type ExitInfo struct {
 	ByLease bool // the core stopped it, with its whole step: nothing is left
 }
 
-// ---------- calls, quiet, the whole state ----------
+// ---------- calls, admission, the whole state ----------
 
 type Call struct {
-	ID       CallID
-	CLI      ProcHandle // the call lives exactly as long as this process (I12)
-	Owner    OwnerURI
-	Admitted CallID  // the call whose TMPDIR the caller carried; "" if none (§4.4)
-	Exec     LeaseID // exec only: the lease whose unit runs the command
-	Uses     []LeaseID
-	Ports    []uint16
-	Quiet    QuietState
-	Stuck    *Cause `json:",omitempty"` // an ended call whose stop failed; the next start retries it
+	ID        CallID
+	CLI       ProcHandle // the call lives exactly as long as this process (I12)
+	Owner     OwnerURI
+	Admitted  CallID  // the call whose TMPDIR the caller carried; "" if none (§4.4)
+	Exec      LeaseID // exec only: the lease whose unit runs the command
+	Uses      []LeaseID
+	Ports     []uint16
+	Admission Admission
+	Stuck     *Cause `json:",omitempty"` // an ended call whose stop failed; the next start retries it
 }
 
-//go-sumtype:decl QuietState
+// Milli is CPU in thousandths of a core: 1000 is one core kept busy.
+type Milli int
 
-type QuietState interface{ quietState() }
+//go-sumtype:decl Admission
 
-type NoQuiet struct{}
+// Admission is a call's class and where it stands in admission (§4.4).
+// Light work never waits on the machine; quiet work runs alone; heavy work
+// runs as much at once as the machine has room for.
+type Admission interface{ admission() }
+
+// Light: neither --quiet nor --heavy, or a call inside a running call's
+// tree, whose admission covers it (I15).
+type Light struct{}
+
+// QuietWaiting and QuietHeld: --quiet, queued, then holding the one
+// exclusive grant.
 type QuietWaiting struct{}
 type QuietHeld struct{ Since Instant }
 
-func (NoQuiet) quietState()      {}
-func (QuietWaiting) quietState() {}
-func (QuietHeld) quietState()    {}
+// HeavyWaiting and HeavyRunning: --heavy, queued, then running. Work names
+// what the call runs; Demand is the CPU the daemon expects it to use, from
+// what it learned of Work, or the machine's every core when it knows none.
+type HeavyWaiting struct {
+	Work   string
+	Demand Milli
+}
+type HeavyRunning struct {
+	Since  Instant
+	Work   string
+	Demand Milli
+}
+
+func (Light) admission()        {}
+func (QuietWaiting) admission() {}
+func (QuietHeld) admission()    {}
+func (HeavyWaiting) admission() {}
+func (HeavyRunning) admission() {}
+
+//go-sumtype:decl Ask
+
+// Ask is what an Open asks for: Light, QuietWaiting or HeavyWaiting.
+type Ask interface{ ask() }
+
+func (Light) ask()        {}
+func (QuietWaiting) ask() {}
+func (HeavyWaiting) ask() {}
+
+// Capacity is the machine's CPU as the daemon last sampled it, over the
+// last interval: its cores, the CPU nobody used, and what each running
+// heavy call's tree used (§4.4).
+type Capacity struct {
+	Cores     int
+	IdleMilli Milli
+	Using     map[CallID]Milli
+}
 
 // Claim: exactly one of Lease or Call is set.
 type Claim struct {
@@ -585,10 +629,11 @@ type State struct {
 	Calls   map[CallID]*Call
 	Answers map[OwnerURI]Answer
 	Ports   map[uint16]Claim
-	QuietQ  []CallID // FIFO; the head holds quiet once admitted
-	Batch   uint64   // the last owner batch sent (§5.3)
+	Batch   uint64 // the last owner batch sent (§5.3)
 
 	// Not journaled: they die with the daemon's connections and sources.
+	Queue      []CallID // quiet and heavy calls waiting for admission, in arrival order
+	Capacity   Capacity // the last sample (Capacity); zero until one arrives
 	Waits      map[LeaseID][]Wait
 	CallWaits  map[CallID]ReqID    // an open waiting for quiet or its exec lease
 	ending     map[CallID]Call     // an ended call's record while its StopCall runs or after it failed (Stuck)

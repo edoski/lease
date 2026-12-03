@@ -86,7 +86,7 @@ func Reconcile(leases []core.Lease, calls []core.Call, scan Scan) (Recovery, err
 			continue
 		}
 		if h, ok := callHandle(id); ok {
-			r.Calls = append(r.Calls, core.Call{ID: id, CLI: h, Quiet: core.NoQuiet{}})
+			r.Calls = append(r.Calls, core.Call{ID: id, CLI: h, Admission: core.Light{}})
 			r.Marked = append(r.Marked, id)
 			cids[id] = true
 		}

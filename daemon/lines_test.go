@@ -659,7 +659,7 @@ run = ["${frob}"]
 	}},
 	{name: "waiting for quiet", steps: []func(*lines){
 		func(h *lines) {
-			h.deliver(core.Open{Req: 0, Call: core.Call{ID: "1@1", Owner: mustOwner("test:other")}, Quiet: true})
+			h.deliver(core.Open{Req: 0, Call: core.Call{ID: "1@1", Owner: mustOwner("test:other")}, Ask: core.QuietWaiting{}})
 		},
 		run("run", "--quiet", "--max", "0.2", "--", "true"),
 	}},

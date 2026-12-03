@@ -31,12 +31,12 @@ func (r *red) open(in Open) {
 			r.use(l, Wait{Call: c.ID}, nil, c.Owner, c.ID)
 			return
 		}
-		s.CallWaits[c.ID] = in.Req // admit answers, so quiet still holds
+		s.CallWaits[c.ID] = in.Req // admit answers, so a grant still holds
 		return
 	}
 	r.heard(in.Call.Owner)
 	c := in.Call
-	c.Uses, c.Ports, c.Quiet = nil, nil, NoQuiet{}
+	c.Uses, c.Ports, c.Admission = nil, nil, Light{}
 	for range in.Ports {
 		p, ok := r.claim(Claim{Call: c.ID})
 		if !ok {
@@ -48,10 +48,7 @@ func (r *red) open(in Open) {
 		}
 		c.Ports = append(c.Ports, p)
 	}
-	if in.Quiet {
-		c.Quiet = QuietWaiting{}
-		s.QuietQ = append(s.QuietQ, c.ID)
-	}
+	r.queue(&c, in.Ask)
 	s.Calls[c.ID] = &c
 	s.CallWaits[c.ID] = in.Req
 	if c.Exec == "" {
@@ -94,14 +91,14 @@ func (r *red) end(id CallID) {
 	for _, p := range c.Ports {
 		delete(s.Ports, p)
 	}
-	if i := slices.Index(s.QuietQ, id); i >= 0 {
-		s.QuietQ = slices.Delete(s.QuietQ, i, i+1)
+	if i := slices.Index(s.Queue, id); i >= 0 {
+		s.Queue = slices.Delete(s.Queue, i, i+1)
 	}
 	delete(s.Calls, id)
 	delete(s.CallWaits, id)
 	// the record left until CallStopped claims nothing, so a restart only
 	// stops what carries its mark
-	rec := Call{ID: id, CLI: c.CLI, Owner: c.Owner, Exec: c.Exec, Quiet: NoQuiet{}}
+	rec := Call{ID: id, CLI: c.CLI, Owner: c.Owner, Exec: c.Exec, Admission: Light{}}
 	s.ending[id] = rec
 	r.calls = append(r.calls, JournalCall{Call: rec})
 	r.stopCall(rec)
@@ -129,16 +126,38 @@ func sortedEnding(s *State) []CallID {
 	return ids
 }
 
-// admit grants quiet to the queue's head once no shared work from outside its
-// tree is in flight, and lets waiting calls in once quiet allows them (§4.4).
+// queue queues a quiet or heavy call for admission. A call inside a running
+// call's tree is that call's work, already admitted: it waits on nothing
+// (I15), whatever it asks.
+func (r *red) queue(c *Call, a Ask) {
+	switch a := a.(type) {
+	case QuietWaiting:
+		c.Admission = a
+	case HeavyWaiting:
+		c.Admission = a
+	case Light, nil:
+		return
+	}
+	if r.inRunningTree(c) { // guard:I15
+		c.Admission = Light{}
+		return
+	}
+	r.s.Queue = append(r.s.Queue, c.ID)
+}
+
+// admit walks the queue in arrival order and admits each call the machine
+// has room for, stopping at the first that must wait: nothing overtakes
+// (§4.4). Then it answers every call it lets in.
 func (r *red) admit() {
 	s := r.s
-	if len(s.QuietQ) > 0 {
-		head := s.Calls[s.QuietQ[0]]
-		if _, waiting := head.Quiet.(QuietWaiting); waiting && !r.outsideWork(head) {
-			head.Quiet = QuietHeld{Since: s.now}
-			r.calls = append(r.calls, JournalCall{Call: head.Clone()})
+	avail := r.available()
+	for len(s.Queue) > 0 {
+		c := s.Calls[s.Queue[0]]
+		if !r.grant(c, &avail) {
+			break
 		}
+		s.Queue = s.Queue[1:]
+		r.calls = append(r.calls, JournalCall{Call: c.Clone()})
 	}
 	ids := make([]CallID, 0, len(s.CallWaits))
 	for id := range s.CallWaits {
@@ -150,12 +169,12 @@ func (r *red) admit() {
 		if c == nil || c.Exec != "" {
 			continue // an exec answers when its command starts
 		}
-		switch c.Quiet.(type) {
-		case QuietHeld:
-		case QuietWaiting:
+		switch c.Admission.(type) {
+		case QuietHeld, HeavyRunning:
+		case QuietWaiting, HeavyWaiting:
 			continue
-		case NoQuiet:
-			if !r.admitted(c) {
+		case Light:
+			if !r.lightAdmitted(c) {
 				continue
 			}
 		}
@@ -165,41 +184,137 @@ func (r *red) admit() {
 	}
 }
 
-// admitted: no quiet request is queued, or c belongs to the head's tree.
-func (r *red) admitted(c *Call) bool {
-	if len(r.s.QuietQ) == 0 {
+// grant admits the queue's head c if it may run now, out of avail.
+// Quiet runs once no work from outside its tree runs. Heavy work runs while
+// no quiet is held, if it is the only heavy work or the machine has its
+// demand free.
+func (r *red) grant(c *Call, avail *Milli) bool {
+	switch a := c.Admission.(type) {
+	case QuietWaiting:
+		if r.outsideWork(c) {
+			return false
+		}
+		c.Admission = QuietHeld{Since: r.s.now}
+		return true
+	case HeavyWaiting:
+		if r.quietHeld() {
+			return false
+		}
+		fits := false
+		if !r.heavyRunning() { // guard:I17
+			fits = true // the first always runs: outside load never starves the queue
+		}
+		if *avail >= a.Demand { // guard:I17
+			fits = true
+		}
+		if !fits {
+			return false
+		}
+		*avail -= a.Demand
+		c.Admission = HeavyRunning{Since: r.s.now, Work: a.Work, Demand: a.Demand}
+		return true
+	case Light, QuietHeld, HeavyRunning:
+	}
+	return false // only waiting calls queue
+}
+
+// Available is the CPU free for heavy work: the idle CPU of the last
+// sample, less what each running heavy call is expected to use and did not
+// yet (§4.4).
+func Available(s *State) Milli {
+	avail := s.Capacity.IdleMilli
+	for _, id := range sortedCalls(s) {
+		if h, ok := s.Calls[id].Admission.(HeavyRunning); ok {
+			avail -= max(0, h.Demand-s.Capacity.Using[id])
+		}
+	}
+	return avail
+}
+
+func (r *red) available() Milli { return Available(r.s) }
+
+func (r *red) quietHeld() bool {
+	for _, c := range r.s.Calls {
+		if _, held := c.Admission.(QuietHeld); held {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *red) heavyRunning() bool {
+	for _, c := range r.s.Calls {
+		if _, running := c.Admission.(HeavyRunning); running {
+			return true
+		}
+	}
+	return false
+}
+
+// lightAdmitted: light work runs unless a quiet is held or queued, but
+// inside a running call's tree it always runs.
+func (r *red) lightAdmitted(c *Call) bool {
+	if r.inRunningTree(c) { // guard:I15
 		return true
 	}
-	if r.inTree(c, r.s.QuietQ[0]) { // guard:I15
+	if r.quietHeld() {
+		return false
+	}
+	for _, id := range r.s.Queue {
+		if _, quiet := r.s.Calls[id].Admission.(QuietWaiting); quiet {
+			return false
+		}
+	}
+	return true
+}
+
+// Running: the call was let in and its command may run.
+func Running(s *State, c *Call) bool {
+	switch c.Admission.(type) {
+	case QuietHeld, HeavyRunning:
 		return true
+	case Light:
+		_, waiting := s.CallWaits[c.ID]
+		return !waiting
+	case QuietWaiting, HeavyWaiting:
+	}
+	return false
+}
+
+// inRunningTree: some call c was started inside, at any depth, is running.
+func (r *red) inRunningTree(c *Call) bool {
+	for i, a := 0, r.s.Calls[c.Admitted]; a != nil && i <= len(r.s.Calls); i, a = i+1, r.s.Calls[a.Admitted] {
+		if Running(r.s, a) {
+			return true
+		}
 	}
 	return false
 }
 
 // inTree: c is root or was started, at any depth, inside root's TMPDIR.
-func (r *red) inTree(c *Call, root CallID) bool {
-	for i := 0; c != nil && i <= len(r.s.Calls); i++ {
+func (r *red) inTree(c *Call, root CallID) bool { return InTree(r.s, c, root) }
+
+// InTree: c is root or was started, at any depth, inside root's TMPDIR.
+func InTree(s *State, c *Call, root CallID) bool {
+	for i := 0; c != nil && i <= len(s.Calls); i++ {
 		if c.ID == root {
 			return true
 		}
 		if c.Admitted == "" {
 			return false
 		}
-		c = r.s.Calls[c.Admitted]
+		c = s.Calls[c.Admitted]
 	}
 	return false
 }
 
-// outsideWork: an admitted call without quiet, or a starting lease, from
-// outside head's tree.
+// outsideWork: a running call, or a starting lease, from outside head's
+// tree.
 func (r *red) outsideWork(head *Call) bool {
 	s := r.s
 	for _, id := range sortedCalls(s) {
 		c := s.Calls[id]
-		if _, plain := c.Quiet.(NoQuiet); !plain || r.inTree(c, head.ID) {
-			continue
-		}
-		if _, waiting := s.CallWaits[id]; !waiting {
+		if Running(s, c) && !r.inTree(c, head.ID) {
 			return true
 		}
 	}

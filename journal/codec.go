@@ -70,7 +70,7 @@ type wCall struct {
 	Exec     core.LeaseID    `json:"Exec"`
 	Uses     []core.LeaseID  `json:"Uses"`
 	Ports    []uint16        `json:"Ports"`
-	Quiet    union           `json:"Quiet"`
+	Quiet    union           `json:"Quiet"` // the Admission; its name from when quiet was the only class
 	Stuck    *core.Cause     `json:"Stuck,omitempty"`
 }
 
@@ -186,7 +186,7 @@ func planOut(p core.FrozenPlan) wPlan {
 func callOut(c *core.Call) *wCall {
 	return &wCall{
 		ID: c.ID, CLI: c.CLI, Owner: ownerOut(c.Owner), Admitted: c.Admitted, Exec: c.Exec,
-		Uses: c.Uses, Ports: c.Ports, Quiet: quietOut(c.Quiet), Stuck: c.Stuck,
+		Uses: c.Uses, Ports: c.Ports, Quiet: admissionOut(c.Admission), Stuck: c.Stuck,
 	}
 }
 
@@ -290,14 +290,18 @@ func runOut(r core.StepRun) union {
 	return union{}
 }
 
-func quietOut(q core.QuietState) union {
-	switch q := q.(type) {
-	case core.NoQuiet:
-		return tag("none", q)
+func admissionOut(a core.Admission) union {
+	switch a := a.(type) {
+	case core.Light:
+		return tag("none", a)
 	case core.QuietWaiting:
-		return tag("waiting", q)
+		return tag("waiting", a)
 	case core.QuietHeld:
-		return tag("held", q)
+		return tag("held", a)
+	case core.HeavyWaiting:
+		return tag("heavy-waiting", a)
+	case core.HeavyRunning:
+		return tag("heavy-running", a)
 	}
 	return union{}
 }
@@ -434,7 +438,7 @@ func callIn(w *wCall) (core.Call, error) {
 		return core.Call{}, err
 	}
 	c := core.Call{ID: w.ID, CLI: w.CLI, Owner: owner, Admitted: w.Admitted, Exec: w.Exec, Uses: w.Uses, Ports: w.Ports, Stuck: w.Stuck}
-	c.Quiet, err = quietIn(w.Quiet)
+	c.Admission, err = admissionIn(w.Quiet)
 	return c, err
 }
 
@@ -570,18 +574,22 @@ func runIn(u union) (core.StepRun, error) {
 	return nil, unknown("step run", u)
 }
 
-func quietIn(u union) (core.QuietState, error) {
+func admissionIn(u union) (core.Admission, error) {
 	switch u.T {
 	case "":
 		return nil, nil
 	case "none":
-		return as[core.NoQuiet](u)
+		return as[core.Light](u)
 	case "waiting":
 		return as[core.QuietWaiting](u)
 	case "held":
 		return as[core.QuietHeld](u)
+	case "heavy-waiting":
+		return as[core.HeavyWaiting](u)
+	case "heavy-running":
+		return as[core.HeavyRunning](u)
 	}
-	return nil, unknown("quiet state", u)
+	return nil, unknown("admission", u)
 }
 
 // EncodeLease is one lease's record on its own: the content of plan.json.

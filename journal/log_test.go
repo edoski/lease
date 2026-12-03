@@ -27,7 +27,7 @@ var variants = map[reflect.Type][]any{
 	reflect.TypeFor[core.Probe]():      {core.ProbeNone{}, core.ProbeTCP{}, core.ProbeHTTP{}, core.ProbeCmd{}},
 	reflect.TypeFor[core.NeedTarget](): {core.NeedRecipe{}, core.NeedKind{}},
 	reflect.TypeFor[core.StepRun]():    {core.NotYet{}, core.DirMade{}, core.PortClaimed{}, core.ProcUp{}, core.ProcDown{}, core.JobDone{}, core.ObjectUp{}, core.NeedHeld{}, core.Cloned{}},
-	reflect.TypeFor[core.QuietState](): {core.NoQuiet{}, core.QuietWaiting{}, core.QuietHeld{}},
+	reflect.TypeFor[core.Admission]():  {core.Light{}, core.QuietWaiting{}, core.QuietHeld{}, core.HeavyWaiting{}, core.HeavyRunning{}},
 }
 
 // rounds is the most variants any sealed interface has: a lone interface
@@ -124,7 +124,7 @@ func TestVariantsListEveryCoreVariant(t *testing.T) {
 		"holder": reflect.TypeFor[core.Holder](), "leaseState": reflect.TypeFor[core.LeaseState](),
 		"step": reflect.TypeFor[core.Step](), "probe": reflect.TypeFor[core.Probe](),
 		"needTarget": reflect.TypeFor[core.NeedTarget](), "stepRun": reflect.TypeFor[core.StepRun](),
-		"quietState": reflect.TypeFor[core.QuietState](),
+		"admission": reflect.TypeFor[core.Admission](),
 	}
 	pkgs, err := parser.ParseDir(token.NewFileSet(), "../core", nil, parser.SkipObjectResolution)
 	if err != nil {

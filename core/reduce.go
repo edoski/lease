@@ -57,6 +57,8 @@ func (r *red) apply(in Input) {
 		r.end(in.Call)
 	case Hint:
 		r.outside()
+	case Capacity:
+		s.Capacity = in
 	case Busy:
 		for _, p := range in.Ports {
 			s.busy[p] = true
@@ -126,7 +128,7 @@ func (r *red) apply(in Input) {
 	case CallStopped:
 		rec, ok := s.ending[in.Call]
 		if !ok {
-			rec = Call{ID: in.Call, Quiet: NoQuiet{}}
+			rec = Call{ID: in.Call, Admission: Light{}}
 		}
 		if in.Err != nil { // guard:L1
 			rec.Stuck = in.Err // the record stays, so an outside event or the next start stops it again
@@ -282,7 +284,7 @@ func kindOf(st LeaseState) string {
 
 // ---------- the release rule, applied ----------
 
-// settle applies the release rule to every lease and the quiet queue.
+// settle applies the release rule to every lease, then admission.
 // A shed can lower another lease's want (a holder lease shed), so it repeats
 // until nothing moves.
 func (r *red) settle() {

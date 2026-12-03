@@ -7,6 +7,7 @@ package view
 import (
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -48,7 +49,9 @@ func CopyState(s *core.State) *core.State {
 	for p, c := range s.Ports {
 		out.Ports[p] = c
 	}
-	out.QuietQ = slices.Clone(s.QuietQ)
+	out.Queue = slices.Clone(s.Queue)
+	out.Capacity = s.Capacity
+	out.Capacity.Using = maps.Clone(s.Capacity.Using)
 	return out
 }
 
@@ -104,17 +107,52 @@ func (d View) Ls(st *core.State, r *wire.Request) string {
 		}
 	}
 	if r.All {
-		for _, id := range st.QuietQ {
-			c := st.Calls[id]
-			if c == nil {
-				continue
-			}
-			fmt.Fprintf(&b, "quiet: %s (%T) by %s\n", id, c.Quiet, c.Owner)
-		}
+		b.WriteString(d.admission(st))
 		fmt.Fprintf(&b, "load: %s\n", Load(d.Platform.Load()))
 	}
 	return b.String()
 }
+
+// admission is one line per quiet or heavy call, running first, then the
+// queue in its order, and the machine's last sample while heavy work runs
+// or waits (§4.4).
+func (d View) admission(st *core.State) string {
+	var b strings.Builder
+	heavy := false
+	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
+		c := st.Calls[id]
+		switch a := c.Admission.(type) {
+		case core.QuietHeld:
+			fmt.Fprintf(&b, "quiet: %s held %s by %s\n", id, d.ago(a.Since), c.Owner)
+		case core.HeavyRunning:
+			heavy = true
+			fmt.Fprintf(&b, "heavy: %s running %s, work %s, expects %s cores, uses %s, by %s\n",
+				id, d.ago(a.Since), a.Work, cores(a.Demand), cores(st.Capacity.Using[id]), c.Owner)
+		case core.Light, core.QuietWaiting, core.HeavyWaiting:
+		}
+	}
+	for i, id := range st.Queue {
+		c := st.Calls[id]
+		if c == nil {
+			continue
+		}
+		switch a := c.Admission.(type) {
+		case core.QuietWaiting:
+			fmt.Fprintf(&b, "quiet: %s waiting, %d ahead, by %s\n", id, i, c.Owner)
+		case core.HeavyWaiting:
+			heavy = true
+			fmt.Fprintf(&b, "heavy: %s waiting, %d ahead, work %s, expects %s cores, by %s\n", id, i, a.Work, cores(a.Demand), c.Owner)
+		case core.Light, core.QuietHeld, core.HeavyRunning:
+		}
+	}
+	if cp := st.Capacity; heavy && cp.Cores > 0 {
+		fmt.Fprintf(&b, "cpu: %s/%d cores busy, %s free for heavy work\n", cores(core.Milli(cp.Cores*1000)-cp.IdleMilli), cp.Cores, cores(max(0, core.Available(st))))
+	}
+	return b.String()
+}
+
+// cores is milli-cores as cores, to a tenth.
+func cores(m core.Milli) string { return strconv.FormatFloat(float64(m)/1000, 'f', 1, 64) }
 
 func orNone(xs []string) string {
 	if len(xs) == 0 {

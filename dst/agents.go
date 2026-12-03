@@ -271,7 +271,7 @@ type cli struct {
 	proc  *wproc
 	owner core.OwnerURI
 	cmd   *wproc
-	quiet bool
+	ask   core.Ask
 }
 
 func (s *Sim) recipeNames() []string { return slices.Sorted(maps.Keys(s.file.Recipes)) }
@@ -335,15 +335,15 @@ func (s *Sim) use(id core.LeaseID, caller core.OwnerURI, call core.CallID, then 
 	}, then)
 }
 
-// run is `lease run [--quiet] <recipe|id> -- cmd`: a call whose CLI lives in
-// the agent's tree, its command marked by the call's TMPDIR.
+// run is `lease run [--quiet|--heavy] <recipe|id> -- cmd`: a call whose CLI
+// lives in the agent's tree, its command marked by the call's TMPDIR.
 func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 	tmp := "/tmp/agent/"
 	if parent != nil {
 		tmp = string(core.CallTmpDir(root, parent.id))
 	}
 	p := s.w.spawn(&wproc{tmpdir: tmp})
-	c := &cli{proc: p, owner: owner, quiet: parent == nil && s.rng.IntN(6) == 0}
+	c := &cli{proc: p, owner: owner, ask: s.pickAsk()}
 	c.id = core.CallID(fmt.Sprintf("%d@%d", p.pid, p.start))
 	p.call = c.id
 	s.calls[c.id] = c
@@ -356,11 +356,11 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 		s.at(s.dur(1, 3000), false, func() { s.cliExit(c) }) // killed mid-call
 	}
 	maxWait := 100 * sec
-	if c.quiet {
+	if _, light := c.ask.(core.Light); !light {
 		maxWait = 3600 * sec
 	}
 	s.requestFrom(p, "open", maxWait, func(id core.ReqID) core.Input {
-		return core.Open{Req: id, Now: s.now, Call: call, Quiet: c.quiet, Ports: []string{"E2E"}}
+		return core.Open{Req: id, Now: s.now, Call: call, Ask: c.ask, Ports: []string{"E2E"}}
 	}, func(rep core.Reply) {
 		if rep.Refusal != nil || !p.alive {
 			s.cliExit(c)
@@ -371,10 +371,10 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 				return
 			}
 			c.cmd = s.w.spawn(&wproc{tmpdir: string(core.CallTmpDir(root, c.id)), call: c.id})
-			if c.quiet && s.rng.IntN(2) == 0 {
+			if _, light := c.ask.(core.Light); !light && s.rng.IntN(2) == 0 {
 				s.at(s.dur(1, 100), false, func() {
 					if p.alive {
-						s.runCall(owner, c) // work inside the quiet tree
+						s.runCall(owner, c) // work inside the quiet or heavy tree
 					}
 				})
 			}
@@ -387,6 +387,42 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 		}
 		s.get(core.CallOwner(c.id), core.CallOwner(c.id), c.id, names[s.rng.IntN(len(names))], body) // a run's own lease, as the daemon asks it
 	})
+}
+
+// pickAsk is a run's class: mostly light, sometimes quiet, often heavy,
+// with a demand from a sliver of the machine to all of it.
+func (s *Sim) pickAsk() core.Ask {
+	switch s.rng.IntN(12) {
+	case 0, 1:
+		return core.QuietWaiting{}
+	case 2, 3, 4:
+		d := []core.Milli{0, 300, 1500, 4000, 12000}[s.rng.IntN(5)]
+		return core.HeavyWaiting{Work: fmt.Sprintf("w%d", d), Demand: d}
+	}
+	return core.Light{}
+}
+
+// sample is the daemon's sampler: the machine's idle CPU and each running
+// heavy call's use, fuzzed (§4.4).
+func (s *Sim) sample() {
+	using := map[core.CallID]core.Milli{}
+	for _, id := range slices.Sorted(maps.Keys(s.st.Calls)) {
+		if h, ok := s.st.Calls[id].Admission.(core.HeavyRunning); ok && s.rng.IntN(4) != 0 {
+			using[id] = core.Milli(s.rng.IntN(int(h.Demand)*3/2 + 1))
+		}
+	}
+	s.deliver(core.Capacity{Cores: 12, IdleMilli: core.Milli(s.rng.IntN(12001)), Using: using})
+}
+
+func (s *Sim) heavyAround() bool {
+	for _, c := range s.st.Calls {
+		switch c.Admission.(type) {
+		case core.HeavyWaiting, core.HeavyRunning:
+			return true
+		case core.Light, core.QuietWaiting, core.QuietHeld:
+		}
+	}
+	return false
 }
 
 // exec is `lease exec <lease> -- cmd`.
@@ -436,6 +472,9 @@ func (s *Sim) act() {
 			s.killLeased()
 		}
 		return
+	}
+	if s.heavyAround() && s.rng.IntN(2) == 0 {
+		s.sample()
 	}
 	r := s.rng.IntN(100)
 	switch {

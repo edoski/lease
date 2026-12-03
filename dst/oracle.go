@@ -52,10 +52,15 @@ type snap struct {
 	kinds   map[core.LeaseID]string
 	holders map[core.LeaseID][]core.Holder
 	shed    map[core.LeaseID]uint64
+	queue   []core.CallID // the admission queue, in arrival order
+	calls   map[core.CallID]bool
 }
 
 func (o *oracle) snapshot() snap {
-	sn := snap{kinds: map[core.LeaseID]string{}, holders: map[core.LeaseID][]core.Holder{}, shed: map[core.LeaseID]uint64{}}
+	sn := snap{kinds: map[core.LeaseID]string{}, holders: map[core.LeaseID][]core.Holder{}, shed: map[core.LeaseID]uint64{}, queue: slices.Clone(o.s.st.Queue), calls: map[core.CallID]bool{}}
+	for id := range o.s.st.Calls {
+		sn.calls[id] = true
+	}
 	for _, l := range sortedLeases(o.s.st) {
 		sn.kinds[l.ID] = kindOf(l.State)
 		for h := range l.Holds {
@@ -183,6 +188,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 	}
 	o.unique()
 	o.quiet()
+	o.admission(in, before)
 	if e, ok := in.(core.End); ok {
 		o.ended(e.Call)
 	}
@@ -528,29 +534,128 @@ func callIDs(st *core.State) map[string]bool {
 	return m
 }
 
-// quiet checks I15: nothing inside the holder's call tree waits on quiet.
+// quiet checks I15: nothing inside a running call's tree waits on
+// admission.
 func (o *oracle) quiet() {
 	st := o.s.st
-	if len(st.QuietQ) == 0 {
-		return
-	}
-	head := st.Calls[st.QuietQ[0]]
-	if head == nil {
-		return
-	}
-	if _, held := head.Quiet.(core.QuietHeld); !held {
-		return
-	}
-	for id := range st.CallWaits {
+	for _, id := range slices.Sorted(maps.Keys(st.CallWaits)) {
 		c := st.Calls[id]
-		for i := 0; c != nil && i < 64; i++ {
-			if c.ID == head.ID && c.ID != id {
-				o.s.violate("I15", "call %s waits on quiet held by its own tree %s", id, head.ID)
+		if c == nil || c.Exec != "" {
+			continue // an exec waits for its lease, not for admission
+		}
+		for a, i := st.Calls[c.Admitted], 0; a != nil && i < 64; a, i = st.Calls[a.Admitted], i+1 {
+			if core.Running(st, a) {
+				o.s.violate("I15", "call %s waits on admission inside running call %s's tree", id, a.ID)
 				return
 			}
-			c = st.Calls[c.Admitted]
 		}
 	}
+}
+
+// admission checks I17: a quiet held never runs beside heavy work from
+// outside its tree; calls are admitted in arrival order; each heavy call
+// admitted beside other heavy work fits what the machine had free; and the
+// queue's head waits only for a reason.
+func (o *oracle) admission(in core.Input, before snap) {
+	s, st := o.s, o.s.st
+	var quiet, heavy []*core.Call
+	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
+		switch st.Calls[id].Admission.(type) {
+		case core.QuietHeld:
+			quiet = append(quiet, st.Calls[id])
+		case core.HeavyRunning:
+			heavy = append(heavy, st.Calls[id])
+		case core.Light, core.QuietWaiting, core.HeavyWaiting:
+		}
+	}
+	for _, q := range quiet {
+		for _, h := range heavy {
+			if !core.InTree(st, h, q.ID) {
+				s.violate("I17", "quiet %s held while heavy %s runs outside its tree", q.ID, h.ID)
+				return
+			}
+		}
+	}
+	// arrival order: the queue before, then a call this input opened
+	order := before.queue
+	if op, ok := in.(core.Open); ok && !before.calls[op.Call.ID] {
+		order = append(slices.Clone(order), op.Call.ID)
+	}
+	var granted []core.CallID
+	waiting := core.CallID("")
+	for _, id := range order {
+		c := st.Calls[id]
+		if c == nil {
+			continue
+		}
+		switch c.Admission.(type) {
+		case core.QuietHeld, core.HeavyRunning:
+			if waiting != "" {
+				s.violate("I17", "%s admitted ahead of %s, which queued before it", id, waiting)
+				return
+			}
+			granted = append(granted, id)
+		case core.QuietWaiting, core.HeavyWaiting:
+			if waiting == "" {
+				waiting = id
+			}
+		case core.Light:
+		}
+	}
+	avail, others := st.Capacity.IdleMilli, false
+	for _, h := range heavy {
+		if !slices.Contains(granted, h.ID) {
+			avail -= max(0, h.Admission.(core.HeavyRunning).Demand-st.Capacity.Using[h.ID])
+			others = true
+		}
+	}
+	for _, id := range granted {
+		h, ok := st.Calls[id].Admission.(core.HeavyRunning)
+		if !ok {
+			continue
+		}
+		if others && avail < h.Demand {
+			s.violate("I17", "heavy %s admitted for %d milli-cores with %d free", id, h.Demand, avail)
+			return
+		}
+		avail -= h.Demand
+		others = true
+	}
+	if len(st.Queue) == 0 {
+		return
+	}
+	head := st.Calls[st.Queue[0]]
+	switch a := head.Admission.(type) {
+	case core.HeavyWaiting:
+		switch {
+		case len(quiet) > 0:
+		case len(heavy) == 0:
+			s.violate("I17", "heavy %s waits at the head with nothing quiet or heavy running", head.ID)
+		case core.Available(st) >= a.Demand:
+			s.violate("I17", "heavy %s waits at the head for %d milli-cores with %d free", head.ID, a.Demand, core.Available(st))
+		}
+	case core.QuietWaiting:
+		if len(quiet)+len(heavy) == 0 && !o.anyWork(st) {
+			s.violate("I17", "quiet %s waits at the head with nothing running", head.ID)
+		}
+	case core.Light, core.QuietHeld, core.HeavyRunning:
+		s.violate("I17", "%s is queued, admitted or light", head.ID)
+	}
+}
+
+// anyWork: a call runs or a lease starts.
+func (o *oracle) anyWork(st *core.State) bool {
+	for _, c := range st.Calls {
+		if core.Running(st, c) {
+			return true
+		}
+	}
+	for _, l := range st.Leases {
+		if _, starting := l.State.(core.Starting); starting {
+			return true
+		}
+	}
+	return false
 }
 
 // ended checks I12: a call's holds, ports and quiet go with its CLI.
@@ -569,8 +674,8 @@ func (o *oracle) ended(id core.CallID) {
 			o.s.violate("I12", "port %d still claimed by ended call %s", p, id)
 		}
 	}
-	if slices.Contains(st.QuietQ, id) {
-		o.s.violate("I12", "ended call %s still queued for quiet", id)
+	if slices.Contains(st.Queue, id) {
+		o.s.violate("I12", "ended call %s still queued for admission", id)
 	}
 }
 

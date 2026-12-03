@@ -294,7 +294,11 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	if len(r.Ports) > 0 {
 		d.probeBusy(len(r.Ports) + 8)
 	}
-	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Quiet: r.Quiet})
+	var ask core.Ask = core.Light{}
+	if r.Quiet {
+		ask = core.QuietWaiting{}
+	}
+	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Ask: ask})
 	if !known && d.exe.State().Calls[id] != nil {
 		d.watchCall(id, peer)
 	}

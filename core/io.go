@@ -48,14 +48,16 @@ type Rm struct {
 	ID     LeaseID
 }
 
-// Open starts a call: the CLI of `lease run` or `lease exec`. Quiet asks for
-// the exclusive grant. Exec names the lease whose unit runs the command.
+// Open starts a call: the CLI of `lease run` or `lease exec`. Ask is its
+// class (§4.4): light work, quiet (the exclusive grant), or heavy work with
+// the demand the daemon expects of it. Exec names the lease whose unit runs
+// the command.
 type Open struct {
 	Req   ReqID
 	Now   Instant
 	Call  Call
 	Ports []string // --ports NAME,…
-	Quiet bool
+	Ask   Ask      // nil is Light
 }
 
 // End: the call's CLI exited, however it died.
@@ -68,6 +70,9 @@ type Hint struct{}
 // claim skips (§6, Ports). The daemon probes the next candidates before a
 // request that may claim; a port that frees later is simply not chosen.
 type Busy struct{ Ports []uint16 }
+
+// Capacity, as an input, is the daemon's sampler's reading, about once a
+// second while heavy work runs or waits; it replaces the last.
 
 // Expired: the request's --max passed.
 type Expired struct{ Req ReqID }
@@ -232,6 +237,7 @@ func (AddedFailed) input()  {}
 func (AddedStopped) input() {}
 func (ExecStarted) input()  {}
 func (CallStopped) input()  {}
+func (Capacity) input()     {}
 
 // ---------- effects ----------
 

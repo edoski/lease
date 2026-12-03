@@ -26,7 +26,7 @@ func TestBusyPortsAreNotClaimed(t *testing.T) {
 func TestReattachOfARebuiltExecCall(t *testing.T) {
 	s, l := readyLauncher(t, true)
 	leases := []Lease{l.Clone()}
-	call := Call{ID: "42@7", CLI: ProcHandle{Pid: 42, StartUs: 7}, Quiet: NoQuiet{}}
+	call := Call{ID: "42@7", CLI: ProcHandle{Pid: 42, StartUs: 7}, Admission: Light{}}
 	s, effs := Recover(leases, []Call{call}, Observed{Alive: map[ProcHandle]bool{}, CLIs: map[CallID]bool{call.ID: true}})
 	_ = effs
 	open := Open{Req: 9, Call: Call{ID: call.ID, CLI: call.CLI, Owner: testOwner, Exec: l.ID}}
@@ -62,7 +62,7 @@ func TestGetForLeavesTheOwnerFreeToStopAndRemove(t *testing.T) {
 		var call CallID
 		if inCall {
 			call = "42@7"
-			drive(t, s, Open{Req: 1, Call: Call{ID: call, CLI: ProcHandle{Pid: 42, StartUs: 7}, Owner: testOwner, Quiet: NoQuiet{}}})
+			drive(t, s, Open{Req: 1, Call: Call{ID: call, CLI: ProcHandle{Pid: 42, StartUs: 7}, Owner: testOwner, Admission: Light{}}})
 		}
 		rep := replyTo(drive(t, s, Get{Req: 2, Owner: root, Caller: testOwner, Call: call, Name: "dev", Ident: "dev", Plan: launcherPlan(true), Key: "k2345"}), 2)
 		if rep == nil || rep.Refusal != nil {
@@ -121,7 +121,7 @@ func TestAnEndedHolderDoesNotBlockStopOrRm(t *testing.T) {
 func TestACallsHoldsSurviveACrashThatLostThem(t *testing.T) {
 	for _, exec := range []bool{false, true} {
 		_, l := readyLauncher(t, true)
-		call := Call{ID: "42@7", CLI: ProcHandle{Pid: 42, StartUs: 7}, Owner: testOwner, Uses: []LeaseID{l.ID}, Quiet: NoQuiet{}}
+		call := Call{ID: "42@7", CLI: ProcHandle{Pid: 42, StartUs: 7}, Owner: testOwner, Uses: []LeaseID{l.ID}, Admission: Light{}}
 		if exec {
 			call.Exec = l.ID
 		}
