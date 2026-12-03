@@ -1,13 +1,17 @@
 package plan
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
+	"github.com/edoski/lease/wire"
 )
 
 func TestInputsMatchGlobsAndCacheByStat(t *testing.T) {
@@ -60,5 +64,50 @@ func TestLookResolvesOnTheCallersPath(t *testing.T) {
 	}
 	if _, err := look("missing", dir, "/"); err == nil {
 		t.Error("look found a missing program")
+	}
+}
+
+// familyKind records the family each lowering is for.
+type familyKind struct{ got *string }
+
+func (familyKind) Name() string { return "fam" }
+func (k familyKind) Lower(_ context.Context, _ map[string]any, m kind.Machine) (kind.Lowered, *core.Refusal) {
+	*k.got = m.Family
+	return kind.Lowered{Ident: "fam"}, nil
+}
+
+// A need's family names the recipe that asks, whatever the lease is named:
+// two leases of one recipe share one family of templates (kind.Machine.Family).
+func TestANeedsFamilyIsItsRecipes(t *testing.T) {
+	var got string
+	reg, err := kind.New(familyKind{&got})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := New(core.AbsPath(t.TempDir()), reg, core.Layout{SocketLimit: 100}, NewInputs())
+	co := t.TempDir()
+	file := filepath.Join(co, "lease.toml")
+	toml := "lease = 1\n[recipe.sandbox]\nneeds = { db = { use = \"fam\" } }\n[[recipe.sandbox.step]]\nproc = \"web\"\nrun = [\"true\"]\n"
+	if err := os.WriteFile(file, []byte(toml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := &wire.Request{Target: "sandbox", Ctx: &wire.Context{Bytes: []byte(toml), File: file, Checkout: co, Cwd: co, PATH: os.Getenv("PATH")}}
+	for _, name := range []string{"sandbox", "other"} {
+		pl, rf := d.For(r, name, nil, time.Minute)
+		if rf != nil {
+			t.Fatalf("%s: %v", name, rf)
+		}
+		i := slices.IndexFunc(pl.Plan.Steps, func(s core.Step) bool { _, ok := s.(core.Need); return ok })
+		if i < 0 {
+			t.Fatalf("%s: no need step in %v", name, pl.Plan.Steps)
+		}
+		id := core.LeaseID(name + "-k2345")
+		out := d.Lower(core.Lower{ID: id, Index: i, Need: pl.Plan.Steps[i].(core.Need), Name: name + ".db", Source: pl.Plan.Source, PATH: pl.Plan.PATH})
+		if lw := out.(core.Lowered); lw.Err != nil {
+			t.Fatalf("%s: %v", name, lw.Err)
+		}
+		if !strings.HasSuffix(got, "#sandbox.db") {
+			t.Errorf("the lease named %s of recipe sandbox lowers its need in family %q, want <repo>#sandbox.db", name, got)
+		}
 	}
 }

@@ -214,10 +214,6 @@ func (d *Planner) Lower(e core.Lower) core.Input {
 		out.Err = rf
 		return out
 	}
-	recipe := ""
-	if l := strings.LastIndexByte(string(e.ID), '-'); l > 0 {
-		recipe = string(e.ID)[:l]
-	}
 	switch t := e.Need.Of.(type) {
 	case core.NeedRecipe:
 		b, err := os.ReadFile(string(e.Source.Path))
@@ -244,7 +240,7 @@ func (d *Planner) Lower(e core.Lower) core.Input {
 		}
 		family := ""
 		if e.Source.Checkout != "" {
-			family = d.repoID(string(e.Source.Checkout)) + "#" + recipe + "." + e.Need.Name
+			family = d.repoID(string(e.Source.Checkout)) + "#" + e.Source.Recipe + "." + e.Need.Name
 		}
 		pl, rf := d.lowerKind(t.Kind, params, e.Source.Checkout, family, e.PATH, 10*time.Minute)
 		if rf != nil {

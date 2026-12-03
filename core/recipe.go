@@ -381,8 +381,10 @@ func (fz *freezer) freeze() (FrozenPlan, string, error) {
 		ident += " " + a
 	}
 
+	src := in.Source
+	src.Recipe = r.Name
 	plan := FrozenPlan{
-		Source: in.Source, Root: in.Layout.Root, PATH: in.PATH, Login: in.Login, SocketMax: r.SocketTail,
+		Source: src, Root: in.Layout.Root, PATH: in.PATH, Login: in.Login, SocketMax: r.SocketTail,
 		Resolved: map[string]string{},
 	}
 	dirs := append([]Dir{{Name: "scratch", Class: Scratch}}, nil...)

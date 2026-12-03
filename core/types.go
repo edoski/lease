@@ -304,6 +304,7 @@ type PlanSource struct {
 	Blob     Hash    // sha256 of its bytes
 	Checkout AbsPath
 	Head     string
+	Recipe   string `json:",omitempty"` // the recipe of that file the plan froze
 }
 
 type FrozenPlan struct {
