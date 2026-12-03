@@ -555,34 +555,25 @@ func (fz *freezer) hook(d StepDecl, resolved map[string]string) (Hook, error) {
 	return Hook{Argv: argv, Within: within}, nil
 }
 
+// probe is the step's ready word, its tcp or http port one of the recipe's.
 func (fz *freezer) probe(s string) (Probe, error) {
-	if s == "" {
-		return ProbeNone{}, nil
+	pr, err := ParseProbe(s)
+	if err != nil {
+		return nil, err
 	}
-	kind, rest, _ := strings.Cut(s, ":")
-	switch kind {
-	case "tcp":
-		if !slices.Contains(fz.ports, rest) {
-			return nil, fmt.Errorf("ready %q names no port", s)
-		}
-		return ProbeTCP{Port: rest}, nil
-	case "http":
-		port, path, _ := strings.Cut(rest, "/")
-		if !slices.Contains(fz.ports, port) {
-			return nil, fmt.Errorf("ready %q names no port", s)
-		}
-		return ProbeHTTP{Port: port, Path: "/" + path}, nil
-	case "cmd":
-		var argv []Word
-		for _, w := range strings.Fields(rest) {
-			argv = append(argv, Word(w))
-		}
-		if len(argv) == 0 {
-			return nil, fmt.Errorf("ready %q has no command", s)
-		}
-		return ProbeCmd{Argv: argv}, nil
+	port := ""
+	switch pr := pr.(type) {
+	case ProbeTCP:
+		port = pr.Port
+	case ProbeHTTP:
+		port = pr.Port
+	case ProbeNone, ProbeCmd:
+		return pr, nil
 	}
-	return nil, fmt.Errorf("ready %q is not tcp:<port>, http:<port>/<path> or cmd:<argv>", s)
+	if !slices.Contains(fz.ports, port) {
+		return nil, fmt.Errorf("ready %q names no port", s)
+	}
+	return pr, nil
 }
 
 // argv expands get-time templates; a word that is exactly ${args} becomes

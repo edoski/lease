@@ -217,7 +217,7 @@ func (k Kind) lower(ctx context.Context, raw []byte, m kind.Machine) (kind.Lower
 	if v, ok := p["ready"]; ok {
 		s.Ready, _ = v.(string)
 		if _, _, err := probeOf(s); err != nil {
-			return kind.Lowered{}, badParams("ready: %v", err)
+			return kind.Lowered{}, badParams("%v", err)
 		}
 	}
 
@@ -309,29 +309,27 @@ func strs(v any) ([]string, bool) {
 // probeOf names the port a spec's ready probe reaches and its HTTP path
 // ("" for TCP). With no probe, every published port is reached by TCP.
 func probeOf(s Spec) (*Port, string, error) {
-	if s.Ready == "" {
-		return nil, "", nil
+	pr, err := core.ParseProbe(s.Ready)
+	if err != nil {
+		return nil, "", err
 	}
-	how, rest, _ := strings.Cut(s.Ready, ":")
-	name, path := rest, ""
-	switch how {
-	case "tcp":
-	case "http":
-		var slash bool
-		name, path, slash = strings.Cut(rest, "/")
-		path = "/" + path
-		if !slash {
-			path = "/"
-		}
-	default:
-		return nil, "", fmt.Errorf("%q: want tcp:<port> or http:<port>/<path>", s.Ready)
+	name, path := "", ""
+	switch pr := pr.(type) {
+	case core.ProbeNone:
+		return nil, "", nil
+	case core.ProbeTCP:
+		name = pr.Port
+	case core.ProbeHTTP:
+		name, path = pr.Port, pr.Path
+	case core.ProbeCmd:
+		return nil, "", fmt.Errorf("ready %q: a container's is tcp:<port> or http:<port>/<path>", s.Ready)
 	}
 	for i := range s.Ports {
 		if s.Ports[i].Name == name {
 			return &s.Ports[i], path, nil
 		}
 	}
-	return nil, "", fmt.Errorf("%q names no port", s.Ready)
+	return nil, "", fmt.Errorf("ready %q names no port", s.Ready)
 }
 
 // StartObject brings the object up for a StartStep: create (idempotent by

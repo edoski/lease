@@ -33,8 +33,11 @@ func Stuck(l *Lease) *Refusal {
 // StateName is a lease state's name as `lease ls` prints it.
 func StateName(st LeaseState) string { return kindOf(st) }
 
-// ParseProbe reads a client's readiness hook: tcp:<port>, http:<port>/<path>
-// or cmd:<argv>, where <port> is a port's name or number (§5.4).
+// ParseProbe reads a readiness hook, the one parser of the word for a
+// recipe's step, a client's spawn and a container: tcp:<port>,
+// http:<port>/<path> or cmd:<argv>, where <port> is a port's name, or for
+// a client a number (§5.2, §5.4). Whether the port exists is the caller's
+// to check.
 func ParseProbe(s string) (Probe, error) {
 	if s == "" {
 		return ProbeNone{}, nil
@@ -42,22 +45,25 @@ func ParseProbe(s string) (Probe, error) {
 	kind, rest, _ := strings.Cut(s, ":")
 	switch kind {
 	case "tcp":
-		if rest != "" {
-			return ProbeTCP{Port: rest}, nil
+		if rest == "" {
+			return nil, fmt.Errorf("ready %q names no port", s)
 		}
+		return ProbeTCP{Port: rest}, nil
 	case "http":
 		port, path, _ := strings.Cut(rest, "/")
-		if port != "" {
-			return ProbeHTTP{Port: port, Path: "/" + path}, nil
+		if port == "" {
+			return nil, fmt.Errorf("ready %q names no port", s)
 		}
+		return ProbeHTTP{Port: port, Path: "/" + path}, nil
 	case "cmd":
 		var argv []Word
 		for _, w := range strings.Fields(rest) {
 			argv = append(argv, Word(w))
 		}
-		if len(argv) > 0 {
-			return ProbeCmd{Argv: argv}, nil
+		if len(argv) == 0 {
+			return nil, fmt.Errorf("ready %q has no command", s)
 		}
+		return ProbeCmd{Argv: argv}, nil
 	}
 	return nil, fmt.Errorf("ready %q is not tcp:<port>, http:<port>/<path> or cmd:<argv>", s)
 }
