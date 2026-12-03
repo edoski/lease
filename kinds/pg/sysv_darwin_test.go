@@ -18,8 +18,12 @@ import (
 // key in this cluster's range, which happens when two data folders are made
 // at nearly the same moment and get inodes a few apart. PostgreSQL skips
 // that key; the record must skip it too, include the set past inode+7, and
-// a delete after a KILL must leave the other set alone. Real Homebrew 17.
+// a delete after a KILL must leave the other set alone. Real Homebrew 17,
+// under LEASE_PG=1: it starts a postmaster and makes SysV ids.
 func TestSetsSkipAnotherClustersKey(t *testing.T) {
+	if os.Getenv("LEASE_PG") != "1" {
+		t.Skip("starts a real postmaster: LEASE_PG=1 runs it")
+	}
 	bin := "/opt/homebrew/opt/postgresql@17/bin"
 	if _, err := os.Stat(bin + "/postgres"); err != nil {
 		t.Skip("needs Homebrew's postgresql@17")
@@ -42,7 +46,7 @@ func TestSetsSkipAnotherClustersKey(t *testing.T) {
 	}
 	defer semctl(decoy, 0, ipcRmID)
 
-	pm := exec.Command(bin+"/postgres", "-D", cluster, "-p", "29977", "-k", dir, "-c", "listen_addresses=")
+	pm := exec.Command(bin+"/postgres", "-D", cluster, "-p", "19977", "-k", dir, "-c", "listen_addresses=")
 	if err := pm.Start(); err != nil {
 		t.Fatal(err)
 	}
