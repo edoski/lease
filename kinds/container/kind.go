@@ -17,15 +17,22 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/probe"
 	"github.com/edoski/lease/world"
 )
 
+// KindName is the kind's name: `lease get container`, `{ use = "container" }`.
+const KindName = "container"
+
 // Kind is the `container` kind over one platform's driver.
 type Kind struct {
-	Driver   Driver
-	Root     core.AbsPath // the lease root, for the plan
-	Platform string       // the default platform: linux/arm64 on the Mac, the host's on Linux
+	Driver Driver
+	// NoEngine: the driver's engine is not installed on this machine. A
+	// request is unsatisfiable and a start fails; nothing of it runs, so a
+	// stop, a destroy and a scan find nothing.
+	NoEngine bool
+	Platform string // the default platform: linux/arm64 on the Mac, the host's on Linux
 	// CPUs and Memory size a container whose request names none (machine
 	// config's [container] on the Mac, recorded in Resolved); zero and "":
 	// the engine's own, unlimited on Docker.
@@ -38,39 +45,22 @@ type Kind struct {
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
-// Error is a failed start, with its core cause and the object's last log
-// lines.
-type Error struct {
-	Cause core.Cause
-	Tail  []string
-}
+func (k Kind) Name() string { return KindName }
 
-func (e *Error) Error() string { return string(e.Cause.Kind) + ": " + e.Cause.Line }
+// DriverName is the name its object steps carry (core.Object.Driver).
+func (k Kind) DriverName() string { return k.Driver.Name() }
 
-func refuse(kind core.CauseKind, f string, a ...any) error {
-	return &Error{Cause: core.Cause{Kind: kind, Line: fmt.Sprintf(f, a...)}}
+// noEngine is the cause of a start or request on a machine without the
+// engine.
+const noEngine = "no container engine on this machine"
+
+func refuse(c core.CauseKind, f string, a ...any) error {
+	return &kind.Failed{Cause: core.Cause{Kind: c, Line: fmt.Sprintf(f, a...)}}
 }
 
 // badParams refuses a need's params at Lower.
 func badParams(f string, a ...any) *core.Refusal {
 	return core.Refuse(core.ClassRefused, "bad params: "+f, a...)
-}
-
-// CauseOf maps an error from Start to the cause the core records.
-func CauseOf(err error, fallback core.CauseKind) core.Cause {
-	var e *Error
-	if errors.As(err, &e) {
-		return e.Cause
-	}
-	return core.Cause{Kind: fallback, Line: err.Error()}
-}
-
-// Lowered is a need's plan: what core.Lowered carries besides the executor's
-// own fields.
-type Lowered struct {
-	Plan  core.FrozenPlan
-	Ident string
-	Asked map[string]string // the exact fields asked (core.AskedOf), for I9
 }
 
 var (
@@ -80,24 +70,38 @@ var (
 	memory   = regexp.MustCompile(`^([0-9]+)([kKmMgGtT])$`)
 )
 
-var params = []string{"image", "build", "platform", "cmd", "env", "ports", "data", "cpus", "memory", "ready", "ready_within"}
+var known = []string{"image", "build", "platform", "cmd", "env", "ports", "data", "cpus", "memory", "ready", "ready_within"}
 
-// Lower turns a need's params (canonical JSON) into the container lease's
-// plan: scratch, a data folder if asked, one band port per published port,
-// and the object. It pulls a named image once, with --platform, and freezes
-// its digest. checkout is where a build's relative context lives. A request
-// it cannot plan is refused: bad params, or unsatisfiable when the engine
-// has no such image.
-func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Lowered, *core.Refusal) {
+// exact are the params the plan must resolve to as asked (I9).
+var exact = []string{"image", "platform", "cpus", "memory"}
+
+// Lower turns a need's params into the container lease's plan: scratch, a
+// data folder if asked, one band port per published port, and the object.
+// It pulls a named image once, with --platform, and freezes its digest. A
+// build's relative context lives in the requester's checkout. A request it
+// cannot plan is refused: bad params, or unsatisfiable when the engine has
+// no such image or the machine no engine.
+func (k Kind) Lower(ctx context.Context, params map[string]any, m kind.Machine) (kind.Lowered, *core.Refusal) {
+	if k.NoEngine {
+		return kind.Lowered{}, &core.Refusal{Class: core.ClassUnsatisfiable, Cause: noEngine, Next: "lease setup container"}
+	}
+	raw, _ := json.Marshal(params) // decoded from JSON or k=v words: it cannot fail
+	return k.lower(ctx, raw, m)
+}
+
+// lower is Lower on the params' canonical JSON, decoded with its numbers
+// whole.
+func (k Kind) lower(ctx context.Context, raw []byte, m kind.Machine) (kind.Lowered, *core.Refusal) {
+	checkout := m.Checkout
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var p map[string]any
 	if err := dec.Decode(&p); err != nil {
-		return Lowered{}, badParams("container params: %v", err)
+		return kind.Lowered{}, badParams("container params: %v", err)
 	}
 	for key := range p {
-		if !slices.Contains(params, key) {
-			return Lowered{}, badParams("container takes no %s", key)
+		if !slices.Contains(known, key) {
+			return kind.Lowered{}, badParams("container takes no %s", key)
 		}
 	}
 	s := Spec{Platform: k.Platform}
@@ -107,7 +111,7 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 		s.Platform, _ = v.(string)
 	}
 	if !platform.MatchString(s.Platform) {
-		return Lowered{}, badParams("platform %q: want linux/<arch>[/<variant>]", s.Platform)
+		return kind.Lowered{}, badParams("platform %q: want linux/<arch>[/<variant>]", s.Platform)
 	}
 	resolved["platform"] = s.Platform
 
@@ -115,11 +119,11 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	build, hasBuild := p["build"].(map[string]any)
 	switch {
 	case hasImage == hasBuild:
-		return Lowered{}, badParams("container needs exactly one of image and build")
+		return kind.Lowered{}, badParams("container needs exactly one of image and build")
 	case hasImage:
 		pinned, err := k.Driver.Resolve(ctx, image, s.Platform)
 		if err != nil {
-			return Lowered{}, core.Refuse(core.ClassUnsatisfiable, "image %s for %s: %v", image, s.Platform, err)
+			return kind.Lowered{}, core.Refuse(core.ClassUnsatisfiable, "image %s for %s: %v", image, s.Platform, err)
 		}
 		s.Image = pinned
 		resolved["image"] = image
@@ -127,7 +131,7 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	default:
 		b, rf := buildOf(build, checkout)
 		if rf != nil {
-			return Lowered{}, rf
+			return kind.Lowered{}, rf
 		}
 		s.Build = b
 		resolved["build"] = b.Context
@@ -136,19 +140,19 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["cmd"]; ok {
 		cmd, ok := strs(v)
 		if !ok {
-			return Lowered{}, badParams("cmd: want a list of strings")
+			return kind.Lowered{}, badParams("cmd: want a list of strings")
 		}
 		s.Cmd = cmd
 	}
 	if v, ok := p["env"]; ok {
 		m, ok := v.(map[string]any)
 		if !ok {
-			return Lowered{}, badParams("env: want a table of strings")
+			return kind.Lowered{}, badParams("env: want a table of strings")
 		}
 		for name, val := range m {
 			str, ok := val.(string)
 			if !ok || !envName.MatchString(name) {
-				return Lowered{}, badParams("env %s: want a name and a string", name)
+				return kind.Lowered{}, badParams("env %s: want a name and a string", name)
 			}
 			s.Env = append(s.Env, name+"="+str)
 		}
@@ -157,12 +161,12 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["ports"]; ok {
 		m, ok := v.(map[string]any)
 		if !ok {
-			return Lowered{}, badParams("ports: want { <name> = <container port> }")
+			return kind.Lowered{}, badParams("ports: want { <name> = <container port> }")
 		}
 		for name, val := range m {
 			n, err := whole(val)
 			if !portName.MatchString(name) || err != nil || n < 1 || n > 65535 {
-				return Lowered{}, badParams("port %s: want a name and a port from 1 to 65535", name)
+				return kind.Lowered{}, badParams("port %s: want a name and a port from 1 to 65535", name)
 			}
 			s.Ports = append(s.Ports, Port{Name: name, Host: "${port." + name + "}", Container: uint16(n)})
 		}
@@ -171,7 +175,7 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["data"]; ok {
 		path, ok := v.(string)
 		if !ok || !strings.HasPrefix(path, "/") {
-			return Lowered{}, badParams("data: want an absolute path inside the container")
+			return kind.Lowered{}, badParams("data: want an absolute path inside the container")
 		}
 		s.Data = &Mount{Host: "${dir.data}", Path: path}
 	}
@@ -180,7 +184,7 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["cpus"]; ok {
 		n, err := whole(v)
 		if err != nil || n < 1 {
-			return Lowered{}, badParams("cpus: want a whole number of CPUs")
+			return kind.Lowered{}, badParams("cpus: want a whole number of CPUs")
 		}
 		s.CPUs = int(n)
 	}
@@ -191,13 +195,13 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["memory"]; ok {
 		mem, _ = v.(string)
 		if mem == "" {
-			return Lowered{}, badParams("memory: want a size such as 512M or 4G")
+			return kind.Lowered{}, badParams("memory: want a size such as 512M or 4G")
 		}
 	}
 	if mem != "" {
 		mib, err := MiB(mem)
 		if err != nil {
-			return Lowered{}, badParams("memory %q: %v", mem, err)
+			return kind.Lowered{}, badParams("memory %q: %v", mem, err)
 		}
 		s.MemoryMiB = mib
 		resolved["memory"] = mem
@@ -207,19 +211,19 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	if v, ok := p["ready_within"]; ok {
 		n, err := whole(v)
 		if err != nil || n < 1 || n > 3600 {
-			return Lowered{}, badParams("ready_within: want 1 to 3600 seconds")
+			return kind.Lowered{}, badParams("ready_within: want 1 to 3600 seconds")
 		}
 		within = core.Seconds(n)
 	}
 	if v, ok := p["ready"]; ok {
 		s.Ready, _ = v.(string)
 		if _, _, err := probeOf(s); err != nil {
-			return Lowered{}, badParams("ready: %v", err)
+			return kind.Lowered{}, badParams("ready: %v", err)
 		}
 	}
 
 	spec, _ := json.Marshal(s) // strings, numbers and lists of them: it cannot fail
-	plan := core.FrozenPlan{Root: k.Root, Resolved: resolved, Steps: []core.Step{core.Dir{Name: "scratch", Class: core.Scratch}}}
+	plan := core.FrozenPlan{Root: m.Root, Resolved: resolved, Steps: []core.Step{core.Dir{Name: "scratch", Class: core.Scratch}}}
 	if s.Data != nil {
 		plan.Steps = append(plan.Steps, core.Dir{Name: "data", Class: core.Data})
 	}
@@ -229,7 +233,7 @@ func (k Kind) Lower(ctx context.Context, raw []byte, checkout core.AbsPath) (Low
 	}
 	plan.Steps = append(plan.Steps, core.Object{Name: Step, Driver: k.Driver.Name(), Spec: spec, ReadyWithin: within})
 	plan.Exports = append(plan.Exports, core.Export{Key: "id", Value: "${out.id}"})
-	return Lowered{Plan: plan, Ident: "container " + string(raw), Asked: core.AskedOf(p)}, nil
+	return kind.Lowered{Plan: plan, Ident: KindName + " " + string(raw), Asked: kind.Asked(p, exact...)}, nil
 }
 
 func buildOf(b map[string]any, checkout core.AbsPath) (*Build, *core.Refusal) {
@@ -331,35 +335,40 @@ func probeOf(s Spec) (*Port, string, error) {
 	return nil, "", fmt.Errorf("%q names no port", s.Ready)
 }
 
-// Start brings the object up for a StartStep: create (idempotent by mark),
-// the exact sizes checked against what the engine recorded (I9), readiness
-// on the container's own address within ctx, then one probe of each
-// published loopback port. A port that does not answer there falls back to
-// the container's address with a WARN when the Kind allows, else fails. A
-// failed start, its create included, stops what carries the mark.
-func (k Kind) Start(ctx context.Context, key core.Key, m core.LeaseMark, raw []byte) (core.ObjectUp, error) {
+// StartObject brings the object up for a StartStep: create (idempotent by
+// mark), the exact sizes checked against what the engine recorded (I9),
+// readiness on the container's own address within ctx, then one probe of
+// each published loopback port. A port that does not answer there falls
+// back to the container's address with a WARN when the Kind allows, else
+// fails. A failed start, its create included, stops what carries the mark,
+// and carries the object's last log lines.
+func (k Kind) StartObject(ctx context.Context, key core.Key, m core.LeaseMark, raw []byte) (core.ObjectUp, *kind.Failed) {
+	if k.NoEngine {
+		return core.ObjectUp{}, &kind.Failed{Cause: core.Cause{Kind: core.KindToolchain, Line: noEngine}}
+	}
 	var s Spec
 	if err := json.Unmarshal(raw, &s); err != nil {
-		return core.ObjectUp{}, fmt.Errorf("object spec: %w", err)
+		return core.ObjectUp{}, &kind.Failed{Cause: core.Cause{Kind: core.KindJob, Line: "object spec: " + err.Error()}}
 	}
 	h, err := k.Driver.Create(ctx, key, m, s)
 	var up core.ObjectUp
 	if err == nil {
 		up, err = k.serve(ctx, key, m, s, h)
 	}
-	if err != nil { // a create cut short by its bound may still have left a running object
-		stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-		defer cancel()
-		var e *Error
-		if errors.As(err, &e) {
-			e.Tail, _ = k.Driver.Logs(stop, key, m, 8)
-		}
-		if serr := k.Driver.Stop(stop, key, m); serr != nil {
-			err = fmt.Errorf("%w; and its stop: %v", err, serr)
-		}
-		return core.ObjectUp{}, err
+	if err == nil {
+		return up, nil
 	}
-	return up, nil
+	// a create cut short by its bound may still have left a running object
+	stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	f := &kind.Failed{Cause: core.Cause{Kind: core.KindJob, Line: err.Error()}}
+	if errors.As(err, &f) {
+		f.Tail, _ = k.Driver.Logs(stop, key, m, 8)
+	}
+	if serr := k.Driver.Stop(stop, key, m); serr != nil {
+		f.Cause.Line += "; and its stop: " + serr.Error()
+	}
+	return core.ObjectUp{}, f
 }
 
 func (k Kind) serve(ctx context.Context, key core.Key, m core.LeaseMark, s Spec, h core.DriverHandle) (core.ObjectUp, error) {
@@ -506,19 +515,29 @@ func (k Kind) answers(ctx context.Context, addr, path string) error {
 	return err
 }
 
-// Stop is a StopStep's object stop: the object is kept, its data with it.
-func (k Kind) Stop(ctx context.Context, key core.Key, m core.LeaseMark) error {
+// StopObject is a StopStep's object stop: the object is kept, its data with
+// it.
+func (k Kind) StopObject(ctx context.Context, key core.Key, m core.LeaseMark) error {
+	if k.NoEngine {
+		return nil
+	}
 	return k.Driver.Stop(ctx, key, m)
 }
 
-// Destroy is a DeleteStep's object removal, by reread label.
-func (k Kind) Destroy(ctx context.Context, key core.Key, m core.LeaseMark) error {
+// DestroyObject is a DeleteStep's object removal, by reread label.
+func (k Kind) DestroyObject(ctx context.Context, key core.Key, m core.LeaseMark) error {
+	if k.NoEngine {
+		return nil
+	}
 	return k.Driver.Destroy(ctx, key, m)
 }
 
 // DestroyLease is RemoveLease's part: every object named for key whose label
 // names the lease id, each destroyed by its reread label.
 func (k Kind) DestroyLease(ctx context.Context, key core.Key, id core.LeaseID) error {
+	if k.NoEngine {
+		return nil
+	}
 	objs, err := k.Driver.List(ctx, true)
 	if err != nil {
 		return err
@@ -541,6 +560,9 @@ func (k Kind) DestroyLease(ctx context.Context, key core.Key, id core.LeaseID) e
 // carries a mark of that key's lease and step. Leaving one out would restart it at the next
 // use.
 func (k Kind) Leftovers(ctx context.Context, in world.Leftovers) (world.Leftovers, error) {
+	if k.NoEngine {
+		return in, nil
+	}
 	objs, err := k.Driver.List(ctx, false)
 	if err != nil {
 		return in, err

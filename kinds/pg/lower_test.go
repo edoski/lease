@@ -1,32 +1,46 @@
 package pg
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
 )
 
-func machine() Machine {
+// testMachine is a Lower's machine with the toolchains the kind would probe.
+type testMachine struct {
+	kind.Machine
+	Toolchains map[string]Toolchain
+}
+
+func lowerWith(params map[string]any, m testMachine) (kind.Lowered, *core.Refusal) {
+	return (&Kind{Toolchains: m.Toolchains}).Lower(context.Background(), params, m.Machine)
+}
+
+func machine() testMachine {
 	tc := func(major, version string, ext map[string]string) Toolchain {
 		return Toolchain{Major: major, Bin: core.AbsPath("/opt/pg/" + major + "/bin"), Version: version, Ext: ext}
 	}
-	return Machine{
-		Root: "/Users/edo/.lease", SocketLimit: 100, PATH: "/usr/bin:/bin",
+	return testMachine{
+		Machine: kind.Machine{
+			Root: "/Users/edo/.lease", SocketLimit: 100, PATH: "/usr/bin:/bin",
+			Look:   func(n string) (core.AbsPath, error) { return core.AbsPath("/usr/bin/" + n), nil },
+			Inputs: func([]string) (core.Hash, error) { return "inputs-1", nil },
+		},
 		Toolchains: map[string]Toolchain{
 			"16": tc("16", "16.15", map[string]string{"plpgsql": "1.0"}),
 			"17": tc("17", "17.11", map[string]string{"plpgsql": "1.0", "vector": "0.8.7"}),
 			"18": tc("18", "18.6", map[string]string{"plpgsql": "1.0", "vector": "0.8.7"}),
 		},
-		Look:   func(n string) (core.AbsPath, error) { return core.AbsPath("/usr/bin/" + n), nil },
-		Inputs: func([]string) (core.Hash, error) { return "inputs-1", nil },
 	}
 }
 
 func TestLowerPlan(t *testing.T) {
-	got, err := Lower(map[string]any{"major": "17", "extensions": "vector"}, machine())
+	got, err := lowerWith(map[string]any{"major": "17", "extensions": "vector"}, machine())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +52,7 @@ func TestLowerPlan(t *testing.T) {
 		t.Fatalf("steps %v, want %v", names, want)
 	}
 	pm := got.Plan.Steps[5].(core.Proc)
-	if pm.StopSignal != "INT" || pm.StopGrace != 60 || pm.Exe != "/opt/pg/17/bin/postgres" {
+	if pm.StopSignal != "INT" || pm.StopGrace != 60 || pm.Kind != KindName || pm.Exe != "/opt/pg/17/bin/postgres" {
 		t.Errorf("postmaster %+v", pm)
 	}
 	if _, ok := pm.Ready.(core.ProbeCmd); !ok {
@@ -84,7 +98,7 @@ func TestLowerRefuses(t *testing.T) {
 		if i == len(cases)-1 {
 			lm = machine()
 		}
-		_, rf := Lower(c.params, lm)
+		_, rf := lowerWith(c.params, lm)
 		if rf == nil || rf.Class != core.ClassUnsatisfiable || rf.Cause != c.line || rf.Next != c.nxt {
 			t.Errorf("%v: %v", c.params, rf)
 		}
@@ -100,13 +114,13 @@ func TestLowerRefuses(t *testing.T) {
 		{"major": "17", "template": map[string]any{"inputs": []any{"x"}}},
 		{"major": "17", "template": map[string]any{"run": []any{"x"}, "cwd": "../up"}},
 	} {
-		if _, err := Lower(bad, machine()); err == nil || !strings.HasPrefix(err.Cause, "bad params") {
+		if _, err := lowerWith(bad, machine()); err == nil || !strings.HasPrefix(err.Cause, "bad params") {
 			t.Errorf("%v: %v, want bad params", bad, err)
 		}
 	}
 	long := machine()
 	long.Root = core.AbsPath("/" + strings.Repeat("x", 80))
-	if _, err := Lower(map[string]any{"major": "17"}, long); err == nil || !strings.HasPrefix(err.Cause, "socket path") {
+	if _, err := lowerWith(map[string]any{"major": "17"}, long); err == nil || !strings.HasPrefix(err.Cause, "socket path") {
 		t.Errorf("long root: %v", err)
 	}
 }
@@ -116,11 +130,11 @@ func TestLowerRefuses(t *testing.T) {
 func TestLowerSameFromRecipeAndCLI(t *testing.T) {
 	var fromJSON map[string]any
 	json.Unmarshal([]byte(`{"major":17,"extensions":["vector"],"databases":["a","b"],"max_connections":50}`), &fromJSON)
-	a, err := Lower(fromJSON, machine())
+	a, err := lowerWith(fromJSON, machine())
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := Lower(map[string]any{"major": "17", "extensions": "vector", "databases": "a,b", "max_connections": "50"}, machine())
+	b, err := lowerWith(map[string]any{"major": "17", "extensions": "vector", "databases": "a,b", "max_connections": "50"}, machine())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,13 +144,13 @@ func TestLowerSameFromRecipeAndCLI(t *testing.T) {
 }
 
 func TestKeysAndFamilies(t *testing.T) {
-	key := func(params map[string]any, edit func(*Machine)) (core.Hash, string) {
+	key := func(params map[string]any, edit func(*testMachine)) (core.Hash, string) {
 		m := machine()
 		m.Checkout = "/src/app"
 		if edit != nil {
 			edit(&m)
 		}
-		got, err := Lower(params, m)
+		got, err := lowerWith(params, m)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -149,15 +163,15 @@ func TestKeysAndFamilies(t *testing.T) {
 	if k0 != k1 || f0 != f1 {
 		t.Fatal("the same request gives another key")
 	}
-	inputs := func(m *Machine) { m.Inputs = func([]string) (core.Hash, error) { return "inputs-2", nil } }
+	inputs := func(m *testMachine) { m.Inputs = func([]string) (core.Hash, error) { return "inputs-2", nil } }
 	if k, f := key(base, inputs); k == k0 || f != f0 {
 		t.Error("an input change must change the key and keep the family")
 	}
-	patch := func(m *Machine) { tc := m.Toolchains["17"]; tc.Version = "17.12"; m.Toolchains["17"] = tc }
+	patch := func(m *testMachine) { tc := m.Toolchains["17"]; tc.Version = "17.12"; m.Toolchains["17"] = tc }
 	if k, f := key(base, patch); k == k0 || f != f0 {
 		t.Error("a patch release must change the key and keep the family")
 	}
-	recipe := func(m *Machine) { m.Family = "/src/app/lease.toml#db.pg" }
+	recipe := func(m *testMachine) { m.Family = "/src/app/lease.toml#db.pg" }
 	if _, f := key(base, recipe); f == f0 {
 		t.Error("another recipe must be another family")
 	}
@@ -174,9 +188,9 @@ func TestKeysAndFamilies(t *testing.T) {
 func TestReadyWithinBoundsTheTemplateStep(t *testing.T) {
 	m := machine()
 	m.Checkout = "/src/app"
-	lower := func(params map[string]any) Lowered {
+	lower := func(params map[string]any) kind.Lowered {
 		t.Helper()
-		got, err := Lower(params, m)
+		got, err := lowerWith(params, m)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -212,7 +226,7 @@ func TestReadyWithinBoundsTheTemplateStep(t *testing.T) {
 		t.Error("3600 is allowed")
 	}
 	for _, bad := range []any{"3601", 0, "-1", "1.5", "4294969096"} { // the last is 2^32+1800
-		if _, err := Lower(map[string]any{"major": "17", "ready_within": bad}, m); err == nil || !strings.HasPrefix(err.Cause, "bad params: ready_within") {
+		if _, err := lowerWith(map[string]any{"major": "17", "ready_within": bad}, m); err == nil || !strings.HasPrefix(err.Cause, "bad params: ready_within") {
 			t.Errorf("ready_within=%v: %v, want bad params", bad, err)
 		}
 	}
@@ -226,7 +240,7 @@ func TestKeyIgnoresTheCheckoutsPath(t *testing.T) {
 		m := machine()
 		m.Checkout, m.Family = core.AbsPath(checkout), "repo#db.pg"
 		m.Look = func(n string) (core.AbsPath, error) { return core.AbsPath(checkout + "/node_modules/.bin/" + n), nil }
-		got, err := Lower(params, m)
+		got, err := lowerWith(params, m)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -248,11 +262,11 @@ func TestLowerRefusesNamesTheBuildCannotMake(t *testing.T) {
 		{"major": "17", "user": "template0"},
 		{"major": "17", "password": "a\nb"},
 	} {
-		if _, err := Lower(bad, machine()); err == nil || !strings.HasPrefix(err.Cause, "bad params") {
+		if _, err := lowerWith(bad, machine()); err == nil || !strings.HasPrefix(err.Cause, "bad params") {
 			t.Errorf("%v: %v, want bad params", bad, err)
 		}
 	}
-	if _, err := Lower(map[string]any{"major": "17", "databases": "postgres,app"}, machine()); err != nil {
+	if _, err := lowerWith(map[string]any{"major": "17", "databases": "postgres,app"}, machine()); err != nil {
 		t.Errorf("postgres first: %v", err)
 	}
 }

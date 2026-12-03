@@ -1,8 +1,8 @@
 // Package daemon is lease's daemon (docs/design.md §1, §3, §4, §5.4): it
-// owns the executor, runs the core's effects on the platform and the kinds,
-// serves the CLI and lease-client/1 on its socket, asks owner sources, and
-// exits when it supervises nothing. Everything that touches the core's
-// state runs on one goroutine, the loop.
+// owns the executor, runs the core's effects on the platform and on the
+// kinds it is given (kind.Registry), serves the CLI and lease-client/1 on
+// its socket, asks owner sources, and exits when it supervises nothing.
+// Everything that touches the core's state runs on one goroutine, the loop.
 package daemon
 
 import (
@@ -20,8 +20,7 @@ import (
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/journal"
-	"github.com/edoski/lease/kinds/container"
-	"github.com/edoski/lease/kinds/pg"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/wire"
 	"github.com/edoski/lease/world"
@@ -32,8 +31,7 @@ type Daemon struct {
 	root     core.AbsPath
 	cfg      *config.Config
 	p        platform.Platform
-	ctr      *container.Kind
-	store    *pg.Store
+	kinds    *kind.Registry
 	exe      *world.Executor
 	self     string
 	launched time.Time
@@ -62,8 +60,6 @@ type Daemon struct {
 	exiting   bool
 
 	inputs *inputCache
-	pgMu   sync.Mutex
-	pgBins map[string]pg.Toolchain
 
 	mu       sync.Mutex // guards ids and objPorts, read by the platform and the I8 check
 	ids      map[core.Key]core.LeaseID
@@ -96,10 +92,14 @@ type pending struct {
 	hold   *core.Lease
 }
 
+// Kinds builds the compiled-in kinds once the daemon has its machine config
+// and its platform (§5.1); logf writes to the daemon's log.
+type Kinds func(cfg *config.Config, p platform.Platform, logf func(format string, a ...any)) []kind.Kind
+
 // Main runs the daemon until it is idle, then returns nil; the process
 // should exit. An error means it could not start or a record could not be
 // written: exit non-zero, and the next activation replays the journal.
-func Main() error {
+func Main(kinds Kinds) error {
 	launched := time.Now()
 	root, err := config.Root()
 	if err != nil {
@@ -132,8 +132,9 @@ func Main() error {
 	if d.p, err = newPlatform(root, cfg, d.idOf); err != nil {
 		return err
 	}
-	d.ctr = newContainerKind(root, cfg)
-	d.store = pg.NewStore(d.p)
+	if d.kinds, err = kind.New(kinds(cfg, d.p, d.logf)...); err != nil {
+		return err
+	}
 	log, leases, calls, err := journal.Open(filepath.Join(string(root), "journal"))
 	if err != nil {
 		return err
@@ -238,12 +239,17 @@ func (s *scanner) Leftovers() (world.Leftovers, error) {
 		s.d.idOf(k)
 	}
 	left, err := platform.Leftovers(s.d.p, folders)
-	if err != nil || s.d.ctr == nil {
+	if err != nil {
 		return left, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return s.d.ctr.Leftovers(ctx, left)
+	for _, o := range s.d.kinds.EveryObjects() {
+		if left, err = o.Leftovers(ctx, left); err != nil {
+			return left, err
+		}
+	}
+	return left, nil
 }
 
 // afterRecover watches what the recovered state says runs: every proc up,

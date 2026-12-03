@@ -14,6 +14,7 @@ import (
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/journal"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/world"
 )
 
@@ -61,16 +62,17 @@ type item struct {
 
 // Sim is one seeded run.
 type Sim struct {
-	Seed uint64
-	rng  *rand.Rand
-	now  core.Instant
-	seq  uint64
-	q    events
-	gen  uint64
-	x    *world.Executor // the real executor; nil while the daemon is down
-	st   *core.State     // its state; nil while the daemon is down
-	w    *World
-	disk *disk
+	Seed  uint64
+	rng   *rand.Rand
+	now   core.Instant
+	seq   uint64
+	q     events
+	gen   uint64
+	x     *world.Executor // the real executor; nil while the daemon is down
+	st    *core.State     // its state; nil while the daemon is down
+	w     *World
+	kinds *kind.Registry // the fake kinds (kinds.go)
+	disk  *disk
 
 	meta     map[uint64]item             // queued effects, by the executor's sequence number
 	lastSeq  map[core.Queue]uint64       // the last effect each queue started, for its order
@@ -139,6 +141,7 @@ func New(seed uint64, cfg Config) *Sim {
 		reqs:   map[core.ReqID]*req{}, calls: map[core.CallID]*cli{},
 	}
 	s.w = newWorld(s)
+	s.kinds, _ = kind.New(fakePG{s}, fakeContainer{}) // two names: it cannot fail
 	s.disk = &disk{s: s}
 	s.launcherWaits = map[core.LeaseID]core.Instant{}
 	s.o = newOracle(s)

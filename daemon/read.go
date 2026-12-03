@@ -426,8 +426,6 @@ func (d *Daemon) snapshot(st *core.State) snap {
 
 // ---------- small helpers ----------
 
-func exists(p string) bool { _, err := os.Stat(p); return err == nil }
-
 func exec1(name string, args ...string) (string, error) {
 	out, err := exec.Command(name, args...).Output()
 	return string(out), err

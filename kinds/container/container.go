@@ -1,9 +1,9 @@
 // Package container is the `container` kind of docs/design.md §5.1: a generic
 // Linux container, one driver per platform (container/apple on the Mac,
 // container/docker on Linux). The kind lowers a need's params into a plan
-// whose one object step a driver makes; Start, Stop, Destroy and the reconcile
-// helpers here are what the executor calls for that step. A driver destroys
-// only an object whose label it has just reread (core.Labelled, I3).
+// whose one object step a driver makes; it is a kind.Objects, whose methods
+// the daemon calls for that step. A driver destroys only an object whose
+// label it has just reread (core.Labelled, I3).
 package container
 
 import (

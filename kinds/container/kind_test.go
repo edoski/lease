@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/world"
 )
 
@@ -52,20 +53,19 @@ func (f *fake) Logs(context.Context, core.Key, core.LeaseMark, int) ([]string, e
 	return nil, nil
 }
 
-func lower(t *testing.T, k Kind, params string) (Lowered, *core.Refusal) {
+func lower(t *testing.T, k Kind, params string) (kind.Lowered, *core.Refusal) {
 	t.Helper()
 	var p map[string]any
 	if err := json.Unmarshal([]byte(params), &p); err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(p) // canonical, as the recipe freezer sends it
-	return k.Lower(context.Background(), raw, "/src/app")
+	return k.Lower(context.Background(), p, kind.Machine{Root: "/Users/edo/.lease", Checkout: "/src/app"})
 }
 
 // An object store's need lowers to scratch, data, one port and the object,
 // exports addr.api and id, and resolves every exact field it was asked.
 func TestLowerObjectStore(t *testing.T) {
-	k := Kind{Driver: &fake{}, Root: "/Users/edo/.lease", Platform: "linux/arm64", CPUs: 4, Memory: "4G"}
+	k := Kind{Driver: &fake{}, Platform: "linux/arm64", CPUs: 4, Memory: "4G"}
 	low, err := lower(t, k, `{"image":"cgr.dev/chainguard/minio:latest","cmd":["server","/data"],"ports":{"api":9000},"data":"/data",
 		"env":{"MINIO_ROOT_USER":"app","MINIO_ROOT_PASSWORD":"app-secret"},"ready":"http:api/minio/health/ready","memory":"1G"}`)
 	if err != nil {

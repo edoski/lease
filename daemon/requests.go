@@ -647,7 +647,7 @@ func (d *Daemon) need(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 	}
 	n := core.Need{Name: b.Name}
 	if b.Kind != "" {
-		if !slices.Contains(kinds, b.Kind) {
+		if _, ok := d.kinds.Kind(b.Kind); !ok {
 			refuse(c, r, core.Refuse(core.ClassRefused, "no kind %s", b.Kind))
 			return
 		}

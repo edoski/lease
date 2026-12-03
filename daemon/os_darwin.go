@@ -9,8 +9,6 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/kinds/container"
-	"github.com/edoski/lease/kinds/container/apple"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/platform/darwin"
 )
@@ -27,14 +25,6 @@ func activation() (*net.UnixListener, error) { return darwin.Listener() }
 // HandleOf is pid's handle, for a call's id.
 func HandleOf(pid int) (core.ProcHandle, bool) { return darwin.HandleOf(pid) }
 
-func newContainerKind(root core.AbsPath, c *config.Config) *container.Kind {
-	if _, err := lookPath("container"); err != nil {
-		return nil
-	}
-	return &container.Kind{Driver: apple.New(apple.Config{}), Root: root, Platform: "linux/arm64",
-		CPUs: c.Container.CPUs, Memory: c.Container.Memory, Fallback: true}
-}
-
 // peerPid is the connected client's pid (LOCAL_PEERPID).
 func peerPid(c *net.UnixConn) (int, error) {
 	raw, err := c.SyscallConn()
@@ -47,16 +37,4 @@ func peerPid(c *net.UnixConn) (int, error) {
 		return 0, err
 	}
 	return pid, serr
-}
-
-// defaultPGBins is Homebrew's packaged majors, when [pg.bin] names none.
-func defaultPGBins() map[string]string {
-	out := map[string]string{}
-	for _, m := range []string{"16", "17", "18"} {
-		b := "/opt/homebrew/opt/postgresql@" + m + "/bin"
-		if exists(b + "/postgres") {
-			out[m] = b
-		}
-	}
-	return out
 }

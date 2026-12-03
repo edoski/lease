@@ -18,6 +18,7 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/kinds/container"
 	"github.com/edoski/lease/kinds/pg"
 	"github.com/edoski/lease/platform"
@@ -164,8 +165,8 @@ func newLines(t *testing.T, bin string, c lineCase) *lines {
 		members: map[core.Key][]core.ProcHandle{}, stopping: map[core.CallID]bool{},
 		ids: map[core.Key]core.LeaseID{}, objPorts: map[uint16]core.LeaseMark{},
 		inputs: newInputCache(),
-		pgBins: map[string]pg.Toolchain{"17": {Major: "17", Bin: "/pg/17/bin", Version: "17.5", Ext: map[string]string{"vector": "0.8.0"}}},
 	}
+	d.kinds = h.kinds(container.Kind{Driver: noImage{}, NoEngine: true})
 	h.d = d
 	d.owners = startOwners(d)
 	d.exe = world.New(memLog{}, noPlans{}, &linesMachine{h: h}, world.Observer{Executed: func(in core.Input, effs []core.Effect) {
@@ -498,7 +499,17 @@ func memberOf(name string) func(h *lines) {
 }
 
 func withContainers(h *lines) {
-	h.onLoop(func() { h.d.ctr = &container.Kind{Driver: noImage{}, Platform: "linux/arm64"} })
+	h.onLoop(func() { h.d.kinds = h.kinds(container.Kind{Driver: noImage{}, Platform: "linux/arm64"}) })
+}
+
+// kinds is the daemon's kinds: pg with one toolchain, and ctr.
+func (h *lines) kinds(ctr container.Kind) *kind.Registry {
+	tcs := map[string]pg.Toolchain{"17": {Major: "17", Bin: "/pg/17/bin", Version: "17.5", Ext: map[string]string{"vector": "0.8.0"}}}
+	r, err := kind.New(&pg.Kind{Toolchains: tcs}, ctr)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return r
 }
 
 func head(sha string) func(h *lines) {

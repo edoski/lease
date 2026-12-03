@@ -195,7 +195,7 @@ func configChecks(root core.AbsPath, cfg *config.Config) []finding {
 // pgChecks probes each [pg.bin] major, or the packaged ones, as the daemon
 // does, and wants pgvector beside each.
 func pgChecks(cfg *config.Config) []finding {
-	bins := daemon.PGBins(cfg)
+	bins := pg.Bins(cfg.PG.Bin)
 	if len(bins) == 0 {
 		return []finding{fix("pg", "no [pg.bin] and no packaged major", "lease setup pg 17")}
 	}

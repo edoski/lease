@@ -2,13 +2,11 @@ package core
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 )
 
 // Requests from CLIs: get, use, stop, rm, and --max.
-
-// exact are the fields a kind resolves that must equal what was asked (I9).
-var exact = []string{"major", "extensions", "image", "platform", "cpus", "memory", "max_connections"}
 
 func (r *red) byName(owner OwnerURI, name string) *Lease {
 	for _, l := range sortedLeases(r.s) {
@@ -24,8 +22,8 @@ func isDeleting(l *Lease) bool { _, ok := l.State.(Deleting); return ok }
 // create makes a lease in Starting, or refuses with a reply.
 func (r *red) create(req ReqID, owner OwnerURI, name, ident string, plan FrozenPlan, asked map[string]string, key Key) *Lease {
 	s := r.s
-	for _, f := range exact {
-		if v, ok := asked[f]; ok && plan.Resolved[f] != v { // guard:I9
+	for _, f := range slices.Sorted(maps.Keys(asked)) { // the kind's exact fields
+		if v := asked[f]; plan.Resolved[f] != v { // guard:I9
 			r.refuse(req, "", ClassMismatch, "%s=%s asked, %q resolved", f, v, plan.Resolved[f])
 			return nil
 		}

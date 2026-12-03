@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/journal"
 	"github.com/edoski/lease/wire"
@@ -22,15 +21,6 @@ type DoctorReport struct {
 	SysV   []core.SysVID  `json:"sysv"`   // every id a lease's runs recorded
 	// Members names the mark of each asked pid that is a member.
 	Members map[int]string `json:"members"`
-}
-
-// PGBins is [pg.bin], or the platform's packaged majors when it names none:
-// the folders the daemon probes.
-func PGBins(c *config.Config) map[string]string {
-	if len(c.PG.Bin) > 0 {
-		return c.PG.Bin
-	}
-	return defaultPGBins()
 }
 
 // doctor answers lease doctor. The state is read on the loop; the

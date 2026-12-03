@@ -100,7 +100,7 @@ exit 2
 
 ## no recipe
 $ lease get dev
-lease: no-recipe: $TMP/co has no lease.toml at this commit; next: lease get pg major=17, or the repo's own tooling
+lease: no-recipe: $TMP/co has no lease.toml at this commit; next: lease get <container|pg> k=v…, or the repo's own tooling
 exit 2
 
 ## no such recipe

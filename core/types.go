@@ -298,7 +298,7 @@ type PlanSource struct {
 type FrozenPlan struct {
 	Source    PlanSource
 	Root      AbsPath           // the lease root at get; the lease folder is <Root>/<key>
-	Resolved  map[string]string // "major"="17", "pg"="17.11", "image"="…@sha256:…"
+	Resolved  map[string]string // what the kind resolved, each exact field asked among them (I9)
 	PATH      string            // the caller's PATH at get, given to every step (I10)
 	Login     []EnvVar          // the caller's HOME, USER, LOGNAME, SHELL, LANG, LC_ALL and TZ at get, given to every step
 	Steps     []Step            // topologically ordered
@@ -343,6 +343,7 @@ type Proc struct {
 	Stop        Hook
 	StopSignal  Signal  // TERM by default
 	StopGrace   Seconds `json:",omitempty"` // how long StopSignal waits before KILL; 0 is the default, 10 s
+	Kind        string  `json:",omitempty"` // the kind that lowered it, for its at-ready record; "" for a recipe's or a client's
 }
 
 type Job struct {
@@ -370,7 +371,7 @@ type Hook struct {
 // Spec's JSON that is exactly one runtime template ("${port.web}") is
 // expanded before a start; every other string stays as written.
 type Object struct {
-	Name, Driver string
+	Name, Driver string // Driver names the kind that runs it
 	Spec         []byte
 	ReadyWithin  Seconds // the create, pull or build and readiness; 0 is 60 s
 }
@@ -389,7 +390,7 @@ type Template struct {
 	Key         Hash   // content key: what the template holds
 	Family      string // the store keeps the newest three per family
 	Into        Word   // a Data folder of the lease
-	Kind        string
+	Kind        string // the kind that runs it
 	Spec        []byte
 	Vars        []EnvVar // runtime values the build needs, such as its port
 	ReadyWithin Seconds  // the clone, or the build when the store has none

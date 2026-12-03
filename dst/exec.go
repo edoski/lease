@@ -1,6 +1,8 @@
 package dst
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -8,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
 )
 
 // exec is the fake executor: one effect against the fake world, completed by
@@ -428,7 +431,8 @@ func (s *Sim) watchExit(p *wproc) {
 	})
 }
 
-// lower is the fake kinds and the recipe freezer behind a need step.
+// lower is the fake kinds (kinds.go) and the recipe freezer behind a need
+// step.
 func (s *Sim) lower(e core.Lower) core.Input {
 	out := core.Lowered{ID: e.ID, Index: e.Index, Key: s.key()}
 	switch t := e.Need.Of.(type) {
@@ -440,34 +444,22 @@ func (s *Sim) lower(e core.Lower) core.Input {
 		}
 		out.Plan, out.Ident = plan, ident
 	case core.NeedKind:
-		out.Plan, out.Ident, out.Asked = s.kindPlan(t)
+		k, ok := s.kinds.Kind(t.Kind)
+		if !ok {
+			out.Err = core.Refuse(core.ClassNoRecipe, "no kind %s", t.Kind)
+			return out
+		}
+		var params map[string]any
+		if err := json.Unmarshal(t.Params, &params); err != nil {
+			out.Err = core.Refuse(core.ClassRefused, "params: %v", err)
+			return out
+		}
+		lw, rf := k.Lower(context.Background(), params, kind.Machine{Root: root, PATH: "/usr/bin:/bin"})
+		if rf != nil {
+			out.Err = rf
+			return out
+		}
+		out.Plan, out.Ident, out.Asked = lw.Plan, lw.Ident, lw.Asked
 	}
 	return out
-}
-
-func (s *Sim) kindPlan(t core.NeedKind) (core.FrozenPlan, string, map[string]string) {
-	asked := map[string]string{}
-	plan := core.FrozenPlan{Root: root, PATH: "/usr/bin:/bin", Resolved: map[string]string{}}
-	switch t.Kind {
-	case "pg":
-		asked["major"] = "17"
-		major := "17"
-		if s.cfg.Faults && s.rng.IntN(10) == 0 {
-			major = "18" // a kind that substitutes: I9 must refuse it
-		}
-		plan.Resolved["major"] = major
-		plan.Steps = []core.Step{
-			core.Dir{Name: "scratch"}, core.Dir{Name: "data", Class: core.Data}, core.Port{Name: "pg"},
-			core.Template{Name: "template", Key: "k17", Family: "pg17", Into: "${dir.data}", Kind: "pg",
-				Vars: []core.EnvVar{{Key: "port", Value: "${port.pg}"}}, ReadyWithin: core.DefaultReadyWithin},
-			core.Proc{Name: "postgres", Exe: "/opt/pg/17/bin/postgres", Argv: []core.Word{"/opt/pg/17/bin/postgres", "--port", "${port.pg}"},
-				Ready: core.ProbeTCP{Port: "pg"}, ReadyWithin: core.DefaultReadyWithin, StopSignal: "INT"},
-		}
-		plan.Exports = []core.Export{{Key: "url", Value: "postgres://127.0.0.1:${port.pg}/db"}}
-		return plan, "pg major=17", asked
-	default:
-		plan.Steps = []core.Step{core.Dir{Name: "scratch"}, core.Port{Name: "api"}, core.Object{Name: "ctr", Driver: "fake"}}
-		plan.Exports = []core.Export{{Key: "addr.api", Value: "ctr:${port.api}"}}
-		return plan, "container image=x", asked
-	}
 }

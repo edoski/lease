@@ -60,7 +60,7 @@ func main() {
 	case "api":
 		os.Exit(api(args))
 	case "daemon":
-		if err := daemon.Main(); err != nil {
+		if err := daemon.Main(kinds); err != nil {
 			fmt.Fprintln(os.Stderr, "lease daemon:", err)
 			os.Exit(1)
 		}

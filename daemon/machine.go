@@ -16,8 +16,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/kinds/container"
-	"github.com/edoski/lease/kinds/pg"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/probe"
 	"github.com/edoski/lease/world"
@@ -140,8 +139,13 @@ func words(ws []core.Word) []string {
 	return out
 }
 
-func fail(e core.StartStep, kind core.CauseKind, err error) core.Input {
-	return core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: kind, Line: err.Error()}}
+func fail(e core.StartStep, c core.CauseKind, err error) core.Input {
+	return core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: c, Line: err.Error()}}
+}
+
+// failed is a kind's failed start of its step.
+func failed(e core.StartStep, f *kind.Failed) core.Input {
+	return core.StartFailed{ID: e.ID, Index: e.Index, Cause: f.Cause, Tail: f.Tail}
 }
 
 func (d *Daemon) startStep(e core.StartStep) core.Input {
@@ -155,30 +159,23 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 		}
 		return core.Started{ID: e.ID, Index: e.Index, Run: run}
 	case core.Template:
-		if st.Kind != "pg" {
+		t, ok := d.kinds.Templates(st.Kind)
+		if !ok {
 			return fail(e, core.KindJob, fmt.Errorf("no template kind %q", st.Kind))
 		}
-		cl, _, err := d.store.Start(ctx, d.p, e.Key, st, env(e.Env))
-		if errors.Is(err, pg.ErrLeftovers) {
-			return fail(e, core.KindStopFailed, err)
-		}
-		if err != nil {
-			return fail(e, core.KindNotReady, err)
+		cl, f := t.StartTemplate(ctx, e.Key, st, env(e.Env))
+		if f != nil {
+			return failed(e, f)
 		}
 		return core.Started{ID: e.ID, Index: e.Index, Run: cl}
 	case core.Object:
-		if d.ctr == nil {
-			return fail(e, core.KindToolchain, errors.New("no container engine on this machine"))
+		o, ok := d.kinds.Objects(st.Driver)
+		if !ok {
+			return fail(e, core.KindToolchain, fmt.Errorf("no kind runs %s objects", st.Driver))
 		}
-		up, err := d.ctr.Start(ctx, e.Key, e.Mark, st.Spec)
-		if err != nil {
-			c := container.CauseOf(err, core.KindJob)
-			var ce *container.Error
-			var tail []string
-			if errors.As(err, &ce) {
-				tail = ce.Tail
-			}
-			return core.StartFailed{ID: e.ID, Index: e.Index, Cause: c, Tail: tail}
+		up, f := o.StartObject(ctx, e.Key, e.Mark, st.Spec)
+		if f != nil {
+			return failed(e, f)
 		}
 		d.cacheObject(e.Mark, up)
 		return core.Started{ID: e.ID, Index: e.Index, Run: up}
@@ -197,8 +194,11 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 			return core.StartFailed{ID: e.ID, Index: e.Index, Cause: c, Tail: d.tail(e.Key, st.Name)}
 		}
 		var ids []core.SysVID
-		if st.Name == pg.StepPostgres {
-			ids, _ = pg.AtReady(st.Name, core.AbsPath(d.leaseDir(e.Key)), h.Pid)
+		if a, ok := d.kinds.AtReady(st.Kind); ok {
+			var err error
+			if ids, err = a.AtReady(st, core.AbsPath(d.leaseDir(e.Key)), h.Pid); err != nil {
+				d.logf("at ready %s/%s: %v", e.ID, st.Name, err)
+			}
 		}
 		d.watchProc(e.ID, st.Name, h, exit)
 		return core.Started{ID: e.ID, Index: e.Index, Run: core.ProcUp{H: h, Since: now(), SysV: ids}}
@@ -586,7 +586,8 @@ func flatten(b []byte) (map[string]string, error) {
 }
 
 // stopStep: the step's hook, then its processes, then a scratch folder;
-// an object stops, keeping its data; a template's cut build stops by INT.
+// an object stops, keeping its data; a template's cut build stops as its
+// kind stops it.
 func (d *Daemon) stopStep(e core.StopStep) error {
 	k := e.Key
 	switch st := e.Step.(type) {
@@ -595,16 +596,18 @@ func (d *Daemon) stopStep(e core.StopStep) error {
 	case core.Job:
 		return d.stopProcs(k, st.Name, st.Stop, "TERM", 0, true, e.Env, string(e.Cwd))
 	case core.Template:
-		return d.p.Kill(k, st.Name, "INT", pg.StopGrace)
+		return d.stopTemplate(k, st)
 	case core.Object:
-		if d.ctr != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			if err := d.ctr.Stop(ctx, k, e.Mark); err != nil {
-				return fmt.Errorf("container %s: %w", e.Mark.Step, err) // it may still run, and serve its ports
-			}
-			d.uncacheObject(e.Mark)
+		o, ok := d.kinds.Objects(st.Driver)
+		if !ok {
+			return fmt.Errorf("object %s: no kind runs %s objects", e.Mark.Step, st.Driver)
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := o.StopObject(ctx, k, e.Mark); err != nil {
+			return fmt.Errorf("object %s: %w", e.Mark.Step, err) // it may still run, and serve its ports
+		}
+		d.uncacheObject(e.Mark)
 	case core.Dir:
 		if st.Class == core.Scratch {
 			if m, ok := e.Run.(core.DirMade); ok {
@@ -617,8 +620,8 @@ func (d *Daemon) stopStep(e core.StopStep) error {
 }
 
 // deleteStep: no hooks; stop signal and grace, then KILL; data goes, the
-// object goes, recorded SysV ids are reclaimed (§5.1). An error: a process
-// of the step may still run.
+// object goes, the SysV ids a kind recorded at ready are reclaimed by it
+// (§5.1). An error: a process of the step may still run.
 func (d *Daemon) deleteStep(e core.DeleteStep) error {
 	switch st := e.Step.(type) {
 	case core.Proc:
@@ -634,24 +637,26 @@ func (d *Daemon) deleteStep(e core.DeleteStep) error {
 			pid, ids = run.Last.Pid, run.SysV
 		default:
 		}
-		if len(ids) > 0 {
-			if _, err := pg.Reclaim(pid, ids); err != nil {
+		if a, ok := d.kinds.AtReady(st.Kind); ok && len(ids) > 0 {
+			if err := a.Reclaim(pid, ids); err != nil {
 				d.logf("reclaim %s: %v", e.ID, err)
 			}
 		}
 	case core.Job:
 		return d.p.Kill(e.Key, st.Name, "TERM", Grace)
 	case core.Template:
-		return d.p.Kill(e.Key, st.Name, "INT", pg.StopGrace)
+		return d.stopTemplate(e.Key, st)
 	case core.Object:
-		if d.ctr != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			if err := d.ctr.Destroy(ctx, e.Key, e.Mark); err != nil {
-				return fmt.Errorf("container %s: %w", e.Mark.Step, err)
-			}
-			d.uncacheObject(e.Mark)
+		o, ok := d.kinds.Objects(st.Driver)
+		if !ok {
+			return fmt.Errorf("object %s: no kind runs %s objects", e.Mark.Step, st.Driver)
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := o.DestroyObject(ctx, e.Key, e.Mark); err != nil {
+			return fmt.Errorf("object %s: %w", e.Mark.Step, err)
+		}
+		d.uncacheObject(e.Mark)
 	case core.Dir:
 		if m, ok := e.Run.(core.DirMade); ok {
 			d.removeDir(e.Key, m)
@@ -659,6 +664,15 @@ func (d *Daemon) deleteStep(e core.DeleteStep) error {
 	case core.Port, core.Need:
 	}
 	return nil
+}
+
+// stopTemplate stops a template step as its kind does; one no kind runs
+// stops by TERM and Grace, so a delete still ends.
+func (d *Daemon) stopTemplate(k core.Key, t core.Template) error {
+	if tk, ok := d.kinds.Templates(t.Kind); ok {
+		return tk.StopTemplate(k, t)
+	}
+	return d.p.Kill(k, t.Name, "TERM", Grace)
 }
 
 // removeDir removes a lease folder only if it is still the one the core
@@ -688,12 +702,12 @@ func (d *Daemon) removeLease(e core.RemoveLease) error {
 	if err := d.p.Kill(e.Key, "", "TERM", Grace); err != nil {
 		return err
 	}
-	if d.ctr != nil {
+	for _, o := range d.kinds.EveryObjects() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		err := d.ctr.DestroyLease(ctx, e.Key, e.ID)
+		err := o.DestroyLease(ctx, e.Key, e.ID)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("containers: %w", err) // the folder stays with them, as with a survivor
+			return fmt.Errorf("%s objects: %w", o.DriverName(), err) // the folder stays with them, as with a survivor
 		}
 	}
 	dir := d.leaseDir(e.Key)

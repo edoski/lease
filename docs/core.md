@@ -30,7 +30,7 @@ A guard is an `if` in `core/` tagged `// guard:I<n>` (or `L<n>`, a liveness rule
 
 ## For drivers and platforms (L3, L4, L6)
 
-Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same`, `core.Labelled` with `core.MarkLabel`. Marks are `core.TmpDir` and `core.CallTmpDir`. A kind's `Lower` returns a `FrozenPlan` and the asked exact fields (`core.AskedOf`) in `Lowered`, or a `*core.Refusal` (bad params as `refused`, what the machine cannot give as `unsatisfiable` with the nearest request that works as its `Next`); the core refuses a mismatch (I9).
+Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same`, `core.Labelled` with `core.MarkLabel`. Marks are `core.TmpDir` and `core.CallTmpDir`. A kind's `Lower` (package `kind`) returns a `FrozenPlan` and the exact fields asked, as the kind names them (`kind.Asked`), in `Lowered`, or a `*core.Refusal` (bad params as `refused`, what the machine cannot give as `unsatisfiable` with the nearest request that works as its `Next`); the core refuses a mismatch: each asked field must equal the plan's `Resolved` field of that name (I9). The core knows no kind's field names.
 
 ## For owner sources (L7)
 

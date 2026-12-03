@@ -44,6 +44,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/kinds/pg"
 )
 
@@ -93,12 +94,12 @@ func main() {
 			config[m] = tc
 		}
 	}
-	m := pg.Machine{
+	m := machine{Machine: kind.Machine{
 		Root: core.AbsPath(*root), SocketLimit: h.p.Layout().SocketLimit, PATH: os.Getenv("PATH"),
-		Checkout: core.AbsPath(co), Toolchains: config,
-		Look:   func(n string) (core.AbsPath, error) { p, err := exec.LookPath(n); return core.AbsPath(p), err },
-		Inputs: func([]string) (core.Hash, error) { return "", nil },
-	}
+		Checkout: core.AbsPath(co),
+		Look:     func(n string) (core.AbsPath, error) { p, err := exec.LookPath(n); return core.AbsPath(p), err },
+		Inputs:   func([]string) (core.Hash, error) { return "", nil },
+	}, Toolchains: config}
 	c := &checks{h: h, m: m, tcs: tcs, root: *root, base: snapshot()}
 	defer c.cleanup()
 	run := func(name string, f func(string)) {
@@ -125,7 +126,7 @@ func main() {
 
 type checks struct {
 	h     *harness
-	m     pg.Machine
+	m     machine
 	tcs   map[string]pg.Toolchain
 	root  string
 	base  map[ipcID]bool
@@ -423,7 +424,7 @@ func (c *checks) vector(name string) {
 }
 
 func (c *checks) unsatisfiable(name string) {
-	_, u := pg.Lower(map[string]any{"major": "16"}, c.m)
+	_, u := lower(map[string]any{"major": "16"}, c.m)
 	if u == nil || u.Class != core.ClassUnsatisfiable {
 		fail(name, "major=16 with [pg.bin] 17 and 18: %v", u)
 		return
@@ -432,7 +433,7 @@ func (c *checks) unsatisfiable(name string) {
 	all := c.m
 	all.Toolchains = c.tcs
 	if _, ok := c.tcs["16"]; ok {
-		_, u2 := pg.Lower(map[string]any{"major": "16", "extensions": "vector"}, all)
+		_, u2 := lower(map[string]any{"major": "16", "extensions": "vector"}, all)
 		if u2 == nil || u2.Class != core.ClassUnsatisfiable {
 			fail(name, "major=16 extensions=vector with 16 configured: %v", u2)
 			return

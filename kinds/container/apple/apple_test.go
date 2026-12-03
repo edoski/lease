@@ -73,7 +73,7 @@ func names() ([]string, error) {
 }
 
 func kind(d *Driver) container.Kind {
-	return container.Kind{Driver: d, Root: "/tmp/lease-test", Platform: "linux/arm64", Fallback: true}
+	return container.Kind{Driver: d, Platform: "linux/arm64", Fallback: true}
 }
 
 func footprint() (int64, error) {
@@ -128,7 +128,7 @@ func TestSystemStop(t *testing.T) {
 	k := kind(d)
 	l := drivertest.Lower(t, k, map[string]any{"image": image, "cmd": []string{"sleep", "600"}})
 	ctx := tctx(t)
-	if _, err := k.Start(ctx, l.Key, l.Mark, l.Spec); err != nil {
+	if _, err := k.StartObject(ctx, l.Key, l.Mark, l.Spec); err != nil {
 		t.Fatal(err)
 	}
 	if st := sysStatus(t, d); st != "running" {
@@ -140,7 +140,7 @@ func TestSystemStop(t *testing.T) {
 		t.Fatalf("%v %s", err, out)
 	}
 	defer raw("rm", "-f", hand)
-	if err := k.Destroy(ctx, l.Key, l.Mark); err != nil {
+	if err := k.DestroyObject(ctx, l.Key, l.Mark); err != nil {
 		t.Fatal(err)
 	}
 	if st := sysStatus(t, d); st != "running" {
@@ -193,11 +193,11 @@ func TestBuilderStop(t *testing.T) {
 	l := drivertest.Lower(t, k, map[string]any{"build": map[string]any{"context": dir, "file": "Containerfile"}})
 	ctx := tctx(t)
 	t0 := time.Now()
-	if _, err := k.Start(ctx, l.Key, l.Mark, l.Spec); err != nil {
+	if _, err := k.StartObject(ctx, l.Key, l.Mark, l.Spec); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("build and start: %.1fs", time.Since(t0).Seconds())
-	defer k.Destroy(ctx, l.Key, l.Mark)
+	defer k.DestroyObject(ctx, l.Key, l.Mark)
 	if out, err := raw("exec", container.Name(l.Key, l.Mark.Step), "cat", "/built"); err != nil || strings.TrimSpace(string(out)) != "built" {
 		t.Fatalf("built image: %q %v", out, err)
 	}
@@ -213,7 +213,7 @@ func TestBuilderStop(t *testing.T) {
 	if stops != 1 {
 		t.Fatalf("builder stop ran %d times", stops)
 	}
-	if err := k.Destroy(ctx, l.Key, l.Mark); err != nil {
+	if err := k.DestroyObject(ctx, l.Key, l.Mark); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := raw("image", "inspect", container.Name(l.Key, l.Mark.Step)); err == nil {
@@ -242,11 +242,11 @@ func TestFallback(t *testing.T) {
 	l := drivertest.Lower(t, k, map[string]any{"image": image, "ports": map[string]any{"web": 8080}, "data": "/data",
 		"cmd": []string{"httpd", "-f", "-p", "8080", "-h", "/data"}, "ready": "http:web/index.html"})
 	ctx := tctx(t)
-	up, err := k.Start(ctx, l.Key, l.Mark, l.Spec)
+	up, err := k.StartObject(ctx, l.Key, l.Mark, l.Spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer k.Destroy(ctx, l.Key, l.Mark)
+	defer k.DestroyObject(ctx, l.Key, l.Mark)
 	o, _, _ := d.Observe(ctx, l.Key, l.Mark)
 	if want := o.IP.String() + ":8080"; up.Out["addr.web"] != want {
 		t.Fatalf("addr.web %s, want the container address %s", up.Out["addr.web"], want)
@@ -261,7 +261,7 @@ func TestFallback(t *testing.T) {
 
 	// Without the fallback the same failure fails the start, and stops what it made.
 	k.Fallback = false
-	if _, err := k.Start(ctx, l.Key, l.Mark, l.Spec); err == nil {
+	if _, err := k.StartObject(ctx, l.Key, l.Mark, l.Spec); err == nil {
 		t.Fatal("a failed loopback probe started without the fallback")
 	}
 	if o, ok, _ := d.Observe(ctx, l.Key, l.Mark); !ok || o.Running {

@@ -13,7 +13,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,7 +20,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/kinds/pg"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/wire"
 )
 
@@ -32,8 +31,6 @@ type planned struct {
 	asked       map[string]string
 	inputs      map[string]core.Hash
 }
-
-var kinds = []string{"pg", "container"}
 
 // planFor freezes the caller's recipe, or lowers a kind (§5.1, §5.2).
 func (d *Daemon) planFor(r *wire.Request, name string, params map[string]string) (planned, *core.Refusal) {
@@ -50,7 +47,7 @@ func (d *Daemon) planFor(r *wire.Request, name string, params map[string]string)
 			return d.freeze(f, blob, ctx, r.Target, name, params, r.Args)
 		}
 	}
-	if slices.Contains(kinds, r.Target) {
+	if _, ok := d.kinds.Kind(r.Target); ok {
 		if len(r.Args) > 0 {
 			return planned{}, core.Refuse(core.ClassRefused, "bad params: %s passes no flags", r.Target)
 		}
@@ -67,7 +64,8 @@ func (d *Daemon) planFor(r *wire.Request, name string, params map[string]string)
 		if ctx.Checkout != "" {
 			where = ctx.Checkout
 		}
-		return planned{}, &core.Refusal{Class: core.ClassNoRecipe, Cause: where + " has no lease.toml at this commit", Next: "lease get pg major=17, or the repo's own tooling"}
+		return planned{}, &core.Refusal{Class: core.ClassNoRecipe, Cause: where + " has no lease.toml at this commit",
+			Next: "lease get <" + strings.Join(d.kinds.Names(), "|") + "> k=v…, or the repo's own tooling"}
 	}
 	return planned{}, &core.Refusal{Class: core.ClassNoRecipe, Cause: ctx.File + " has no recipe " + r.Target, Next: "lease ls, or a recipe of that file"}
 }
@@ -168,62 +166,30 @@ func (d *Daemon) inputsOf(l *core.Lease) map[string]core.Hash {
 	return in
 }
 
-// lowerKind lowers a pg or container request.
-func (d *Daemon) lowerKind(kind string, params map[string]any, checkout core.AbsPath, family, pathEnv string, max time.Duration) (planned, *core.Refusal) {
-	switch kind {
-	case "pg":
-		lw, rf := pg.Lower(params, pg.Machine{
-			Root: d.root, SocketLimit: d.p.Layout().SocketLimit, PATH: pathEnv, Checkout: checkout, Family: family,
-			Toolchains: d.toolchains(),
-			Look:       func(name string) (core.AbsPath, error) { return look(name, pathEnv, string(checkout)) },
-			Inputs: func(globs []string) (core.Hash, error) {
-				gs := make([]core.Glob, len(globs))
-				for i, g := range globs {
-					gs[i] = core.Glob(g)
-				}
-				return d.inputs.hash(string(checkout), gs)
-			},
-		})
-		if rf != nil {
-			return planned{}, rf
-		}
-		return planned{ident: lw.Ident, plan: lw.Plan, asked: lw.Asked}, nil
-	case "container":
-		if d.ctr == nil {
-			return planned{}, &core.Refusal{Class: core.ClassUnsatisfiable, Cause: "no container engine on this machine", Next: "lease setup container"}
-		}
-		raw, _ := json.Marshal(params) // decoded from JSON or k=v words: it cannot fail
-		ctx, cancel := context.WithTimeout(context.Background(), max)
-		defer cancel()
-		lw, rf := d.ctr.Lower(ctx, raw, checkout)
-		if rf != nil {
-			return planned{}, rf
-		}
-		return planned{ident: lw.Ident, plan: lw.Plan, asked: lw.Asked}, nil
+// lowerKind lowers a request of a compiled-in kind (§5.1).
+func (d *Daemon) lowerKind(name string, params map[string]any, checkout core.AbsPath, family, pathEnv string, max time.Duration) (planned, *core.Refusal) {
+	k, ok := d.kinds.Kind(name)
+	if !ok {
+		return planned{}, core.Refuse(core.ClassNoRecipe, "no kind %s", name)
 	}
-	return planned{}, core.Refuse(core.ClassNoRecipe, "no kind %s", kind)
-}
-
-// toolchains probes [pg.bin] once per daemon (docs/postgres.md).
-func (d *Daemon) toolchains() map[string]pg.Toolchain {
-	d.pgMu.Lock()
-	defer d.pgMu.Unlock()
-	if d.pgBins != nil {
-		return d.pgBins
+	ctx, cancel := context.WithTimeout(context.Background(), max)
+	defer cancel()
+	layout := d.p.Layout()
+	lw, rf := k.Lower(ctx, params, kind.Machine{
+		Root: d.root, SocketLimit: layout.SocketLimit, PATH: pathEnv, Checkout: checkout, Family: family,
+		Look: func(prog string) (core.AbsPath, error) { return look(prog, pathEnv, string(checkout)) },
+		Inputs: func(globs []string) (core.Hash, error) {
+			gs := make([]core.Glob, len(globs))
+			for i, g := range globs {
+				gs[i] = core.Glob(g)
+			}
+			return d.inputs.hash(string(checkout), gs)
+		},
+	})
+	if rf != nil {
+		return planned{}, rf
 	}
-	bins := d.cfg.PG.Bin
-	if len(bins) == 0 {
-		bins = defaultPGBins()
-	}
-	d.pgBins = map[string]pg.Toolchain{}
-	for m, b := range bins {
-		if tc, err := pg.Probe(m, core.AbsPath(b)); err == nil {
-			d.pgBins[m] = tc
-		} else {
-			d.logf("[pg.bin] %s: %v", m, err)
-		}
-	}
-	return d.pgBins
+	return planned{ident: lw.Ident, plan: lw.Plan, asked: lw.Asked}, nil
 }
 
 // lower is the Lower effect: a need step's or a client's need, made into a
@@ -299,7 +265,7 @@ func loginMap(vs []core.EnvVar) map[string]string {
 var repoIDs sync.Map
 
 // repoID names a checkout's repository the same in every worktree: its
-// root commit (docs/postgres.md, Family).
+// root commit (kind.Machine.Family).
 func repoID(checkout string) string {
 	if v, ok := repoIDs.Load(checkout); ok {
 		return v.(string)
@@ -350,8 +316,6 @@ func look(prog, pathEnv, cwd string) (core.AbsPath, error) {
 	}
 	return "", fmt.Errorf("%s not on PATH", prog)
 }
-
-func lookPath(prog string) (core.AbsPath, error) { return look(prog, os.Getenv("PATH"), "/") }
 
 func isExec(p string) bool {
 	fi, err := os.Stat(p)

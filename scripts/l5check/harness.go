@@ -13,6 +13,7 @@ import (
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/journal"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/kinds/pg"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/world"
@@ -121,9 +122,21 @@ func (h *harness) send(in func(core.ReqID) core.Input, max time.Duration) (core.
 	}
 }
 
+// machine is what the pg kind lowers against: the requester's machine and
+// the toolchains it would probe from [pg.bin].
+type machine struct {
+	kind.Machine
+	Toolchains map[string]pg.Toolchain
+}
+
+// lower is the pg kind's Lower over m's toolchains.
+func lower(params map[string]any, m machine) (kind.Lowered, *core.Refusal) {
+	return (&pg.Kind{Toolchains: m.Toolchains}).Lower(context.Background(), params, m.Machine)
+}
+
 // get is `lease get pg <params> name=<name>`: Lower, then a core.Get.
-func (h *harness) get(name string, params map[string]any, m pg.Machine) (core.Reply, error) {
-	lw, rf := pg.Lower(params, m)
+func (h *harness) get(name string, params map[string]any, m machine) (core.Reply, error) {
+	lw, rf := lower(params, m)
 	if rf != nil {
 		return core.Reply{}, rf
 	}

@@ -456,15 +456,35 @@ All four share one rule: **a plug-in or client describes, the core destroys.**
 
 ### 5.1 Kinds and drivers: `provider/1`, compiled in
 
-`pg` and `container` are Go packages registered in `main`; `core` imports none. Only `container` has a driver, and the platform picks it: `apple` on the Mac, `docker` on Linux. A driver is the only code besides the core that destroys something, so the label check sits where the deletion happens.
+`pg` and `container` are Go packages registered in `main`; `core` and `daemon` import none. `cmd/lease` builds them once the daemon has its config and platform (`daemon.Main(kinds)`), and the daemon dispatches on the registry of package `kind`. Only `container` has a driver, and `cmd/lease` picks it by platform: `apple` on the Mac, `docker` on Linux. A driver is the only code besides the core that destroys something, so the label check sits where the deletion happens.
 
 ```go
+// package kind, as built
 type Kind interface {
 	Name() string
-	Params() Schema                             // typed; unknown keys refused
-	Lower(p Params, m Machine) (Lowered, error) // pure, once at get: steps, exports, Resolved; or Unsatisfiable{Field, Line, Next}
-	AtReady(step string, dir AbsPath) []core.SysVID // OS objects a killed process would leave; nil for most kinds
+	// once at get: steps, exports, Resolved, and the exact fields Asked (I9); or a *core.Refusal
+	Lower(ctx context.Context, params map[string]any, m Machine) (Lowered, *core.Refusal)
 }
+// Optional capabilities, found by type assertion when a kind is registered (kind.New):
+type Templates interface { // core.Template steps whose Kind is the kind's name
+	StartTemplate(ctx, k Key, t Template, env []string) (Cloned, *Failed); StopTemplate(k Key, t Template) error
+}
+type Objects interface { // core.Object steps whose Driver is DriverName()
+	DriverName() string
+	StartObject(ctx, k, m LeaseMark, spec []byte) (ObjectUp, *Failed)
+	StopObject(ctx, k, m) error; DestroyObject(ctx, k, m) error
+	DestroyLease(ctx, k Key, id LeaseID) error; Leftovers(ctx, world.Leftovers) (world.Leftovers, error)
+}
+type AtReady interface { // core.Proc steps whose Kind is the kind's name
+	AtReady(p Proc, dir AbsPath, pid int) ([]SysVID, error) // OS objects a killed process would leave
+	Reclaim(pid int, ids []SysVID) error
+}
+```
+
+What the machine needs of a kind's step rides on the step: `Proc.StopGrace` (the postmaster's 60 s), `Proc.Kind` for its at-ready record, `Template.Kind`, `Object.Driver`. A new kind that lowers only to the core's steps is its package and one line in `cmd/lease/kinds.go`. `Params() Schema` is not built: each kind parses its params in `Lower` and refuses unknown keys there.
+
+```go
+// package container
 type Driver interface {
 	Name() string; Version() int
 	Create(ctx Ctx, m core.LeaseMark, spec []byte) (core.DriverHandle, error) // idempotent by mark

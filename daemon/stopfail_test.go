@@ -10,20 +10,37 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/kinds/container"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/platform"
+	"github.com/edoski/lease/world"
 )
 
 var errEngine = errors.New("engine refused")
 
-// stuckEngine is a container engine whose stop and destroy fail, as an
-// engine that is down or times out does; nothing else of it is called.
-type stuckEngine struct{ container.Driver }
+// stuckKind is a kind whose objects' stops and destroys fail, as an engine
+// that is down or times out does; nothing else of it is called.
+type stuckKind struct{ kind.Kind }
 
-func (stuckEngine) Stop(context.Context, core.Key, core.LeaseMark) error    { return errEngine }
-func (stuckEngine) Destroy(context.Context, core.Key, core.LeaseMark) error { return errEngine }
-func (stuckEngine) List(context.Context, bool) ([]container.Object, error) {
-	return []container.Object{{Name: container.Name("k2345", "ctr"), Labels: map[string]string{container.LabelMark: "dev-k2345/ctr"}}}, nil
+func (stuckKind) Name() string       { return "stuck" }
+func (stuckKind) DriverName() string { return "fake" }
+func (stuckKind) StartObject(context.Context, core.Key, core.LeaseMark, []byte) (core.ObjectUp, *kind.Failed) {
+	panic("started")
+}
+func (stuckKind) StopObject(context.Context, core.Key, core.LeaseMark) error    { return errEngine }
+func (stuckKind) DestroyObject(context.Context, core.Key, core.LeaseMark) error { return errEngine }
+func (stuckKind) DestroyLease(context.Context, core.Key, core.LeaseID) error    { return errEngine }
+func (stuckKind) Leftovers(_ context.Context, in world.Leftovers) (world.Leftovers, error) {
+	return in, nil
+}
+
+// registry registers ks, or fails the test.
+func registry(t *testing.T, ks ...kind.Kind) *kind.Registry {
+	t.Helper()
+	r, err := kind.New(ks...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
 // killsAll is a platform whose kills succeed; nothing else of it is called.
@@ -31,12 +48,12 @@ type killsAll struct{ platform.Platform }
 
 func (killsAll) Kill(core.Key, string, core.Signal, time.Duration) error { return nil }
 
-// A container stop or destroy that fails is a failed stop: the core then
+// An object stop or destroy that fails is a failed stop: the core then
 // keeps the object as one that may still run (§2.2), and the lease folder,
 // with plan.json, stays for the retry.
-func TestAFailedContainerStopIsAFailedStop(t *testing.T) {
+func TestAFailedObjectStopIsAFailedStop(t *testing.T) {
 	root := t.TempDir()
-	d := &Daemon{root: core.AbsPath(root), errw: io.Discard, p: killsAll{}, ctr: &container.Kind{Driver: stuckEngine{}}}
+	d := &Daemon{root: core.AbsPath(root), errw: io.Discard, p: killsAll{}, kinds: registry(t, stuckKind{})}
 	mark := core.LeaseMark{ID: "dev-k2345", Step: "ctr"}
 	obj := core.Object{Name: "ctr", Driver: "fake"}
 	if err := d.stopStep(core.StopStep{ID: mark.ID, Key: "k2345", Step: obj, Mark: mark}); !errors.Is(err, errEngine) {

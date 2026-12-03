@@ -1,6 +1,7 @@
 package pg
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,28 +17,8 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
 )
-
-// Machine is what Lower reads besides the params: the machine's toolchains
-// and the requester's frozen context. Look and Inputs are the only I/O, and
-// only a template with a run calls them.
-type Machine struct {
-	Root        core.AbsPath
-	SocketLimit int
-	PATH        string
-	Checkout    core.AbsPath // the requester's git top level; "" for a bare `lease get pg`
-	Family      string       // the recipe that asks, such as "<lease.toml>#db.pg"; "" for a bare request
-	Toolchains  map[string]Toolchain
-	Look        func(name string) (core.AbsPath, error) // argv[0] on PATH (I10)
-	Inputs      func(globs []string) (core.Hash, error) // the bytes the globs match in Checkout
-}
-
-// Lowered is a pg lease's plan, its identity, and the exact fields asked (I9).
-type Lowered struct {
-	Plan  core.FrozenPlan
-	Ident string
-	Asked map[string]string
-}
 
 // Step names in a pg lease's plan.
 const (
@@ -76,17 +57,17 @@ type run struct {
 // postmaster, stopped by INT, ready when pg_isready answers. A request it
 // cannot plan is refused: bad params, or unsatisfiable when the machine's
 // packages cannot give it, naming the nearest request that works.
-func Lower(params map[string]any, m Machine) (Lowered, *core.Refusal) {
+func (k *Kind) Lower(_ context.Context, params map[string]any, m kind.Machine) (kind.Lowered, *core.Refusal) {
 	p, err := parse(params)
 	if err != nil {
-		return Lowered{}, core.Refuse(core.ClassRefused, "%v", err)
+		return kind.Lowered{}, core.Refuse(core.ClassRefused, "%v", err)
 	}
-	tc, rf := pick(p, m.Toolchains)
+	tc, rf := pick(p, k.toolchains())
 	if rf != nil {
-		return Lowered{}, rf
+		return kind.Lowered{}, rf
 	}
 	if n := len(m.Root) + 1 + 5 + 1 + len("sock") + 1 + socketTail; n > m.SocketLimit { // I11
-		return Lowered{}, core.Refuse(core.ClassRefused, "socket path: %s/<key>/sock plus %d bytes is %d, over %d", m.Root, socketTail, n, m.SocketLimit)
+		return kind.Lowered{}, core.Refuse(core.ClassRefused, "socket path: %s/<key>/sock plus %d bytes is %d, over %d", m.Root, socketTail, n, m.SocketLimit)
 	}
 	sp := spec{
 		Major: tc.Major, Bin: tc.Bin, User: p.user, Password: p.password,
@@ -94,11 +75,11 @@ func Lower(params map[string]any, m Machine) (Lowered, *core.Refusal) {
 	}
 	if t := p.template; t != nil && len(t.run) > 0 {
 		if m.Checkout == "" {
-			return Lowered{}, core.Refuse(core.ClassRefused, "bad params: a pg template's run needs a checkout")
+			return kind.Lowered{}, core.Refuse(core.ClassRefused, "bad params: a pg template's run needs a checkout")
 		}
 		exe, err := m.Look(t.run[0])
 		if err != nil {
-			return Lowered{}, core.Refuse(core.ClassToolchain, "template run %s: %v", t.run[0], err)
+			return kind.Lowered{}, core.Refuse(core.ClassToolchain, "template run %s: %v", t.run[0], err)
 		}
 		r := &run{Argv: append([]string{string(exe)}, t.run[1:]...), Env: t.env, Cwd: m.Checkout, Glob: t.inputs}
 		if t.cwd != "" {
@@ -106,7 +87,7 @@ func Lower(params map[string]any, m Machine) (Lowered, *core.Refusal) {
 		}
 		if len(t.inputs) > 0 {
 			if r.Hash, err = m.Inputs(t.inputs); err != nil {
-				return Lowered{}, core.Refuse(core.ClassRefused, "template inputs: %v", err)
+				return kind.Lowered{}, core.Refuse(core.ClassRefused, "template inputs: %v", err)
 			}
 		}
 		sp.Run = r
@@ -130,7 +111,7 @@ func Lower(params map[string]any, m Machine) (Lowered, *core.Refusal) {
 			core.Dir{Name: "sock", Class: core.Scratch},
 			core.Port{Name: "pg"},
 			core.Template{
-				Name: StepTemplate, Key: key, Family: family, Into: "${dir.data}", Kind: "pg", Spec: b,
+				Name: StepTemplate, Key: key, Family: family, Into: "${dir.data}", Kind: KindName, Spec: b,
 				Vars:        []core.EnvVar{{Key: "port", Value: "${port.pg}"}, {Key: "sock", Value: "${dir.sock}"}},
 				ReadyWithin: p.readyWithin,
 			},
@@ -146,6 +127,7 @@ func Lower(params map[string]any, m Machine) (Lowered, *core.Refusal) {
 				ReadyWithin: core.DefaultReadyWithin,
 				StopSignal:  "INT", // a fast shutdown removes its own SysV ids (P2)
 				StopGrace:   core.Seconds(StopGrace / time.Second),
+				Kind:        KindName, // its SysV ids are recorded at ready (AtReady)
 			},
 		},
 	}
@@ -156,7 +138,7 @@ func Lower(params map[string]any, m Machine) (Lowered, *core.Refusal) {
 		plan.Exports = append(plan.Exports, core.Export{Key: "url." + db, Value: core.Word(dbURL(p.user, p.password, "${port.pg}", db))})
 	}
 	plan.Exports = append(plan.Exports, core.Export{Key: "port", Value: "${port.pg}"}, core.Export{Key: "sock", Value: "${dir.sock}"})
-	return Lowered{Plan: plan, Ident: p.ident(), Asked: core.AskedOf(p.asked)}, nil
+	return kind.Lowered{Plan: plan, Ident: p.ident(), Asked: kind.Asked(p.asked, exact...)}, nil
 }
 
 // dbURL is a database's URL on the loopback address, which I8 checks.
@@ -317,6 +299,9 @@ func (p params) ident() string {
 
 // ident is the only SQL name a request may use: unquoted, lower case.
 var ident = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+
+// exact are the params the plan must resolve to as asked (I9).
+var exact = []string{"major", "extensions", "max_connections"}
 
 var known = []string{"major", "extensions", "user", "password", "databases", "max_connections", "ready_within", "comment", "template"}
 

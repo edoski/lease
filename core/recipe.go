@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -652,28 +650,4 @@ func (fz *freezer) word(w Word) (Word, error) {
 		}
 		s = s[i+j+1:]
 	}
-}
-
-// AskedOf is the exact fields of a kind's params, for I9.
-func AskedOf(params map[string]any) map[string]string {
-	asked := map[string]string{}
-	for _, f := range exact {
-		switch v := params[f].(type) {
-		case nil:
-		case string:
-			asked[f] = v
-		case int64:
-			asked[f] = strconv.FormatInt(v, 10)
-		case []any:
-			var parts []string
-			for _, x := range v {
-				parts = append(parts, fmt.Sprint(x))
-			}
-			sort.Strings(parts)
-			asked[f] = strings.Join(parts, ",")
-		default:
-			asked[f] = fmt.Sprint(v)
-		}
-	}
-	return asked
 }
