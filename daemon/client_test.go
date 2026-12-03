@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -157,4 +158,43 @@ func TestABadFlagValueIsRefused(t *testing.T) {
 			t.Errorf("got\n%swant\n%s", got, want)
 		}
 	}
+}
+
+// output runs the lease CLI as cli does and returns its stdout and stderr,
+// whatever its exit.
+func (h *lines) output(args ...string) (string, string) {
+	cmd := exec.Command(h.bin, args...)
+	cmd.Dir = h.co
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + h.home, "LEASE_ROOT=" + h.root, "LEASE_OWNER=" + h.owner}
+	var out, errb strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	cmd.Run()
+	return out.String(), errb.String()
+}
+
+// What get, run and owns print stays byte for byte what agents and the
+// kill guard read, however the reply carries it.
+func TestTheCLIsPrintedRepliesKeepTheirBytes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	h := newLines(t, buildCLI(t), lineCase{name: t.Name(), toml: devToml})
+	defer h.stop()
+	check := func(what, got, re string) {
+		t.Helper()
+		if !regexp.MustCompile(re).MatchString(got) {
+			t.Errorf("%s printed %q, want %s", what, got, re)
+		}
+	}
+	out, _ := h.output("get", "dev")
+	check("get", out, `^LEASE=dev-[a-z2-7]{5}\nWEB=http://127\.0\.0\.1:\d+\nREADY=started_\d+\.\ds LOAD=1\.0/8\n$`)
+	out, _ = h.output("get", "--json", "dev")
+	check("get --json", out, `^\{"id":1,"lease":"dev-[a-z2-7]{5}","exports":\[\["LEASE","dev-[a-z2-7]{5}"\],\["WEB","http://127\.0\.0\.1:\d+"\]\],"ready":"started \d+\.\ds","load":"1\.0/8"\}\n$`)
+	out, _ = h.output("get", "--json", "dev", "flavour=x")
+	check("a refused get --json", out, `^\{"id":1,"refusal":\{"class":"conflict","cause":"dev-[a-z2-7]{5} was made with \\"dev flavour=plain\\"","lease":"dev-[a-z2-7]{5}"\},"lease":"dev-[a-z2-7]{5}"\}\n$`)
+	memberOf("dev")(h)
+	out, _ = h.output("owns", "4242", "1")
+	check("owns", out, `^4242 dev-[a-z2-7]{5} test:o1\n1 dev-[a-z2-7]{5} test:o1\n$`)
+	_, errs := h.output("run", "dev", "--", "true")
+	check("run", errs, `^lease: exit=0 \d+\.\ds load=1\.0→1\.0/8\n$`)
 }

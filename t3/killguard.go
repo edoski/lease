@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/wire"
 )
 
 // Runner runs a read-only command and returns its standard output. The hook
@@ -37,12 +38,12 @@ func KillGuard(in HookInput, caller string, run Runner) HookOutput {
 		return HookOutput{}
 	}
 	for _, line := range strings.Split(out, "\n") {
-		f := strings.Fields(line)
-		if len(f) < 3 || !slices.Contains(args[1:], f[0]) || sameOwner(caller, f[2]) {
+		o, ok := wire.ParseOwned(line)
+		if !ok || !slices.Contains(pids, o.Pid) || sameOwner(caller, o.Owner) {
 			continue
 		}
-		rf := &core.Refusal{Class: core.ClassRefused, Cause: fmt.Sprintf("this kill would hit pid %s of lease %s, owned by %s", f[0], f[1], f[2]),
-			Next: "lease why " + f[0] + ", or leave it to its owner"}
+		rf := &core.Refusal{Class: core.ClassRefused, Cause: fmt.Sprintf("this kill would hit pid %d of lease %s, owned by %s", o.Pid, o.Lease, o.Owner),
+			Next: fmt.Sprintf("lease why %d, or leave it to its owner", o.Pid)}
 		return HookOutput{&hookSpecific{Event: "PreToolUse", Decision: "deny", Reason: rf.Line()}}
 	}
 	return HookOutput{}

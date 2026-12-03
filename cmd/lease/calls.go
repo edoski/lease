@@ -178,7 +178,7 @@ func run(args []string) int {
 	c := newClient()
 	owner := c.owner()
 	start := time.Now()
-	load0 := ""
+	var load0 *core.LoadStamp
 	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Heavy: heavy, Work: work, Max: max, Admitted: admitted(c.root)}
 	reattach := func() error {
 		rep := c.do(open, nil, nil)
@@ -230,8 +230,16 @@ func run(args []string) int {
 	code := runChild(cmd, env, rep.Tmp)
 	end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
 	reportEnd(end)
-	fmt.Fprintf(os.Stderr, "lease: exit=%d %s load=%s→%s\n", code, dur(time.Since(start)), strings.Split(load0, "/")[0], end.Load)
+	fmt.Fprintf(os.Stderr, "lease: exit=%d %s load=%s→%s\n", code, dur(time.Since(start)), loadAvg(load0), loadText(end.Load))
 	return code
+}
+
+// loadAvg is a reply's load average alone, "9.8"; "" when it carries none.
+func loadAvg(l *core.LoadStamp) string {
+	if l == nil {
+		return ""
+	}
+	return l.Avg()
 }
 
 // workOf names heavy work given no --work: the command's program, as PATH

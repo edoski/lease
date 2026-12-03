@@ -23,8 +23,8 @@ import (
 func TestAPGShapedLeaseFromGetToIdleExit(t *testing.T) {
 	r := newRig(t)
 	rep := r.ok(r.get("pgish", "major=17"), "get")
-	if !strings.HasPrefix(rep.Ready, "started ") {
-		t.Errorf("READY=%s, want started", rep.Ready)
+	if rep.Reused {
+		t.Error("READY=reused, want started")
 	}
 	l := r.lease(rep.Lease)
 	dir := filepath.Join(string(r.root), string(l.Key))
@@ -47,8 +47,8 @@ func TestAPGShapedLeaseFromGetToIdleExit(t *testing.T) {
 	}
 
 	again := r.ok(r.get("pgish", "major=17"), "get again")
-	if again.Lease != rep.Lease || again.Ready != "reused" {
-		t.Errorf("second get = %s READY=%s, want %s reused", again.Lease, again.Ready, rep.Lease)
+	if again.Lease != rep.Lease || !again.Reused {
+		t.Errorf("second get = %s reused %v, want %s reused", again.Lease, again.Reused, rep.Lease)
 	}
 
 	if got := r.ok(r.verb(wire.OpStop, rep.Lease), "stop").Text; got != "SHED="+rep.Lease {
@@ -123,7 +123,10 @@ func TestReadySaysReusedOnlyWhenNothingStarted(t *testing.T) {
 		ctx.Bytes = []byte(toml)
 		rep := r.ok(r.do(wire.Request{Op: wire.OpGet, Owner: r.owner, Target: target, Ctx: ctx}), "get "+target)
 		id = rep.Lease
-		return strings.Fields(rep.Ready)[0]
+		if rep.Reused {
+			return "reused"
+		}
+		return "started"
 	}
 	if got := get("dev"); got != "started" {
 		t.Errorf("first get: READY=%s, want started", got)

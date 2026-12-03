@@ -6,6 +6,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -245,6 +246,12 @@ type LoadStamp struct {
 	Load1Milli int // 1-minute load average times 1000
 	Cores      int
 }
+
+// String is the load as LOAD= and `lease ls --all` print it: "9.8/12".
+func (l LoadStamp) String() string { return l.Avg() + "/" + strconv.Itoa(l.Cores) }
+
+// Avg is the 1-minute load average alone, as run's exit line starts it: "9.8".
+func (l LoadStamp) Avg() string { return strconv.FormatFloat(float64(l.Load1Milli)/1000, 'f', 1, 64) }
 
 // ---------- the frozen plan ----------
 

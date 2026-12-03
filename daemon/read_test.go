@@ -53,8 +53,9 @@ func TestTheReadVerbsOnALiveLease(t *testing.T) {
 		t.Errorf("why <a path no lease has> = %q", got)
 	}
 
-	if got := read(wire.Request{Op: wire.OpOwns, Pids: []int{pid, os.Getpid()}}); got != fmt.Sprintf("%d %s test:o1\n", pid, id) {
-		t.Errorf("owns = %q, want the postmaster only", got)
+	owned := r.ok(r.do(wire.Request{Op: wire.OpOwns, Owner: r.owner, Pids: []int{pid, os.Getpid()}}), "owns").Owned
+	if want := []wire.Owned{{Pid: pid, Lease: core.LeaseID(id), Owner: "test:o1"}}; !slices.Equal(owned, want) {
+		t.Errorf("owns = %v, want the postmaster only", owned)
 	}
 
 	ls := read(wire.Request{Op: wire.OpLs})

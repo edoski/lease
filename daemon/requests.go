@@ -422,11 +422,11 @@ func (d *Daemon) Reply(rep core.Reply) {
 		for _, e := range rep.Exports {
 			out.Exports = append(out.Exports, [2]string{e.Key, string(e.Value)})
 		}
-		out.Ready = "reused"
+		out.Reused = rep.Reused
 		if !rep.Reused {
-			out.Ready = fmt.Sprintf("started %.1fs", d.clock().Sub(p.t0).Seconds())
+			out.ReadySeconds = d.clock().Sub(p.t0).Seconds()
 		}
-		out.Load = view.Load(d.p.Load())
+		out.Load = load(d.p.Load())
 		if l := d.exe.State().Leases[rep.Lease]; l != nil && p.head != "" && l.Plan.Source.Head != "" && l.Plan.Source.Head != p.head {
 			out.Warn = append(out.Warn, fmt.Sprintf("%s runs %s at %s; you are at %s", l.ID, l.Plan.Source.Checkout, view.Short(l.Plan.Source.Head), view.Short(p.head)))
 		}
@@ -446,7 +446,7 @@ func (d *Daemon) Reply(rep core.Reply) {
 			break
 		}
 		out.Tmp = string(core.CallTmpDir(d.root, p.call))
-		out.Load = view.Load(d.p.Load())
+		out.Load = load(d.p.Load())
 	case wire.OpAPI:
 		if rep.Refusal != nil {
 			break
@@ -455,6 +455,8 @@ func (d *Daemon) Reply(rep core.Reply) {
 	}
 	p.conn.Write(out)
 }
+
+func load(l core.LoadStamp) *core.LoadStamp { return &l }
 
 func (d *Daemon) failLog(rep core.Reply) []string {
 	l := d.exe.State().Leases[rep.Lease]
@@ -647,7 +649,7 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 				out.Refusal = core.Refuse(core.ClassGone, "no lease %s", r.Target)
 			}
 		case wire.OpOwns:
-			out.Text = d.view.Owns(st, r.Pids)
+			out.Owned = d.view.Owns(st, r.Pids)
 		}
 		out.ID = r.ID
 		c.Write(out)

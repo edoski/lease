@@ -54,3 +54,16 @@ func TestHello(t *testing.T) {
 		}
 	}
 }
+
+// An owns line reads back as the Owned it printed; anything else is none.
+func TestOwnedLine(t *testing.T) {
+	o := Owned{Pid: 4242, Lease: "dev-k2345", Owner: "t3:thread/9f1c"}
+	if got, ok := ParseOwned(o.Line()); !ok || got != o || o.Line() != "4242 dev-k2345 t3:thread/9f1c" {
+		t.Errorf("%q read back %+v %v", o.Line(), got, ok)
+	}
+	for _, l := range []string{"", "4242 dev-k2345", "x dev-k2345 t3:a", "0 dev-k2345 t3:a", "1 a b c"} {
+		if _, ok := ParseOwned(l); ok {
+			t.Errorf("%q read as a line", l)
+		}
+	}
+}

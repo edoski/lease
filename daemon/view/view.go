@@ -108,7 +108,7 @@ func (d View) Ls(st *core.State, all bool, owner core.OwnerURI) string {
 	}
 	if all {
 		b.WriteString(d.admission(st))
-		fmt.Fprintf(&b, "load: %s\n", Load(d.Platform.Load()))
+		fmt.Fprintf(&b, "load: %s\n", d.Platform.Load())
 	}
 	return b.String()
 }
@@ -361,10 +361,10 @@ func (d View) Logs(l *core.Lease, r *wire.Request) string {
 	return b.String()
 }
 
-// Owns is the kill guard's lookup: "<pid> <lease-id> <owner>" per leased
-// pid; a call's lease names its call's own owner (docs/lease-t3.md).
-func (d View) Owns(st *core.State, pids []int) string {
-	var b strings.Builder
+// Owns is the kill guard's lookup: each leased pid among pids, with its
+// lease and owner, a call's lease naming its call's owner.
+func (d View) Owns(st *core.State, pids []int) []wire.Owned {
+	var out []wire.Owned
 	for _, pid := range pids {
 		m, _, ok := d.Platform.MemberOf(pid)
 		lm, isLease := m.(core.LeaseMark)
@@ -381,9 +381,9 @@ func (d View) Owns(st *core.State, pids []int) string {
 				owner = c.Owner
 			}
 		}
-		fmt.Fprintf(&b, "%d %s %s\n", pid, l.ID, owner)
+		out = append(out, wire.Owned{Pid: pid, Lease: l.ID, Owner: owner.String()})
 	}
-	return b.String()
+	return out
 }
 
 // Snap is the daemon's state for the real-OS suite.
@@ -490,9 +490,4 @@ func Short(h string) string {
 		return h[:7]
 	}
 	return h
-}
-
-// Load is the machine's load as a reply's LOAD reads it.
-func Load(l core.LoadStamp) string {
-	return fmt.Sprintf("%.1f/%d", float64(l.Load1Milli)/1000, l.Cores)
 }

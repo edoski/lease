@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/edoski/lease/core"
@@ -85,20 +87,48 @@ var LoginVars = []string{"HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "
 // Reply answers a request. A request may get more than one: an exec's open
 // is answered when its command starts and again with Exit when it ends.
 type Reply struct {
-	ID      uint64          `json:"id"`
-	Refusal *core.Refusal   `json:"refusal,omitempty"` // the failure; the CLI prints its line (§4.2)
-	Lease   string          `json:"lease,omitempty"`
-	Exports [][2]string     `json:"exports,omitempty"`
-	Warn    []string        `json:"warn,omitempty"`
-	Ready   string          `json:"ready,omitempty"` // how the lease became ready
-	Load    string          `json:"load,omitempty"`  // <1-min load>/<cores>
-	Ports   []uint16        `json:"ports,omitempty"`
-	Tmp     string          `json:"tmp,omitempty"`  // open: the call's TMPDIR
-	Exit    *int            `json:"exit,omitempty"` // exec: the command's exit code
-	Stopped []string        `json:"stopped,omitempty"`
-	Log     []string        `json:"log,omitempty"` // up to eight log lines after a failure
-	Text    string          `json:"text,omitempty"`
-	Body    json.RawMessage `json:"body,omitempty"` // api
+	ID      uint64        `json:"id"`
+	Refusal *core.Refusal `json:"refusal,omitempty"` // the failure; the CLI prints its line (§4.2)
+	Lease   string        `json:"lease,omitempty"`
+	Exports [][2]string   `json:"exports,omitempty"`
+	Warn    []string      `json:"warn,omitempty"`
+	// get: the lease was ready and no start ran; else ReadySeconds is how
+	// long it took to become ready
+	Reused       bool            `json:"reused,omitempty"`
+	ReadySeconds float64         `json:"ready_seconds,omitempty"`
+	Load         *core.LoadStamp `json:"load,omitempty"` // get, open, end: the machine's load
+	Ports        []uint16        `json:"ports,omitempty"`
+	Tmp          string          `json:"tmp,omitempty"`  // open: the call's TMPDIR
+	Exit         *int            `json:"exit,omitempty"` // exec: the command's exit code
+	Stopped      []string        `json:"stopped,omitempty"`
+	Log          []string        `json:"log,omitempty"` // up to eight log lines after a failure
+	Text         string          `json:"text,omitempty"`
+	Owned        []Owned         `json:"owned,omitempty"` // owns
+	Body         json.RawMessage `json:"body,omitempty"`  // api
+}
+
+// Owned is one leased pid as owns answers it: the lease, and the owner the
+// kill guard compares, a call's lease naming its call's owner.
+type Owned struct {
+	Pid   int          `json:"pid"`
+	Lease core.LeaseID `json:"lease"`
+	Owner string       `json:"owner"`
+}
+
+// Line is o as `lease owns` prints it: "<pid> <lease-id> <owner>".
+func (o Owned) Line() string { return strconv.Itoa(o.Pid) + " " + string(o.Lease) + " " + o.Owner }
+
+// ParseOwned reads a line Line printed.
+func ParseOwned(line string) (Owned, bool) {
+	f := strings.Fields(line)
+	if len(f) != 3 {
+		return Owned{}, false
+	}
+	pid, err := strconv.Atoi(f[0])
+	if err != nil || pid <= 0 {
+		return Owned{}, false
+	}
+	return Owned{Pid: pid, Lease: core.LeaseID(f[1]), Owner: f[2]}, true
 }
 
 // Conn is one socket connection. Reads collect file descriptors passed by

@@ -335,12 +335,12 @@ func errOr(err error, s string) string {
 func printGet(rep wire.Reply, js bool) int {
 	if rep.Refusal != nil {
 		if js {
-			printJSON(rep)
+			printJSON(getJSON(rep))
 		}
 		return failed(rep)
 	}
 	if js {
-		printJSON(rep)
+		printJSON(getJSON(rep))
 		return 0
 	}
 	var b strings.Builder
@@ -350,9 +350,46 @@ func printGet(rep wire.Reply, js bool) int {
 	for _, w := range rep.Warn {
 		b.WriteString("WARN=" + w + "\n")
 	}
-	b.WriteString("READY=" + strings.ReplaceAll(rep.Ready, " ", "_") + " LOAD=" + rep.Load + "\n")
+	b.WriteString("READY=" + strings.ReplaceAll(readyText(rep), " ", "_") + " LOAD=" + loadText(rep.Load) + "\n")
 	io.WriteString(os.Stdout, b.String())
 	return 0
+}
+
+// readyText is how a get's lease became ready: "reused", or "started 1.2s".
+func readyText(rep wire.Reply) string {
+	if rep.Reused {
+		return "reused"
+	}
+	return fmt.Sprintf("started %.1fs", rep.ReadySeconds)
+}
+
+// loadText is a reply's load, "9.8/12"; "" when it carries none.
+func loadText(l *core.LoadStamp) string {
+	if l == nil {
+		return ""
+	}
+	return l.String()
+}
+
+// getOut is the document `lease get --json` prints, field for field.
+type getOut struct {
+	ID      uint64        `json:"id"`
+	Refusal *core.Refusal `json:"refusal,omitempty"`
+	Lease   string        `json:"lease,omitempty"`
+	Exports [][2]string   `json:"exports,omitempty"`
+	Warn    []string      `json:"warn,omitempty"`
+	Ready   string        `json:"ready,omitempty"` // as READY= says it, with a space
+	Load    string        `json:"load,omitempty"`  // as LOAD= says it
+	Ports   []uint16      `json:"ports,omitempty"`
+	Log     []string      `json:"log,omitempty"`
+}
+
+func getJSON(rep wire.Reply) getOut {
+	out := getOut{ID: rep.ID, Refusal: rep.Refusal, Lease: rep.Lease, Exports: rep.Exports, Warn: rep.Warn, Load: loadText(rep.Load), Ports: rep.Ports, Log: rep.Log}
+	if rep.Refusal == nil {
+		out.Ready = readyText(rep)
+	}
+	return out
 }
 
 func stopRm(verb string, args []string) int {
@@ -465,7 +502,9 @@ func owns(args []string) int {
 	}
 	var rep wire.Reply
 	if wc.Read(&rep) == nil {
-		fmt.Print(rep.Text)
+		for _, o := range rep.Owned {
+			fmt.Println(o.Line())
+		}
 	}
 	return 0
 }

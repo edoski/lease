@@ -380,7 +380,7 @@ func (d *Daemon) Executed(in core.Input, effs []core.Effect) {
 			warn = append(warn, fmt.Sprintf("%s: call %s: %s; the next lease call retries", core.KindStopFailed, cs.Call, cs.Err.Line))
 		}
 		for _, p := range d.ends[cs.Call] {
-			p.conn.Write(wire.Reply{ID: p.req.ID, Stopped: stopped, Warn: warn, Load: view.Load(d.p.Load())})
+			p.conn.Write(wire.Reply{ID: p.req.ID, Stopped: stopped, Warn: warn, Load: load(d.p.Load())})
 		}
 		delete(d.ends, cs.Call)
 	}
