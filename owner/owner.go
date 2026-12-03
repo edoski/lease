@@ -16,6 +16,14 @@ import (
 
 const Protocol = "lease-owner/1"
 
+// The methods: three the daemon asks, and the source's hint.
+const (
+	MethodInitialize = "initialize"
+	MethodPhase      = "phase"
+	MethodAncestors  = "ancestors"
+	MethodChanged    = "changed"
+)
+
 // Request is a daemon-to-source message.
 type Request struct {
 	ID     uint64          `json:"id"`
@@ -25,9 +33,16 @@ type Request struct {
 
 // Response answers one Request.
 type Response struct {
-	ID     uint64 `json:"id"`
-	Result any    `json:"result,omitempty"`
-	Error  *Error `json:"error,omitempty"`
+	ID     uint64          `json:"id"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *Error          `json:"error,omitempty"`
+}
+
+// Incoming is one line a source sends the daemon: a Response, or, with a
+// Method and no id, a Notification.
+type Incoming struct {
+	Response
+	Method string `json:"method,omitempty"`
 }
 
 type Error struct {
@@ -116,7 +131,7 @@ func (c *Conn) send(v any) error {
 
 // Changed sends the `changed` hint.
 func (c *Conn) Changed(owners []string) error {
-	return c.send(Notification{Method: "changed", Params: ChangedParams{Owners: owners}})
+	return c.send(Notification{Method: MethodChanged, Params: ChangedParams{Owners: owners}})
 }
 
 // Serve answers requests from r in order until r ends.
@@ -144,20 +159,21 @@ func handle(req Request, s Source) Response {
 		res.Error = &Error{fmt.Sprintf(f, a...)}
 		return res
 	}
+	var result any
 	switch req.Method {
-	case "initialize":
+	case MethodInitialize:
 		var p InitializeParams
 		if err := json.Unmarshal(req.Params, &p); err != nil || p.Protocol != Protocol {
 			return fail("protocol %q not served; this source serves %s", p.Protocol, Protocol)
 		}
-		res.Result = InitializeResult{Protocol: Protocol, Schemes: s.Schemes()}
-	case "phase":
+		result = InitializeResult{Protocol: Protocol, Schemes: s.Schemes()}
+	case MethodPhase:
 		var p PhaseParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return fail("bad phase params: %v", err)
 		}
-		res.Result = s.Phase(p)
-	case "ancestors":
+		result = s.Phase(p)
+	case MethodAncestors:
 		var p AncestorsParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return fail("bad ancestors params: %v", err)
@@ -169,9 +185,10 @@ func handle(req Request, s Source) Response {
 		if anc == nil {
 			anc = []string{}
 		}
-		res.Result = anc
+		result = anc
 	default:
 		return fail("unknown method %q", req.Method)
 	}
+	res.Result, _ = json.Marshal(result) // strings, bools and lists of them: it cannot fail
 	return res
 }

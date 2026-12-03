@@ -32,8 +32,8 @@ type source struct {
 	path    string
 	mu      sync.Mutex
 	stdin   io.WriteCloser
-	next    int64
-	waiting map[int64]chan response
+	next    uint64
+	waiting map[uint64]chan response
 	schemes []string
 	ready   chan struct{} // closed once this run has answered initialize, or has died
 	dead    bool          // no process runs: never started, or exited
@@ -58,7 +58,7 @@ func startOwners(d *Daemon) *owners {
 }
 
 func newSource(path string) *source {
-	return &source{path: path, waiting: map[int64]chan response{}, dead: true}
+	return &source{path: path, waiting: map[uint64]chan response{}, dead: true}
 }
 
 // up starts the source if no process of it runs, and returns its run's
@@ -106,12 +106,12 @@ func (s *source) run(d *Daemon, ready chan struct{}) {
 	s.stdin = stdin
 	s.mu.Unlock()
 	go func() {
-		res, err := s.call("initialize", owner.InitializeParams{Protocol: "lease-owner/1"})
+		res, err := s.call(owner.MethodInitialize, owner.InitializeParams{Protocol: owner.Protocol})
 		var init owner.InitializeResult
 		if err == nil {
 			err = json.Unmarshal(res, &init)
 		}
-		if err != nil || init.Protocol != "lease-owner/1" {
+		if err != nil || init.Protocol != owner.Protocol {
 			d.logf("owner source %s: initialize: %v %q", s.path, err, init.Protocol)
 			stdin.Close()
 			return
@@ -126,24 +126,19 @@ func (s *source) run(d *Daemon, ready chan struct{}) {
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
 	for sc.Scan() {
-		var m struct {
-			ID     *int64          `json:"id"`
-			Method string          `json:"method"`
-			Result json.RawMessage `json:"result"`
-			Error  *owner.Error    `json:"error"`
-		}
+		var m owner.Incoming
 		if json.Unmarshal(sc.Bytes(), &m) != nil {
 			continue
 		}
-		if m.ID == nil {
-			if m.Method == "changed" {
+		if m.Method != "" { // a notification; ids start at 1, so a response always has one
+			if m.Method == owner.MethodChanged {
 				d.post(func() { d.deliver(core.Hint{}) })
 			}
 			continue
 		}
 		s.mu.Lock()
-		ch := s.waiting[*m.ID]
-		delete(s.waiting, *m.ID)
+		ch := s.waiting[m.ID]
+		delete(s.waiting, m.ID)
 		s.mu.Unlock()
 		if ch != nil {
 			ch <- response{result: m.Result, err: m.Error}
@@ -163,7 +158,8 @@ func (s *source) call(method string, params any) (json.RawMessage, error) {
 	id := s.next
 	ch := make(chan response, 1)
 	s.waiting[id] = ch
-	b, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	p, _ := json.Marshal(params) // the owner package's params types: it cannot fail
+	b, _ := json.Marshal(owner.Request{ID: id, Method: method, Params: p})
 	_, err := s.stdin.Write(append(b, '\n'))
 	s.mu.Unlock()
 	if err != nil {
@@ -249,7 +245,7 @@ func (o *owners) phase(scheme string, list []string, fresh bool) ([]owner.PhaseA
 	if s == nil {
 		return nil, fmt.Errorf("no owner source for %s", scheme)
 	}
-	res, err := s.call("phase", owner.PhaseParams{Owners: list, Fresh: fresh})
+	res, err := s.call(owner.MethodPhase, owner.PhaseParams{Owners: list, Fresh: fresh})
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +286,7 @@ func (o *owners) ancestors(ow core.OwnerURI) ([]core.OwnerURI, error) {
 	if s == nil {
 		return nil, fmt.Errorf("no owner source for %s", ow.Scheme())
 	}
-	res, err := s.call("ancestors", owner.AncestorsParams{Owner: ow.String()})
+	res, err := s.call(owner.MethodAncestors, owner.AncestorsParams{Owner: ow.String()})
 	if err != nil {
 		return nil, err
 	}

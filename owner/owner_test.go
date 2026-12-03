@@ -2,6 +2,7 @@ package owner
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -103,5 +104,22 @@ func TestAnswers(t *testing.T) {
 		if o != "t3:thread/e" && got.Effective() != core.Active {
 			t.Errorf("%s: effective %v", o, got.Effective())
 		}
+	}
+}
+
+// What a source sends reads back as Incoming on the daemon's side: a
+// response by its id, the hint by its method.
+func TestIncomingReadsWhatASourceSends(t *testing.T) {
+	var buf bytes.Buffer
+	c := NewConn(&buf)
+	c.Changed([]string{"t:a"})
+	c.Serve(strings.NewReader(`{"id":7,"method":"ancestors","params":{"owner":"t:a"}}`+"\n"), fake{})
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	var hint, res Incoming
+	if json.Unmarshal([]byte(lines[0]), &hint) != nil || hint.Method != MethodChanged || hint.ID != 0 {
+		t.Errorf("the hint read %+v", hint)
+	}
+	if json.Unmarshal([]byte(lines[1]), &res) != nil || res.Method != "" || res.ID != 7 || string(res.Result) != `[]` || res.Error != nil {
+		t.Errorf("the response read %+v", res)
 	}
 }

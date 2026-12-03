@@ -1,6 +1,6 @@
 # lease-t3, the T3 owner source (unit L7)
 
-`lease-t3` answers `lease-owner/1` (`docs/design.md` §5.3) for T3 Code's owners. It is its own binary (`cmd/lease-t3`), outside the core: `owner/` holds the protocol, `t3/` the reader, the hooks and the installer. This note is what the CLI and daemon (L8) and the skill (L9) must hold to.
+`lease-t3` answers `lease-owner/1` (`docs/design.md` §5.3) for T3 Code's owners. It is its own binary (`cmd/lease-t3`), outside the core: `owner/` holds the protocol, its envelope (`Request`, `Response`, `Notification`, and `Incoming`, a line the daemon reads) and method names used on both sides, `t3/` the reader, the hooks and the installer. This note is what the CLI and daemon (L8) and the skill (L9) must hold to.
 
 ## Checks
 
