@@ -600,6 +600,8 @@ output = "json" | { file = "<template>" }   # jobs only
 stop_signal = "INT"                         # procs only
 ```
 
+**Readiness, one rule.** `tcp:<port>` is ready once the port accepts a connection; `http:<port>/<path>` once a GET of the path answers a 2xx or 3xx (a 404 is a wrong path and a 5xx an error, never ready); `cmd:<argv>` once the command exits 0. A proc, a job, a client's `spawn` and a container's `ready` read the same word the same way.
+
 **Lifecycle hooks, a closed set:** `ready` and `stop`. A resume reruns the steps that are not up. Anything else a runtime needs runs as a step, through `lease exec`, or through the client API.
 
 **A launcher declares whether it converges.** `leaves = true` makes a job a launcher. By default it also converges: rerunning it on a root it already started starts what is missing and leaves the rest running, as gtm's `up` does (P3, by code). That lets a degraded lease recover without a stop. `converges = false` says the rerun would wipe or restart what runs, so `lease` runs the step's `stop` hook and then the launcher. eve's `up` restarts every service and wipes home and sign-ins over a degraded root (5/5), while its `stop` then `up` keeps them (3/3) and takes 8.4 s against 29 to 43 s (P3). If eve's `up` later converges, its recipe drops the line; that is eve's change, not `lease`'s.

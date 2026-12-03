@@ -72,12 +72,5 @@ func dialOK(ctx context.Context, port int) bool {
 }
 
 func httpOK(ctx context.Context, port int, path string) bool {
-	var dl net.Dialer
-	addr := "127.0.0.1:" + strconv.Itoa(port)
-	c, err := dl.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return false
-	}
-	code, err := probe.Status(ctx, c, addr, path)
-	return err == nil && code < 500
+	return probe.HTTP(nil, "127.0.0.1:"+strconv.Itoa(port), path)(ctx) == nil
 }

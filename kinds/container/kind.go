@@ -476,26 +476,15 @@ func (k Kind) wait(ctx context.Context, key core.Key, m core.LeaseMark, addr, pa
 	}
 }
 
-// answers: an HTTP GET of path gets a 2xx or 3xx, or, for TCP, the connection
+// answers: an HTTP GET of path gets a 2xx or 3xx (probe.HTTP), or, for TCP, the connection
 // stays open, or sends, for 300 ms. A forwarder whose own connection to the
 // container failed accepts and then closes at once ("No route to host").
 func (k Kind) answers(ctx context.Context, addr, path string) error {
+	if path != "" {
+		return probe.HTTP(k.Dial, addr, path)(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if path != "" {
-		conn, err := k.dial(ctx, addr)
-		if err != nil {
-			return err
-		}
-		code, err := probe.Status(ctx, conn, addr, path)
-		if err != nil {
-			return err
-		}
-		if code >= 400 {
-			return fmt.Errorf("HTTP %d", code)
-		}
-		return nil
-	}
 	conn, err := k.dial(ctx, addr)
 	if err != nil {
 		return err
