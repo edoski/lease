@@ -94,6 +94,7 @@ func (r *red) startStep(l *Lease, i int, rerun bool) {
 	r.emit(l, StartStep{
 		ID: l.ID, Key: l.Key, Epoch: l.Epoch, Index: i, Step: step,
 		Mark: LeaseMark{l.ID, step.StepName()}, Env: stepEnv(r.s, l, step),
+		Cwd: cwdOf(l, step), Checkout: l.Plan.Source.Checkout, ReadyPort: readyPort(l, step),
 		Within: withinOf(step), Restart: restart, Hook: hook, Rerun: rerun,
 	})
 }
@@ -123,7 +124,18 @@ func (r *red) need(l *Lease, i int, n Need) {
 		}
 		l.Runs[i] = NotYet{}
 	}
-	r.emit(l, Lower{ID: l.ID, Index: i, Need: n, Owner: l.Owner, Name: l.Name + "." + n.Name})
+	r.emit(l, lowerOf(l, n, i, 0))
+}
+
+// lowerOf asks for need n's plan: step i's, or a client's (i -1, for req),
+// frozen from the needing lease's source with its PATH and login.
+func lowerOf(l *Lease, n Need, i int, req ReqID) Lower {
+	lw := Lower{ID: l.ID, Index: i, Req: req, Need: n, Owner: l.Owner, Name: l.Name + "." + n.Name,
+		Source: l.Plan.Source, PATH: l.Plan.PATH, Login: l.Plan.Login}
+	if i < 0 {
+		lw.Added = n.Name
+	}
+	return lw
 }
 
 func (r *red) lowered(l *Lease, in Lowered) {

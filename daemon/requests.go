@@ -758,35 +758,3 @@ func (d *Daemon) need(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 	d.arm(id, p, r.Max)
 	d.deliver(core.Client{Req: id, Now: now(), Peer: m, PeerOK: ok, Method: core.ClientNeed{Need: n}})
 }
-
-// portOf resolves a probe's port: a number, or a port of the lease by name.
-func (d *Daemon) portOf(id core.LeaseID, name string) (int, bool) {
-	if n, err := strconv.Atoi(name); err == nil {
-		return n, true
-	}
-	ch := make(chan int, 1)
-	d.post(func() {
-		l := d.exe.State().Leases[id]
-		if l == nil {
-			ch <- 0
-			return
-		}
-		for i, st := range l.Plan.Steps {
-			if p, ok := st.(core.Port); ok && p.Name == name {
-				if c, ok := l.Runs[i].(core.PortClaimed); ok {
-					ch <- int(c.Port)
-					return
-				}
-			}
-		}
-		if a, ok := l.Added[name]; ok {
-			if c, ok := a.Run.(core.PortClaimed); ok {
-				ch <- int(c.Port)
-				return
-			}
-		}
-		ch <- 0
-	})
-	n := <-ch
-	return n, n > 0
-}

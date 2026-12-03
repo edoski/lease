@@ -48,6 +48,68 @@ func stepEnv(s *State, l *Lease, st Step) []EnvVar {
 	return append(env, EnvVar{Key: "TMPDIR", Value: Word(TmpDir(l.Plan.Root, l.Key, st.StepName()))})
 }
 
+// cwdOf is where a step runs: its cwd inside the lease's checkout, or the
+// lease's folder for a lease with no checkout.
+func cwdOf(l *Lease, st Step) AbsPath {
+	co := l.Plan.Source.Checkout
+	if co == "" {
+		return AbsPath(string(l.Plan.Root) + "/" + string(l.Key))
+	}
+	var rel RelPath
+	switch st := st.(type) {
+	case Proc:
+		rel = st.Cwd
+	case Job:
+		rel = st.Cwd
+	default:
+	}
+	if rel == "" {
+		return co
+	}
+	return AbsPath(string(co) + "/" + string(rel))
+}
+
+// readyPort is the port a step's tcp or http probe dials: a number, or a
+// port of the lease by name, claimed by now; 0 when it names none.
+func readyPort(l *Lease, st Step) uint16 {
+	var pr Probe = ProbeNone{}
+	switch st := st.(type) {
+	case Proc:
+		pr = st.Ready
+	case Job:
+		pr = st.Ready
+	default:
+	}
+	var name string
+	switch pr := pr.(type) {
+	case ProbeTCP:
+		name = pr.Port
+	case ProbeHTTP:
+		name = pr.Port
+	case ProbeNone, ProbeCmd:
+		return 0
+	}
+	if n, err := strconv.Atoi(name); err == nil {
+		if n > 0 && n < 65536 {
+			return uint16(n)
+		}
+		return 0
+	}
+	for i, st := range l.Plan.Steps {
+		if p, ok := st.(Port); ok && p.Name == name {
+			if c, ok := l.Runs[i].(PortClaimed); ok {
+				return c.Port
+			}
+		}
+	}
+	if a, ok := l.Added[name]; ok {
+		if c, ok := a.Run.(PortClaimed); ok {
+			return c.Port
+		}
+	}
+	return 0
+}
+
 // expandStep expands a step's runtime templates: port, dir, out, need and
 // lease.id. Get-time templates were expanded at freeze.
 func expandStep(s *State, l *Lease, st Step) (Step, error) {
@@ -257,7 +319,7 @@ func checkedPorts(s *State, l *Lease) []uint16 {
 			ports = append(ports, p)
 		}
 	}
-	portOf := func(name string) uint16 {
+	claimed := func(name string) uint16 {
 		for i, st := range l.Plan.Steps {
 			if p, ok := st.(Port); ok && p.Name == name {
 				if c, ok := l.Runs[i].(PortClaimed); ok {
@@ -278,9 +340,9 @@ func checkedPorts(s *State, l *Lease) []uint16 {
 		}
 		switch pr := pr.(type) {
 		case ProbeTCP:
-			add(portOf(pr.Port))
+			add(claimed(pr.Port))
 		case ProbeHTTP:
-			add(portOf(pr.Port))
+			add(claimed(pr.Port))
 		case ProbeNone, ProbeCmd:
 		}
 	}

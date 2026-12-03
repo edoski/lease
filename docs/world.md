@@ -22,7 +22,7 @@
 
 ## The executor (for L8)
 
-- `world.New(log, plans, machine, observer)`, then `Recover(leases, calls, scan)` with what `journal.Open` returned, then `Deliver(input)` for every request, answer, exit and expiry. It is single-threaded: the daemon calls it from one goroutine, and each `done` callback must run there too (post it back to the loop).
+- `world.New(log, plans, machine, observer)`, then `Recover(leases, calls, scan)` with what `journal.Open` returned, then `Deliver(input)` for every request, answer, exit and expiry. It is single-threaded: the daemon calls it from one goroutine, and each `done` callback must run there too (post it back to the loop from the effect's goroutine; an effect run inline, as `CheckListeners`, calls it directly, since the loop never posts to its own bounded queue).
 - `Machine.Run(job, done)` gets every effect that is not a record, a reply or an owner batch, and answers it with exactly one completion. The executor asks `core.Stale` before starting a queued effect and reduces `Dropped` itself. A second answer stops the executor. `StartAdded`, like `StartStep`, stops what already carries its mark before it spawns: a client retrying a spawn after a crash must not get a second copy.
 - An error from `Deliver` or `Recover` means a record did not reach the file: exit, and let the next start replay.
 - `Idle(lease)` says nothing of the lease is queued or running, for the idle exit. `Observer` is four optional funcs: each reduction, its execution, each queued job and the recovery, for logs and the simulation's checks; a nil one is a step nobody watches.

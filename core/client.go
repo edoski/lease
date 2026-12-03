@@ -67,7 +67,7 @@ func (r *red) client(in Client) {
 		}
 		l.Added[name] = Added{Step: c.Proc, Run: NotYet{}}
 		r.s.Waits[l.ID] = append(r.s.Waits[l.ID], Wait{Req: in.Req, Added: name})
-		r.emit(l, StartAdded{ID: l.ID, Key: l.Key, Name: name, Proc: c.Proc, Mark: LeaseMark{l.ID, name}, Env: stepEnv(r.s, l, c.Proc), Epoch: l.Epoch})
+		r.emit(l, StartAdded{ID: l.ID, Key: l.Key, Name: name, Proc: c.Proc, Mark: LeaseMark{l.ID, name}, Env: stepEnv(r.s, l, c.Proc), ReadyPort: readyPort(l, c.Proc), Epoch: l.Epoch})
 	case ClientNeed:
 		r.clientNeed(l, in.Req, c.Need)
 	case ClientRelease:
@@ -91,7 +91,7 @@ func (r *red) client(in Client) {
 			}
 			// up, or down with what it left, or a stop that failed, still running
 			r.s.Waits[l.ID] = append(r.s.Waits[l.ID], Wait{Req: in.Req, Added: c.Name, Release: true})
-			r.emit(l, StopAdded{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Name: c.Name, Run: run, Mark: LeaseMark{l.ID, c.Name}, Hook: true, Release: true})
+			r.emit(l, stopAdded(r.s, l, c.Name, a, true))
 		case NeedHeld:
 			delete(l.Added, c.Name)
 			r.touch(l)
@@ -289,7 +289,7 @@ func (r *red) clientNeed(l *Lease, req ReqID, n Need) {
 	}
 	l.Added[n.Name] = Added{Step: n, Run: NotYet{}}
 	r.touch(l)
-	r.emit(l, Lower{ID: l.ID, Index: -1, Added: n.Name, Req: req, Need: n, Owner: l.Owner, Name: l.Name + "." + n.Name})
+	r.emit(l, lowerOf(l, n, -1, req))
 }
 
 func sameNeed(a, b Need) bool {

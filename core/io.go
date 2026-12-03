@@ -265,25 +265,33 @@ type AskOwners struct {
 	Outside bool
 }
 
+// Every effect carries what running it needs, decided when the core
+// emitted it: the machine never reads the state back.
+
 // StartStep brings step Index up in the lease's unit. Restart: the step has
 // leftovers; stop them first (hook first), except a converging launcher,
 // which reruns over them. Hook: run the step's stop hook before the rerun.
 type StartStep struct {
-	ID      LeaseID
-	Key     Key
-	Epoch   uint64
-	Index   int
-	Step    Step // templates expanded
-	Mark    LeaseMark
-	Env     []EnvVar
-	Within  Seconds
-	Restart bool
-	Hook    bool
-	Rerun   bool // an input rerun of a job that was up
+	ID        LeaseID
+	Key       Key
+	Epoch     uint64
+	Index     int
+	Step      Step // templates expanded
+	Mark      LeaseMark
+	Env       []EnvVar
+	Cwd       AbsPath // where it runs, its hook included
+	Checkout  AbsPath // a job's inputs are hashed under it; "" for none
+	ReadyPort uint16  // the port a tcp or http probe dials; 0: it names none
+	Within    Seconds
+	Restart   bool
+	Hook      bool
+	Rerun     bool // an input rerun of a job that was up
 }
 
 // StopStep stops step Index for a shed or a failed start: its stop hook, then
-// its processes and objects; scratch is removed.
+// its processes and objects; scratch is removed. Step is expanded, as its
+// start got it, or as frozen when an expansion fails at the stop; Env and
+// Cwd are its hook's.
 type StopStep struct {
 	ID    LeaseID
 	Key   Key
@@ -292,6 +300,8 @@ type StopStep struct {
 	Step  Step
 	Run   StepRun
 	Mark  LeaseMark
+	Env   []EnvVar
+	Cwd   AbsPath
 }
 
 // DeleteStep destroys step Index by its stop signal and grace, then KILL; no
@@ -312,15 +322,20 @@ type RemoveLease struct {
 }
 
 // Lower resolves a need step's target into a plan. Added names a client's
-// need instead of a step; Index is then -1.
+// need instead of a step; Index is then -1. Source, PATH and Login are the
+// needing lease's frozen ones: a recipe need is frozen from the same file
+// at the same commit, a kind with the same toolchain.
 type Lower struct {
-	ID    LeaseID
-	Index int
-	Added string
-	Req   ReqID
-	Need  Need
-	Owner OwnerURI
-	Name  string
+	ID     LeaseID
+	Index  int
+	Added  string
+	Req    ReqID
+	Need   Need
+	Owner  OwnerURI
+	Name   string
+	Source PlanSource
+	PATH   string
+	Login  []EnvVar
 }
 
 // CheckListeners asks who serves each port (I8).
@@ -330,22 +345,26 @@ type CheckListeners struct {
 }
 
 type StartAdded struct {
-	ID    LeaseID
-	Key   Key
-	Name  string
-	Proc  Proc
-	Mark  LeaseMark
-	Env   []EnvVar
-	Epoch uint64
+	ID        LeaseID
+	Key       Key
+	Name      string
+	Proc      Proc
+	Mark      LeaseMark
+	Env       []EnvVar
+	ReadyPort uint16 // as StartStep's
+	Epoch     uint64
 }
 
 // StopAdded stops one added proc, hook first: at a shed (stale once the
-// epoch moves) or at a client's release (never stale).
+// epoch moves) or at a client's release (never stale). Proc and Env are
+// what it was started with.
 type StopAdded struct {
 	ID      LeaseID
 	Key     Key
 	Epoch   uint64
 	Name    string
+	Proc    Proc
+	Env     []EnvVar
 	Run     StepRun
 	Mark    LeaseMark
 	Hook    bool

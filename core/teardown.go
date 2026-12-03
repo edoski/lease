@@ -40,8 +40,15 @@ func (r *red) shed(l *Lease) {
 
 func (r *red) stopOneAdded(l *Lease, name string) {
 	if a, ok := l.Added[name]; ok {
-		r.emit(l, StopAdded{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Name: name, Run: a.Run, Mark: LeaseMark{l.ID, name}, Hook: true})
+		r.emit(l, stopAdded(r.s, l, name, a, false))
 	}
+}
+
+// stopAdded stops an added proc with what it was started with.
+func stopAdded(s *State, l *Lease, name string, a Added, release bool) StopAdded {
+	p, _ := a.Step.(Proc)
+	return StopAdded{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Name: name, Proc: p, Env: stepEnv(s, l, a.Step),
+		Run: a.Run, Mark: LeaseMark{l.ID, name}, Hook: true, Release: release}
 }
 
 // addedRunning lists the added procs that may still run, by name.
@@ -127,7 +134,11 @@ func (r *red) stopStep(l *Lease, j int) {
 		return
 	}
 	st := l.Plan.Steps[j]
-	r.emit(l, StopStep{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Index: j, Step: st, Run: l.Runs[j], Mark: LeaseMark{l.ID, st.StepName()}})
+	if x, err := expandStep(r.s, l, st); err == nil {
+		st = x // as its start got it; as frozen when a template no longer expands, since the stop must run
+	}
+	r.emit(l, StopStep{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Index: j, Step: st, Run: l.Runs[j], Mark: LeaseMark{l.ID, st.StepName()},
+		Env: stepEnv(r.s, l, st), Cwd: cwdOf(l, st)})
 }
 
 func (r *red) stopped(l *Lease, j int) {

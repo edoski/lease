@@ -252,15 +252,6 @@ func (d *Daemon) toolchains() map[string]pg.Toolchain {
 // plan (§5.1).
 func (d *Daemon) lower(e core.Lower) core.Input {
 	out := core.Lowered{ID: e.ID, Index: e.Index, Added: e.Added, Req: e.Req, Key: newKey(d.root)}
-	plan := make(chan core.FrozenPlan, 1)
-	d.post(func() {
-		if l := d.exe.State().Leases[e.ID]; l != nil {
-			plan <- l.Plan
-			return
-		}
-		plan <- core.FrozenPlan{}
-	})
-	src := <-plan
 	failed := func(kind string, err error) core.Input {
 		out.Err = &core.Cause{Kind: kind, Line: err.Error()}
 		return out
@@ -271,17 +262,17 @@ func (d *Daemon) lower(e core.Lower) core.Input {
 	}
 	switch t := e.Need.Of.(type) {
 	case core.NeedRecipe:
-		b, err := os.ReadFile(string(src.Source.Path))
+		b, err := os.ReadFile(string(e.Source.Path))
 		if err != nil {
-			return failed("checkout-gone", fmt.Errorf("%s is gone since the lease started", src.Source.Path))
+			return failed("checkout-gone", fmt.Errorf("%s is gone since the lease started", e.Source.Path))
 		}
 		f, blob, err := d.recipeFile(b)
-		if err != nil || blob != src.Source.Blob {
-			return failed("need", fmt.Errorf("%s changed since the lease started; next: lease rm %s, then get it again", src.Source.Path, e.ID))
+		if err != nil || blob != e.Source.Blob {
+			return failed("need", fmt.Errorf("%s changed since the lease started; next: lease rm %s, then get it again", e.Source.Path, e.ID))
 		}
 		home, _ := os.UserHomeDir()
-		ctx := &wire.Context{Cwd: string(src.Source.Checkout), Checkout: string(src.Source.Checkout), Head: src.Source.Head,
-			File: string(src.Source.Path), PATH: src.PATH, Home: home, Login: loginMap(src.Login)}
+		ctx := &wire.Context{Cwd: string(e.Source.Checkout), Checkout: string(e.Source.Checkout), Head: e.Source.Head,
+			File: string(e.Source.Path), PATH: e.PATH, Home: home, Login: loginMap(e.Login)}
 		pl, err := d.freeze(f, blob, ctx, t.Recipe, e.Name, t.Params, nil)
 		if err != nil {
 			return failed("need", err)
@@ -294,10 +285,10 @@ func (d *Daemon) lower(e core.Lower) core.Input {
 			return failed("need", err)
 		}
 		family := ""
-		if src.Source.Checkout != "" {
-			family = repoID(string(src.Source.Checkout)) + "#" + recipe + "." + e.Need.Name
+		if e.Source.Checkout != "" {
+			family = repoID(string(e.Source.Checkout)) + "#" + recipe + "." + e.Need.Name
 		}
-		pl, err := d.lowerKind(t.Kind, params, src.Source.Checkout, family, src.PATH, 10*time.Minute)
+		pl, err := d.lowerKind(t.Kind, params, e.Source.Checkout, family, e.PATH, 10*time.Minute)
 		if err != nil {
 			kind := "need"
 			if pl.code == wire.ExitMismatch {
@@ -306,7 +297,7 @@ func (d *Daemon) lower(e core.Lower) core.Input {
 			return failed(kind, err)
 		}
 		out.Plan, out.Ident, out.Asked = pl.plan, pl.ident, pl.asked
-		out.Plan.Login = src.Login
+		out.Plan.Login = e.Login
 		return out
 	}
 	return failed("need", errors.New("unknown need"))

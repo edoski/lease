@@ -20,6 +20,7 @@ func (s *Sim) exec(it item) {
 		s.o.onDisk(it, "a stop")
 		hook := core.Instant(0)
 		if h := hookOf(e.Step); len(h.Argv) > 0 {
+			s.o.checkSpawn("", "", e.Mark, e.Key, e.Env) // the hook runs with what the effect carries
 			hook = s.dur(1, int(h.Within)*100)
 		}
 		s.at(hook+s.dur(1, 10), true, func() {
@@ -100,6 +101,9 @@ func (s *Sim) exec(it item) {
 		})
 	case core.StopAdded:
 		s.o.onDisk(it, "an added proc's stop")
+		if e.Hook && len(e.Proc.Stop.Argv) > 0 {
+			s.o.checkSpawn("", "", e.Mark, e.Key, e.Env)
+		}
 		s.at(s.dur(1, 30), true, func() {
 			// by mark, as the daemon stops it, so it also covers a proc whose
 			// start a crash cut off and a restart adopted down

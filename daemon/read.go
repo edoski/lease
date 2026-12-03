@@ -455,24 +455,3 @@ func portListener(port uint16) (int, string) {
 	pid, _ := strconv.Atoi(strings.TrimSpace(strings.Split(out, "\n")[0]))
 	return pid, procName(pid)
 }
-
-// sourceByKey and stepEnvByKey read the state from an effect's goroutine.
-func (d *Daemon) sourceByKey(k core.Key) planSource {
-	id, _ := d.idOf(k)
-	return d.sourceOf(id)
-}
-
-func (d *Daemon) stepEnvByKey(k core.Key, step string) []core.EnvVar {
-	id, _ := d.idOf(k)
-	ch := make(chan []core.EnvVar, 1)
-	d.post(func() {
-		if l := d.exe.State().Leases[id]; l != nil {
-			if e, ok := core.EnvOf(d.exe.State(), l, step); ok {
-				ch <- e
-				return
-			}
-		}
-		ch <- nil
-	})
-	return <-ch
-}

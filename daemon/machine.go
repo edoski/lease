@@ -48,7 +48,7 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 		go func() { finish(d.startStep(e)) }()
 	case core.StopStep:
 		go func() {
-			err := d.stopStep(e.Key, e.Step, e.Run)
+			err := d.stopStep(e)
 			finish(core.Stopped{ID: e.ID, Index: e.Index, Err: d.stopFailed("stop "+string(e.ID), err)})
 		}()
 	case core.DeleteStep:
@@ -71,7 +71,11 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 			finish(in)
 		}()
 	case core.CheckListeners:
-		finish(d.check(e)) // inline: it is the ready get's own path
+		// answered inline, on the loop: it is the ready get's own path, and
+		// a post from the loop to its own bounded queue could block it
+		d.inflight--
+		d.fault.at("done")
+		done(d.check(e))
 	case core.StartAdded:
 		d.setID(e.Key, e.ID)
 		go func() { finish(d.startAdded(e)) }()
@@ -140,29 +144,6 @@ func fail(e core.StartStep, kind string, err error) core.Input {
 	return core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: kind, Line: err.Error()}}
 }
 
-// cwdOf is a step's working directory: its cwd inside the checkout, or the
-// lease's folder for a lease with no checkout.
-func (d *Daemon) cwdOf(k core.Key, l planSource, rel core.RelPath) string {
-	if l.checkout == "" {
-		return d.leaseDir(k)
-	}
-	return filepath.Join(l.checkout, string(rel))
-}
-
-type planSource struct{ checkout string }
-
-func (d *Daemon) sourceOf(id core.LeaseID) planSource {
-	ch := make(chan planSource, 1)
-	d.post(func() {
-		if l := d.exe.State().Leases[id]; l != nil {
-			ch <- planSource{checkout: string(l.Plan.Source.Checkout)}
-			return
-		}
-		ch <- planSource{}
-	})
-	return <-ch
-}
-
 func (d *Daemon) startStep(e core.StartStep) core.Input {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(e.Within)*time.Second)
 	defer cancel()
@@ -199,15 +180,14 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 		d.cacheObject(e.Mark, up)
 		return core.Started{ID: e.ID, Index: e.Index, Run: up}
 	case core.Proc:
-		src := d.sourceOf(e.ID)
 		if e.Restart {
-			d.stopProcs(e.Key, st.Name, st.Stop, st.StopSignal, e.Hook, e.Env, src, st.Cwd)
+			d.stopProcs(e.Key, st.Name, st.Stop, st.StopSignal, e.Hook, e.Env, string(e.Cwd))
 		}
-		h, exit, err := d.spawn(e.Key, st.Name, st.Exe, st.Argv, e.Env, d.cwdOf(e.Key, src, st.Cwd), nil)
+		h, exit, err := d.spawn(e.Key, st.Name, st.Exe, st.Argv, e.Env, string(e.Cwd), nil)
 		if err != nil {
 			return fail(e, "exit", err)
 		}
-		if err := d.ready(ctx, e.ID, e.Key, st.Name, st.Ready, e.Env, exit); err != nil {
+		if err := d.ready(ctx, e.Key, st.Name, st.Ready, e.ReadyPort, e.Env, exit); err != nil {
 			d.p.Kill(e.Key, st.Name, "KILL", 0)
 			return core.StartFailed{ID: e.ID, Index: e.Index, Cause: causeOf(err), Tail: d.tail(e.Key, st.Name)}
 		}
@@ -327,23 +307,22 @@ func (d *Daemon) watchProc(id core.LeaseID, step string, h core.ProcHandle, exit
 }
 
 // ready waits for the step's probe, bounded by ctx; an exit first fails it.
-func (d *Daemon) ready(ctx context.Context, id core.LeaseID, k core.Key, step string, pr core.Probe, vars []core.EnvVar, exit <-chan core.ExitInfo) error {
+// port is the one a tcp or http probe dials, as the core resolved it.
+func (d *Daemon) ready(ctx context.Context, k core.Key, step string, pr core.Probe, port uint16, vars []core.EnvVar, exit <-chan core.ExitInfo) error {
 	try := func() bool { return false }
 	switch pr := pr.(type) {
 	case core.ProbeNone:
 		return nil
 	case core.ProbeTCP:
-		port, ok := d.portOf(id, pr.Port)
-		if !ok {
+		if port == 0 {
 			return &causeErr{core.Cause{Kind: "probe", Line: "ready names no port " + pr.Port}}
 		}
-		try = func() bool { return dialOK(ctx, port) }
+		try = func() bool { return dialOK(ctx, int(port)) }
 	case core.ProbeHTTP:
-		port, ok := d.portOf(id, pr.Port)
-		if !ok {
+		if port == 0 {
 			return &causeErr{core.Cause{Kind: "probe", Line: "ready names no port " + pr.Port}}
 		}
-		try = func() bool { return httpOK(ctx, port, pr.Path) }
+		try = func() bool { return httpOK(ctx, int(port), pr.Path) }
 	case core.ProbeCmd:
 		argv := words(pr.Argv)
 		try = func() bool {
@@ -427,10 +406,10 @@ func (d *Daemon) hook(k core.Key, step string, h core.Hook, vars []core.EnvVar, 
 // stopProcs stops a proc or job step's processes: its hook first when
 // asked, then its stop signal and grace, then KILL. An error: something of
 // the step may still run.
-func (d *Daemon) stopProcs(k core.Key, step string, h core.Hook, sig core.Signal, hook bool, vars []core.EnvVar, src planSource, rel core.RelPath) error {
+func (d *Daemon) stopProcs(k core.Key, step string, h core.Hook, sig core.Signal, hook bool, vars []core.EnvVar, cwd string) error {
 	var herr error
 	if hook {
-		herr = d.hook(k, step, h, vars, d.cwdOf(k, src, rel))
+		herr = d.hook(k, step, h, vars, cwd)
 	}
 	if sig == "" {
 		sig = "TERM"
@@ -446,16 +425,15 @@ func (d *Daemon) stopProcs(k core.Key, step string, h core.Hook, sig core.Signal
 }
 
 func (d *Daemon) startJob(ctx context.Context, e core.StartStep, st core.Job) core.Input {
-	src := d.sourceOf(e.ID)
-	cwd := d.cwdOf(e.Key, src, st.Cwd)
+	cwd := string(e.Cwd)
 	converge := st.Leaves && st.Converges && e.Restart
 	if e.Restart && !converge {
-		d.stopProcs(e.Key, st.Name, st.Stop, "TERM", e.Hook, e.Env, src, st.Cwd)
+		d.stopProcs(e.Key, st.Name, st.Stop, "TERM", e.Hook, e.Env, cwd)
 	}
 	out, err := d.runJob(ctx, e, st, cwd)
 	if err != nil && converge {
 		// the rerun over live leftovers failed: stop them, hook first, run once more (§2.2)
-		d.stopProcs(e.Key, st.Name, st.Stop, "TERM", true, e.Env, src, st.Cwd)
+		d.stopProcs(e.Key, st.Name, st.Stop, "TERM", true, e.Env, cwd)
 		out, err = d.runJob(ctx, e, st, cwd)
 	}
 	if err != nil {
@@ -464,7 +442,7 @@ func (d *Daemon) startJob(ctx context.Context, e core.StartStep, st core.Job) co
 		}
 		return core.StartFailed{ID: e.ID, Index: e.Index, Cause: causeOf(err), Tail: d.tail(e.Key, st.Name)}
 	}
-	hash, err := d.inputs.hash(src.checkout, st.Inputs)
+	hash, err := d.inputs.hash(string(e.Checkout), st.Inputs)
 	if err != nil {
 		return fail(e, "job", err)
 	}
@@ -504,7 +482,7 @@ func (d *Daemon) runJob(ctx context.Context, e core.StartStep, st core.Job, cwd 
 		d.p.Kill(e.Key, st.Name, "KILL", 0)
 		return nil, &causeErr{core.Cause{Kind: "not-ready", Line: fmt.Sprintf("job %s not done within %ds", st.Name, e.Within)}}
 	}
-	if err := d.ready(ctx, e.ID, e.Key, st.Name, st.Ready, e.Env, nil); err != nil {
+	if err := d.ready(ctx, e.Key, st.Name, st.Ready, e.ReadyPort, e.Env, nil); err != nil {
 		return nil, err
 	}
 	switch st.Output.Kind {
@@ -583,52 +561,33 @@ func flatten(b []byte) (map[string]string, error) {
 
 // stopStep: the step's hook, then its processes, then a scratch folder;
 // an object stops, keeping its data; a template's cut build stops by INT.
-func (d *Daemon) stopStep(k core.Key, st core.Step, run core.StepRun) error {
-	st = d.expanded(k, st)
-	switch st := st.(type) {
+func (d *Daemon) stopStep(e core.StopStep) error {
+	k := e.Key
+	switch st := e.Step.(type) {
 	case core.Proc:
-		src := d.sourceByKey(k)
-		return d.stopProcs(k, st.Name, st.Stop, st.StopSignal, true, d.stepEnvByKey(k, st.Name), src, st.Cwd)
+		return d.stopProcs(k, st.Name, st.Stop, st.StopSignal, true, e.Env, string(e.Cwd))
 	case core.Job:
-		src := d.sourceByKey(k)
-		return d.stopProcs(k, st.Name, st.Stop, "TERM", true, d.stepEnvByKey(k, st.Name), src, st.Cwd)
+		return d.stopProcs(k, st.Name, st.Stop, "TERM", true, e.Env, string(e.Cwd))
 	case core.Template:
 		return d.p.Kill(k, st.Name, "INT", pg.StopGrace)
 	case core.Object:
 		if d.ctr != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
-			if err := d.ctr.Stop(ctx, k, d.markOf(k, st.Name)); err != nil {
-				d.logf("stop object %s/%s: %v", k, st.Name, err)
+			if err := d.ctr.Stop(ctx, k, e.Mark); err != nil {
+				d.logf("stop object %s: %v", e.Mark, err)
 			}
-			d.uncacheObject(k, st.Name)
+			d.uncacheObject(e.Mark)
 		}
 	case core.Dir:
 		if st.Class == core.Scratch {
-			if m, ok := run.(core.DirMade); ok {
+			if m, ok := e.Run.(core.DirMade); ok {
 				d.removeDir(k, m)
 			}
 		}
 	case core.Port, core.Need:
 	}
 	return nil
-}
-
-// expanded is a plan step with its runtime templates expanded, for its
-// stop hook; the step as given when the lease is gone.
-func (d *Daemon) expanded(k core.Key, st core.Step) core.Step {
-	id, _ := d.idOf(k)
-	ch := make(chan core.Step, 1)
-	d.post(func() {
-		if l := d.exe.State().Leases[id]; l != nil {
-			if x, err := core.ExpandStep(d.exe.State(), l, st); err == nil {
-				ch <- x
-				return
-			}
-		}
-		ch <- st
-	})
-	return <-ch
 }
 
 // deleteStep: no hooks; stop signal and grace, then KILL; data goes, the
@@ -673,7 +632,7 @@ func (d *Daemon) deleteStep(e core.DeleteStep) error {
 			if err := d.ctr.Destroy(ctx, e.Key, e.Mark); err != nil {
 				d.logf("destroy object %s: %v", e.Mark, err)
 			}
-			d.uncacheObject(e.Key, st.Name)
+			d.uncacheObject(e.Mark)
 		}
 	case core.Dir:
 		if m, ok := e.Run.(core.DirMade); ok {
@@ -747,7 +706,7 @@ func (d *Daemon) startAdded(e core.StartAdded) core.Input {
 	if err != nil {
 		return core.AddedFailed{ID: e.ID, Name: e.Name, Cause: causeOf(err)}
 	}
-	if err := d.ready(ctx, e.ID, e.Key, e.Name, e.Proc.Ready, e.Env, exit); err != nil {
+	if err := d.ready(ctx, e.Key, e.Name, e.Proc.Ready, e.ReadyPort, e.Env, exit); err != nil {
 		d.p.Kill(e.Key, e.Name, "KILL", 0)
 		return core.AddedFailed{ID: e.ID, Name: e.Name, Cause: causeOf(err)}
 	}
@@ -756,21 +715,7 @@ func (d *Daemon) startAdded(e core.StartAdded) core.Input {
 }
 
 func (d *Daemon) stopAdded(e core.StopAdded) error {
-	var p core.Proc
-	ch := make(chan core.Proc, 1)
-	d.post(func() {
-		if l := d.exe.State().Leases[e.ID]; l != nil {
-			if a, ok := l.Added[e.Name]; ok {
-				if pr, ok := a.Step.(core.Proc); ok {
-					ch <- pr
-					return
-				}
-			}
-		}
-		ch <- core.Proc{}
-	})
-	p = <-ch
-	return d.stopProcs(e.Key, e.Name, p.Stop, p.StopSignal, e.Hook, d.stepEnvByKey(e.Key, e.Name), planSource{}, "")
+	return d.stopProcs(e.Key, e.Name, e.Proc.Stop, e.Proc.StopSignal, e.Hook, e.Env, d.leaseDir(e.Key))
 }
 
 // ---------- calls ----------

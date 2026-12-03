@@ -102,20 +102,14 @@ func (d *Daemon) cacheObject(m core.LeaseMark, up core.ObjectUp) {
 	}
 }
 
-func (d *Daemon) uncacheObject(k core.Key, step string) {
-	id, _ := d.idOf(k)
+func (d *Daemon) uncacheObject(mark core.LeaseMark) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for p, m := range d.objPorts {
-		if m.ID == id && m.Step == step {
+		if m == mark {
 			delete(d.objPorts, p)
 		}
 	}
-}
-
-func (d *Daemon) markOf(k core.Key, step string) core.LeaseMark {
-	id, _ := d.idOf(k)
-	return core.LeaseMark{ID: id, Step: step}
 }
 
 // probeBusy reports the next candidate band ports that something outside
