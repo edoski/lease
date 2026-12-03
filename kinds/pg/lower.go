@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/edoski/lease/core"
 )
@@ -144,6 +145,7 @@ func Lower(params map[string]any, m Machine) (Lowered, *core.Refusal) {
 				}},
 				ReadyWithin: core.DefaultReadyWithin,
 				StopSignal:  "INT", // a fast shutdown removes its own SysV ids (P2)
+				StopGrace:   core.Seconds(StopGrace / time.Second),
 			},
 		},
 	}

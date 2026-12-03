@@ -341,7 +341,8 @@ type Proc struct {
 	Ready       Probe
 	ReadyWithin Seconds // start to ready, else Failed{not-ready}; default 600, at most 3600 (I16)
 	Stop        Hook
-	StopSignal  Signal // TERM by default; INT for Postgres
+	StopSignal  Signal  // TERM by default
+	StopGrace   Seconds `json:",omitempty"` // how long StopSignal waits before KILL; 0 is the default, 10 s
 }
 
 type Job struct {

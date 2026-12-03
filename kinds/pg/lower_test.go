@@ -38,7 +38,7 @@ func TestLowerPlan(t *testing.T) {
 		t.Fatalf("steps %v, want %v", names, want)
 	}
 	pm := got.Plan.Steps[5].(core.Proc)
-	if pm.StopSignal != "INT" || pm.Exe != "/opt/pg/17/bin/postgres" {
+	if pm.StopSignal != "INT" || pm.StopGrace != 60 || pm.Exe != "/opt/pg/17/bin/postgres" {
 		t.Errorf("postmaster %+v", pm)
 	}
 	if _, ok := pm.Ready.(core.ProbeCmd); !ok {

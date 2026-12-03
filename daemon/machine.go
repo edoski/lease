@@ -27,8 +27,8 @@ import (
 // the clients (world.Machine). Each effect runs on its own goroutine and
 // posts its one completion back to the loop.
 
-// Grace is how long a step's stop signal waits before KILL; Postgres waits
-// pg.StopGrace (§5.1).
+// Grace is how long a step's stop signal waits before KILL, unless the step
+// carries its own (core.Proc.StopGrace).
 const Grace = 10 * time.Second
 
 func (d *Daemon) Run(j world.Job, done func(core.Input)) {
@@ -184,7 +184,7 @@ func (d *Daemon) startStep(e core.StartStep) core.Input {
 		return core.Started{ID: e.ID, Index: e.Index, Run: up}
 	case core.Proc:
 		if e.Restart {
-			if err := d.stopProcs(e.Key, st.Name, st.Stop, st.StopSignal, e.Hook, e.Env, string(e.Cwd)); err != nil {
+			if err := d.stopProcs(e.Key, st.Name, st.Stop, st.StopSignal, st.StopGrace, e.Hook, e.Env, string(e.Cwd)); err != nil {
 				return fail(e, core.KindStopFailed, err) // never a second copy over what still runs
 			}
 		}
@@ -421,36 +421,42 @@ func (d *Daemon) hook(k core.Key, step string, h core.Hook, vars []core.EnvVar, 
 // stopProcs stops a proc or job step's processes: its hook first when
 // asked, then its stop signal and grace, then KILL. An error: something of
 // the step may still run.
-func (d *Daemon) stopProcs(k core.Key, step string, h core.Hook, sig core.Signal, hook bool, vars []core.EnvVar, cwd string) error {
+func (d *Daemon) stopProcs(k core.Key, step string, h core.Hook, sig core.Signal, grace core.Seconds, hook bool, vars []core.EnvVar, cwd string) error {
 	var herr error
 	if hook {
 		herr = d.hook(k, step, h, vars, cwd)
 	}
-	if sig == "" {
-		sig = "TERM"
-	}
-	grace := Grace
-	if sig == "INT" {
-		grace = pg.StopGrace
-	}
-	if err := d.p.Kill(k, step, sig, grace); err != nil {
+	if err := d.kill(k, step, sig, grace); err != nil {
 		return err
 	}
 	return herr
+}
+
+// kill sends a step's stop signal, TERM by default, and KILLs what is left
+// once its grace, Grace by default, is over.
+func (d *Daemon) kill(k core.Key, step string, sig core.Signal, grace core.Seconds) error {
+	if sig == "" {
+		sig = "TERM"
+	}
+	wait := Grace
+	if grace > 0 {
+		wait = time.Duration(grace) * time.Second
+	}
+	return d.p.Kill(k, step, sig, wait)
 }
 
 func (d *Daemon) startJob(ctx context.Context, e core.StartStep, st core.Job) core.Input {
 	cwd := string(e.Cwd)
 	converge := st.Leaves && st.Converges && e.Restart
 	if e.Restart && !converge {
-		if err := d.stopProcs(e.Key, st.Name, st.Stop, "TERM", e.Hook, e.Env, cwd); err != nil {
+		if err := d.stopProcs(e.Key, st.Name, st.Stop, "TERM", 0, e.Hook, e.Env, cwd); err != nil {
 			return fail(e, core.KindStopFailed, err)
 		}
 	}
 	out, err := d.runJob(ctx, e, st, cwd)
 	if err != nil && converge {
 		// the rerun over live leftovers failed: stop them, hook first, run once more (§2.2)
-		if kerr := d.stopProcs(e.Key, st.Name, st.Stop, "TERM", true, e.Env, cwd); kerr != nil {
+		if kerr := d.stopProcs(e.Key, st.Name, st.Stop, "TERM", 0, true, e.Env, cwd); kerr != nil {
 			return core.StartFailed{ID: e.ID, Index: e.Index, Cause: killedAfter(causeOf(err), kerr), Tail: d.tail(e.Key, st.Name)}
 		}
 		out, err = d.runJob(ctx, e, st, cwd)
@@ -585,9 +591,9 @@ func (d *Daemon) stopStep(e core.StopStep) error {
 	k := e.Key
 	switch st := e.Step.(type) {
 	case core.Proc:
-		return d.stopProcs(k, st.Name, st.Stop, st.StopSignal, true, e.Env, string(e.Cwd))
+		return d.stopProcs(k, st.Name, st.Stop, st.StopSignal, st.StopGrace, true, e.Env, string(e.Cwd))
 	case core.Job:
-		return d.stopProcs(k, st.Name, st.Stop, "TERM", true, e.Env, string(e.Cwd))
+		return d.stopProcs(k, st.Name, st.Stop, "TERM", 0, true, e.Env, string(e.Cwd))
 	case core.Template:
 		return d.p.Kill(k, st.Name, "INT", pg.StopGrace)
 	case core.Object:
@@ -616,15 +622,7 @@ func (d *Daemon) stopStep(e core.StopStep) error {
 func (d *Daemon) deleteStep(e core.DeleteStep) error {
 	switch st := e.Step.(type) {
 	case core.Proc:
-		sig := st.StopSignal
-		if sig == "" {
-			sig = "TERM"
-		}
-		grace := Grace
-		if sig == "INT" {
-			grace = pg.StopGrace
-		}
-		if err := d.p.Kill(e.Key, st.Name, sig, grace); err != nil {
+		if err := d.kill(e.Key, st.Name, st.StopSignal, st.StopGrace); err != nil {
 			return err // its SysV ids stay recorded for the retry
 		}
 		var pid int
@@ -738,7 +736,7 @@ func (d *Daemon) startAdded(e core.StartAdded) core.Input {
 }
 
 func (d *Daemon) stopAdded(e core.StopAdded) error {
-	return d.stopProcs(e.Key, e.Name, e.Proc.Stop, e.Proc.StopSignal, e.Hook, e.Env, d.leaseDir(e.Key))
+	return d.stopProcs(e.Key, e.Name, e.Proc.Stop, e.Proc.StopSignal, e.Proc.StopGrace, e.Hook, e.Env, d.leaseDir(e.Key))
 }
 
 // ---------- calls ----------

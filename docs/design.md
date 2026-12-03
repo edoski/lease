@@ -205,6 +205,7 @@ type Proc struct {
 	ReadyWithin Seconds  // start to ready, else Failed{not-ready}; default 600, at most 3600 (I16)
 	Stop        Hook     // the graceful-stop hook; empty: StopSignal, grace, then KILL
 	StopSignal  Signal   // TERM by default; INT for Postgres
+	StopGrace   Seconds  // StopSignal's wait before KILL; 0 is 10 s; pg's postmaster carries 60
 }
 type Job struct {
 	Name        string

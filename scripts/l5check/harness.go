@@ -360,8 +360,8 @@ func (h *harness) stop(k core.Key, st core.Step, data bool) {
 		if sig == "" {
 			sig = "TERM"
 		}
-		if sig == "INT" {
-			grace = pg.StopGrace
+		if st.StopGrace > 0 {
+			grace = time.Duration(st.StopGrace) * time.Second
 		}
 		if err := h.p.Kill(k, st.Name, sig, grace); err != nil {
 			fmt.Fprintf(os.Stderr, "l5check: stop %s/%s: %v\n", k, st.Name, err)
