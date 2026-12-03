@@ -1,7 +1,9 @@
 package journal
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -24,59 +26,66 @@ type wRec struct {
 	TC core.CallID  `json:"tc,omitempty"`
 }
 
+// The wire structs' tags are the names lease-journal/1 was first written
+// with; a core type inside a record travels under its Go field names, so
+// renaming one changes the format (testdata/v1.journal holds it).
+
 type wLease struct {
-	ID      core.LeaseID
-	Name    string
-	Owner   string
-	Ident   string
-	Key     core.Key
-	Holds   []union
-	Plan    wPlan
-	Runs    []union
-	Added   map[string]wAdded
-	State   union
-	Epoch   uint64
-	LastUse core.Instant
+	ID      core.LeaseID      `json:"ID"`
+	Name    string            `json:"Name"`
+	Owner   string            `json:"Owner"`
+	Ident   string            `json:"Ident"`
+	Key     core.Key          `json:"Key"`
+	Holds   []union           `json:"Holds"`
+	Plan    wPlan             `json:"Plan"`
+	Runs    []union           `json:"Runs"`
+	Added   map[string]wAdded `json:"Added"`
+	State   union             `json:"State"`
+	Epoch   uint64            `json:"Epoch"`
+	LastUse core.Instant      `json:"LastUse"`
 }
 
 type wPlan struct {
-	Source    core.PlanSource
-	Root      core.AbsPath
-	Resolved  map[string]string
-	PATH      string
-	Steps     []union
-	Env       []core.EnvVar `json:",omitempty"`
-	Login     []core.EnvVar `json:",omitempty"`
-	Exports   []core.Export
-	SocketMax int
+	Source    core.PlanSource   `json:"Source"`
+	Root      core.AbsPath      `json:"Root"`
+	Resolved  map[string]string `json:"Resolved"`
+	PATH      string            `json:"PATH"`
+	Steps     []union           `json:"Steps"`
+	Env       []core.EnvVar     `json:"Env,omitempty"`
+	Login     []core.EnvVar     `json:"Login,omitempty"`
+	Exports   []core.Export     `json:"Exports"`
+	SocketMax int               `json:"SocketMax"`
 }
 
-type wAdded struct{ Step, Run union }
+type wAdded struct {
+	Step union `json:"Step"`
+	Run  union `json:"Run"`
+}
 
 type wCall struct {
-	ID       core.CallID
-	CLI      core.ProcHandle
-	Owner    string
-	Admitted core.CallID
-	Exec     core.LeaseID
-	Uses     []core.LeaseID
-	Ports    []uint16
-	Quiet    union
+	ID       core.CallID     `json:"ID"`
+	CLI      core.ProcHandle `json:"CLI"`
+	Owner    string          `json:"Owner"`
+	Admitted core.CallID     `json:"Admitted"`
+	Exec     core.LeaseID    `json:"Exec"`
+	Uses     []core.LeaseID  `json:"Uses"`
+	Ports    []uint16        `json:"Ports"`
+	Quiet    union           `json:"Quiet"`
 }
 
 // A Proc, Job or Need with its interface field replaced by a union; the
 // outer field shadows the embedded one in encoding/json.
 type wProc struct {
 	core.Proc
-	Ready union
+	Ready union `json:"Ready"`
 }
 type wJob struct {
 	core.Job
-	Ready union
+	Ready union `json:"Ready"`
 }
 type wNeed struct {
 	core.Need
-	Of union
+	Of union `json:"Of"`
 }
 
 func tag(t string, v any) union {
@@ -297,7 +306,7 @@ func quietOut(q core.QuietState) union {
 // decode parses one record's payload back into its effect.
 func decode(b []byte) (core.Effect, error) {
 	var w wRec
-	if err := json.Unmarshal(b, &w); err != nil {
+	if err := strict(b, &w); err != nil {
 		return nil, err
 	}
 	switch {
@@ -313,10 +322,25 @@ func decode(b []byte) (core.Effect, error) {
 	return nil, fmt.Errorf("an empty record")
 }
 
+// strict is json.Unmarshal that refuses a field the target lacks: a record
+// naming a field this release does not know was written by a newer one, or
+// under a renamed core field, and zero-filling it would lose what it held.
+func strict(b []byte, v any) error {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	if d.More() {
+		return errors.New("data after the record")
+	}
+	return nil
+}
+
 // as decodes a union's value into a variant of type T.
 func as[T any](u union) (T, error) {
 	var v T
-	err := json.Unmarshal(u.V, &v)
+	err := strict(u.V, &v)
 	return v, err
 }
 

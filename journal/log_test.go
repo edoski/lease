@@ -30,9 +30,19 @@ var variants = map[reflect.Type][]any{
 	reflect.TypeFor[core.QuietState](): {core.NoQuiet{}, core.QuietWaiting{}, core.QuietHeld{}},
 }
 
+// rounds is the most variants any sealed interface has: a lone interface
+// field takes variant k%len, so k over 0..rounds-1 reaches every one.
+var rounds = func() int {
+	n := 0
+	for _, vs := range variants {
+		n = max(n, len(vs))
+	}
+	return n
+}()
+
 // fill sets every field of v to a non-zero value. A slice or a map key of a
 // sealed interface holds every variant; a lone interface field takes
-// variant k, so k over 0..7 covers them all.
+// variant k, so k over 0..rounds-1 covers them all.
 func fill(v reflect.Value, k int) {
 	t := v.Type()
 	if t == reflect.TypeFor[core.OwnerURI]() {
@@ -151,7 +161,7 @@ func (b *buf) Sync() error { return nil }
 // Every field of every record shape survives the journal: a lease and a
 // call with each field set, and each variant of each sealed interface.
 func TestEveryFieldRoundTrips(t *testing.T) {
-	for k := range 8 {
+	for k := range rounds {
 		l, c := fullLease(k), fullCall(k)
 		var b buf
 		log := journal.NewLog(&b, 0)
@@ -303,7 +313,12 @@ func TestCorruptRecordStopsReplay(t *testing.T) {
 	// A whole, checksummed record that does not decode was written by
 	// another format, not cut by a crash: replay refuses rather than drop it
 	// and everything after it.
-	for _, payload := range []string{`{"l":{"State":{"t":"hibernating"}}}`, `{}`, `not json`} {
+	// A field this release lacks is the same: a newer release, or a renamed
+	// core field, wrote it, and zero-filling would lose what it held.
+	for _, payload := range []string{
+		`{"l":{"State":{"t":"hibernating"}}}`, `{}`, `not json`, `{"l":{"ID":"a-aaaaa"}} {}`,
+		`{"l":{"ID":"a-aaaaa","Renamed":1}}`, `{"c":{"ID":"1@1","Quiet":{"t":"held","v":{"Since":1,"Until":2}}}}`,
+	} {
 		data := bytes.Clone(h.data[:h.bounds[0]])
 		data = binary.LittleEndian.AppendUint32(data, uint32(len(payload)))
 		data = binary.LittleEndian.AppendUint32(data, crc32.Checksum([]byte(payload), crc32.MakeTable(crc32.Castagnoli)))

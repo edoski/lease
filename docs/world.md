@@ -6,7 +6,7 @@
 
 | Check | Command |
 |---|---|
-| A log cut at every byte replays to its last valid record; a flipped byte stops replay before its record; every field of every record shape round-trips | `go test ./journal/...` |
+| A log cut at every byte replays to its last valid record; a flipped byte stops replay before its record; every field of every record shape round-trips; `journal/testdata/v1.journal` (every record and variant, regenerated only by `go test ./journal -run TestV1Fixture -update`) decodes to its values and re-encodes to its bytes | `go test ./journal/...` |
 | 10,000 seeds over the real executor, with daemon crashes mid-write, before an fsync and before any effect, and machine crashes (unsynced bytes lost, every process dead) | `go test ./dst/ -run TestSeeds -v` (prints what it exercised) |
 | fsyncs per verb, zero for a ready `get` | `go test ./dst/ -run TestFsyncsPerVerb -v` |
 | Reconcile, `plan.json` and the executor's write order | `go test ./world/...` |
@@ -14,9 +14,9 @@
 
 ## Storage
 
-- One file, `<root>/journal`: the header `lease-journal/1`, then frames of `length u32 | CRC-32C u32 | JSON record`. A record is a lease's or call's whole state after a transition, or a tombstone. Every sealed interface is a union tagged by variant; `OwnerURI` travels as its string.
+- One file, `<root>/journal`: the header `lease-journal/1`, then frames of `length u32 | CRC-32C u32 | JSON record`. A record is a lease's or call's whole state after a transition, or a tombstone. Every sealed interface is a union tagged by variant; `OwnerURI` travels as its string. The journal's own wire structs carry explicit `json` tags; a core type inside a record travels under its Go field names, so renaming one changes the format, which the fixture catches.
 - One reduction is one `write`, then at most one fsync, before anything it returned runs. So a crash mid-write loses only records whose effects never started.
-- `journal.Open` replays, truncates a tail cut short or failing its checksum (`Log.Dropped` says how many bytes, for the daemon's log), and compacts at start once the log passes 1 MiB and four times its live records (write, fsync, rename, fsync the folder). A whole, checksummed record that does not decode is `ErrFormat`, like a foreign header: a newer release wrote it, so the daemon refuses to start rather than drop it and everything after it.
+- `journal.Open` replays, truncates a tail cut short or failing its checksum (`Log.Dropped` says how many bytes, for the daemon's log), and compacts at start once the log passes 1 MiB and four times its live records (write, fsync, rename, fsync the folder). A whole, checksummed record that does not decode is `ErrFormat`, like a foreign header: a newer release wrote it, so the daemon refuses to start rather than drop it and everything after it. A record naming a field this release lacks does not decode either, so a release that adds a field makes it `omitempty`: records that do not use it stay readable by the release before. The header's major picks the record decoder (`readers` in `journal/log.go`); a release that changes a record's shape keeps the previous major there with a converter, and `Open` rewrites such a log in the new major before it appends.
 - `<root>/<key>/plan.json` is the lease's record at create and at each shed, written by rename, without fsync. The executor writes it after the record and before any effect of the lease, so anything a lease marks has a plan.
 - A ready `get` pays zero fsyncs; `os.File.Sync` is `fsync(2)` on Linux and `F_FULLFSYNC` on darwin.
 
