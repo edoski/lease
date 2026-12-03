@@ -398,6 +398,7 @@ type Reply struct {
 	Exports []EnvVar
 	Ports   []uint16 // an open's requested ports
 	Warn    []string
+	Reused  bool // the lease was ready when the request came, and nothing started since
 }
 
 func (JournalLease) effect()   {}

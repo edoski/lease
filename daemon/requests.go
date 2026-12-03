@@ -132,7 +132,6 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 	delete(params, "name")
 	if l := d.exe.State().Leases[core.LeaseID(r.Target)]; l != nil && !named && len(params) == 0 {
 		id, p := d.newReq(c, r)
-		p.reused = isReady(l)
 		d.arm(id, p, r.Max)
 		d.deliver(core.Use{Req: id, Now: d.now(), Caller: caller, Call: call, ID: l.ID, Inputs: d.inputsOf(l)})
 		return
@@ -151,15 +150,12 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 				pl.name = name
 			}
 			id, p := d.newReq(c, r)
-			if l := core.ByName(d.exe.State(), owner, pl.name); l != nil {
-				p.reused = isReady(l) && l.Ident == pl.ident
-			}
 			if r.Ctx != nil {
 				p.head = r.Ctx.Head
 			}
 			d.arm(id, p, r.Max)
-			if !p.reused {
-				d.probeBusy(portSteps(pl.plan) + 8)
+			if l := core.ByName(d.exe.State(), owner, pl.name); l == nil || !isReady(l) || l.Ident != pl.ident {
+				d.probeBusy(portSteps(pl.plan) + 8) // a get that may claim ports; a reuse claims none
 			}
 			d.deliver(core.Get{Req: id, Now: d.now(), Owner: owner, Caller: caller, Call: call, Name: pl.name,
 				Ident: pl.ident, Plan: pl.plan, Asked: pl.asked, Key: newKey(d.root), Inputs: pl.inputs})
@@ -371,7 +367,7 @@ func (d *Daemon) Reply(rep core.Reply) {
 			out.Exports = append(out.Exports, [2]string{e.Key, string(e.Value)})
 		}
 		out.Ready = "reused"
-		if !p.reused {
+		if !rep.Reused {
 			out.Ready = fmt.Sprintf("started %.1fs", d.clock().Sub(p.t0).Seconds())
 		}
 		out.Load = loadText(d.p.Load())

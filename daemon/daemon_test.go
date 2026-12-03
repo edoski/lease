@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/platform/fake"
 	"github.com/edoski/lease/wire"
 )
 
@@ -95,5 +96,54 @@ func TestAnObjectShapedLeaseFromGetToIdleExit(t *testing.T) {
 	if got := r.obj.Events(); !slices.Equal(got, want) {
 		t.Errorf("the engine was asked %q, want %q", got, want)
 	}
+	r.close()
+}
+
+// READY says how the lease became ready, as the core decided it: reused
+// only when it was ready and nothing started for the get; started when a
+// job's inputs changed and it ran again, and when a shed lease resumed.
+func TestReadySaysReusedOnlyWhenNothingStarted(t *testing.T) {
+	r := newRig(t)
+	co := t.TempDir()
+	toml := "lease = 1\n[recipe.dev]\n[[recipe.dev.step]]\njob = \"build\"\nrun = [\"build\"]\ninputs = [\"src.txt\"]\n[[recipe.dev.step]]\nproc = \"web\"\nrun = [\"web\"]\n"
+	for name, body := range map[string]string{"lease.toml": toml, "src.txt": "one"} {
+		if err := os.WriteFile(filepath.Join(co, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(r.bin, "build"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.p.Program(r.exe("build"), func(p *fake.Proc) { p.Exit(0) })
+	var id string
+	get := func(target string) string {
+		t.Helper()
+		ctx := r.ctx()
+		ctx.Cwd, ctx.Checkout, ctx.File, ctx.PATH = co, co, filepath.Join(co, "lease.toml"), r.bin+":/usr/bin:/bin"
+		ctx.Bytes = []byte(toml)
+		rep := r.ok(r.do(wire.Request{Op: wire.OpGet, Owner: r.owner, Target: target, Ctx: ctx}), "get "+target)
+		id = rep.Lease
+		return strings.Fields(rep.Ready)[0]
+	}
+	if got := get("dev"); got != "started" {
+		t.Errorf("first get: READY=%s, want started", got)
+	}
+	if got := get("dev"); got != "reused" {
+		t.Errorf("second get: READY=%s, want reused", got)
+	}
+	if got := get(id); got != "reused" {
+		t.Errorf("get by id: READY=%s, want reused", got)
+	}
+	if err := os.WriteFile(filepath.Join(co, "src.txt"), []byte("two"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := get("dev"); got != "started" {
+		t.Errorf("get after its job's inputs changed: READY=%s, want started: the job ran again", got)
+	}
+	r.ok(r.verb(wire.OpStop, id), "stop")
+	if got := get("dev"); got != "started" {
+		t.Errorf("get of the shed lease: READY=%s, want started", got)
+	}
+	r.ok(r.verb(wire.OpRm, id), "rm")
 	r.close()
 }

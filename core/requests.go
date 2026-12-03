@@ -177,6 +177,9 @@ func (r *red) use(l *Lease, w Wait, inputs map[string]Hash, caller OwnerURI, cal
 		rerun = false
 	}
 	if w.Req != 0 || w.Call != "" {
+		if rd, ready := l.State.(Ready); ready && !rerun {
+			w.ReadyAt = rd.At
+		}
 		r.s.Waits[l.ID] = append(r.s.Waits[l.ID], w)
 	}
 	switch st := l.State.(type) {

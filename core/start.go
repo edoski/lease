@@ -439,7 +439,8 @@ func (r *red) served(l *Lease) {
 		case w.Req != 0 && err != nil:
 			r.refuse(w.Req, l.ID, ClassStartFailed, "%v", err)
 		case w.Req != 0:
-			rep := Reply{Req: w.Req, Lease: l.ID, Exports: exports, Warn: objectWarns(r.s, l, 0)}
+			rd, _ := l.State.(Ready)
+			rep := Reply{Req: w.Req, Lease: l.ID, Exports: exports, Warn: objectWarns(r.s, l, 0), Reused: w.ReadyAt != 0 && w.ReadyAt == rd.At}
 			if w.Warn != "" {
 				rep.Warn = append([]string{w.Warn}, rep.Warn...)
 			}

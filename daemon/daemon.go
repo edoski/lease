@@ -99,17 +99,16 @@ type callConn struct {
 
 // pending is a request waiting on the core's reply.
 type pending struct {
-	conn   *wire.Conn
-	req    *wire.Request
-	t0     time.Time
-	reused bool
-	timer  *time.Timer
-	lease  core.LeaseID
-	until  until // stop and rm: what they answer at
-	call   core.CallID
-	freed  int64
-	head   string // the caller's HEAD, for the drift warning
-	hold   *core.Lease
+	conn  *wire.Conn
+	req   *wire.Request
+	t0    time.Time
+	timer *time.Timer
+	lease core.LeaseID
+	until until // stop and rm: what they answer at
+	call  core.CallID
+	freed int64
+	head  string // the caller's HEAD, for the drift warning
+	hold  *core.Lease
 }
 
 // until is what a stop or rm waits for before it answers.
