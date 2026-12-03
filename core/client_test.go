@@ -463,3 +463,28 @@ func TestASpawnedProcDeadAtRecoverRerunsItsLauncher(t *testing.T) {
 		t.Errorf("the get after a daemon start found api dead and did not rerun the launcher: %v", effs)
 	}
 }
+
+// A client's stop_signal is checked as a recipe's is: a signal the platform
+// cannot send is refused at spawn, so a step is never left unstoppable (the
+// audit of 3 Dec reproduced "BOGUS" reaching StartAdded).
+func TestSpawnRefusesAnUnknownStopSignal(t *testing.T) {
+	for _, sig := range []Signal{"BOGUS", "USR1", "KILL", "term"} {
+		s, l := readyLauncher(t, true)
+		effs := Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
+			Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}, StopSignal: sig}}})
+		if slices.ContainsFunc(effs, func(e Effect) bool { _, ok := e.(StartAdded); return ok }) {
+			t.Errorf("stop_signal %q: spawn started the proc", sig)
+		}
+		if r := replyTo(effs, 2); r == nil || r.Code != Refused {
+			t.Errorf("stop_signal %q: reply %+v, want a refusal", sig, r)
+		}
+	}
+	for _, sig := range []Signal{"", "TERM", "INT", "QUIT", "HUP"} {
+		s, l := readyLauncher(t, true)
+		effs := Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
+			Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}, StopSignal: sig}}})
+		if !slices.ContainsFunc(effs, func(e Effect) bool { _, ok := e.(StartAdded); return ok }) {
+			t.Errorf("stop_signal %q: spawn refused, effects %v", sig, effs)
+		}
+	}
+}

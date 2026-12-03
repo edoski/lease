@@ -508,13 +508,9 @@ func (fz *freezer) step(d StepDecl, resolved map[string]string) (Step, error) {
 		return nil, err
 	}
 	if d.Proc {
-		sig := Signal(d.StopSignal)
-		switch sig {
-		case "":
-			sig = "TERM"
-		case "TERM", "INT", "QUIT", "HUP":
-		default:
-			return nil, fmt.Errorf("stop_signal %q", d.StopSignal)
+		sig, err := ParseSignal(d.StopSignal)
+		if err != nil {
+			return nil, err
 		}
 		return Proc{Name: d.Name, Exe: exe, Argv: argv, Cwd: RelPath(d.Cwd), Env: env, Ready: probe, ReadyWithin: within, Stop: hook, StopSignal: sig}, nil
 	}

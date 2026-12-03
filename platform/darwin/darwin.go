@@ -147,7 +147,7 @@ func (d *Darwin) reap(pr *os.Process, c *child) {
 			case ws.Exited():
 				info.Code = ws.ExitStatus()
 			case ws.Signaled():
-				info.Signal = signalName(ws.Signal())
+				info.Signal = platform.SignalName(ws.Signal())
 			}
 		}
 	}
@@ -268,9 +268,9 @@ func (d *Darwin) KillCall(c core.CallID, sig core.Signal, grace time.Duration) (
 
 // kill returns the members it found at its first scan.
 func (d *Darwin) kill(members func() ([]member, error), what string, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
-	s, ok := signals[sig]
-	if !ok {
-		return nil, fmt.Errorf("kill: unknown signal %q", sig)
+	s, err := platform.SignalOf(sig)
+	if err != nil {
+		return nil, err
 	}
 	var first []core.ProcHandle
 	deadline := time.Now().Add(grace)
@@ -386,20 +386,6 @@ func (d *Darwin) Load() core.LoadStamp {
 		ls.Cores = int(n)
 	}
 	return ls
-}
-
-var signals = map[core.Signal]syscall.Signal{
-	"TERM": unix.SIGTERM, "INT": unix.SIGINT, "KILL": unix.SIGKILL, "HUP": unix.SIGHUP,
-	"QUIT": unix.SIGQUIT, "USR1": unix.SIGUSR1, "USR2": unix.SIGUSR2,
-}
-
-func signalName(s syscall.Signal) core.Signal {
-	for n, v := range signals {
-		if v == s {
-			return n
-		}
-	}
-	return core.Signal(fmt.Sprint(int(s)))
 }
 
 // ---------- stamps on disk ----------

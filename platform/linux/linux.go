@@ -251,7 +251,7 @@ func (p *Linux) reap(proc *os.Process, box *exitBox, k core.Key, scope string) {
 		box.info.Code = ws.ExitStatus()
 		if ws.Signaled() {
 			box.info.Code = 128 + int(ws.Signal())
-			box.info.Signal = sigName(ws.Signal())
+			box.info.Signal = platform.SignalName(ws.Signal())
 			if ws.Signal() == syscall.SIGKILL {
 				if _, err := os.Stat(scopeDir); err == nil {
 					box.info.OOM = oomKills(scopeDir) > scopeOOM
@@ -562,7 +562,7 @@ func (p *Linux) where(match func(stamp) bool) (map[int]core.ProcHandle, error) {
 // runs in its caller's tree, under no cgroup of lease's, so every signal
 // goes by pidfd.
 func (p *Linux) KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
-	s, err := signalOf(sig)
+	s, err := platform.SignalOf(sig)
 	if err != nil {
 		return nil, err
 	}
@@ -609,7 +609,7 @@ func HandleOf(pid int) (core.ProcHandle, bool) {
 // lease, which only a delete does, then stops its slice: an empty slice
 // stays active otherwise (P5).
 func (p *Linux) Kill(k core.Key, step string, sig core.Signal, grace time.Duration) error {
-	s, err := signalOf(sig)
+	s, err := platform.SignalOf(sig)
 	if err != nil {
 		return err
 	}
@@ -678,26 +678,6 @@ func (p *Linux) awaitGone(t map[int]core.ProcHandle, d time.Duration) {
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-}
-
-var signals = map[core.Signal]syscall.Signal{
-	"TERM": syscall.SIGTERM, "INT": syscall.SIGINT, "QUIT": syscall.SIGQUIT, "HUP": syscall.SIGHUP, "KILL": syscall.SIGKILL,
-}
-
-func signalOf(s core.Signal) (syscall.Signal, error) {
-	if v, ok := signals[s]; ok {
-		return v, nil
-	}
-	return 0, fmt.Errorf("signal %q", s)
-}
-
-func sigName(s syscall.Signal) core.Signal {
-	for k, v := range signals {
-		if v == s {
-			return k
-		}
-	}
-	return core.Signal(strconv.Itoa(int(s)))
 }
 
 // ---------- Watch ----------

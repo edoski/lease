@@ -145,9 +145,11 @@ func (r *red) spawnable(l *Lease, p *Proc) error {
 			return fmt.Errorf("stop_within %d is over %d", p.Stop.Within, MaxStopWithin)
 		}
 	}
-	if p.StopSignal == "" {
-		p.StopSignal = "TERM"
+	sig, err := ParseSignal(string(p.StopSignal))
+	if err != nil {
+		return err
 	}
+	p.StopSignal = sig
 	return nil
 }
 

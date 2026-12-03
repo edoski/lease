@@ -5,6 +5,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -213,6 +214,29 @@ type Word string // may hold ${...} templates
 type Glob string
 type Hash string
 type Signal string
+
+// The signals a step may stop with, and KILL, which ends every stop's grace.
+const (
+	SigTERM Signal = "TERM"
+	SigINT  Signal = "INT"
+	SigQUIT Signal = "QUIT"
+	SigHUP  Signal = "HUP"
+	SigKILL Signal = "KILL"
+)
+
+// ParseSignal reads a step's stop_signal, from a recipe or a client's spawn:
+// one of TERM, INT, QUIT and HUP, and "" for TERM. Anything else is refused
+// before a step exists, so no step is left that its stop cannot signal.
+func ParseSignal(s string) (Signal, error) {
+	switch sig := Signal(s); sig {
+	case "":
+		return SigTERM, nil
+	case SigTERM, SigINT, SigQUIT, SigHUP:
+		return sig, nil
+	}
+	return "", fmt.Errorf("stop_signal %q is not one of TERM, INT, QUIT, HUP", s)
+}
+
 type CloneMode string
 
 type EnvVar struct {
