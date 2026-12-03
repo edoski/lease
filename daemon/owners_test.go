@@ -3,6 +3,7 @@ package daemon
 import (
 	"io"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,7 +16,11 @@ func TestMain(m *testing.M) {
 		fakeOwnerSource(mode)
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	if cli.bin != "" {
+		os.RemoveAll(filepath.Dir(cli.bin))
+	}
+	os.Exit(code)
 }
 
 // fakeSource serves scheme "t": every owner asked is active, and it also

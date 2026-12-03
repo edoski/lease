@@ -1,0 +1,420 @@
+## no verb
+$ lease frob
+lease: refused: no verb frob; next: lease get, run, exec, stop, rm, ls, why or logs
+exit 2
+
+## bad params
+$ lease get
+lease: refused: bad params: no target; next: lease get <recipe|kind|lease-id> [k=v…]
+exit 2
+$ lease get --bogus dev
+lease: refused: bad params: no flag --bogus before the target; next: lease get <recipe|kind|lease-id> [k=v…]
+exit 2
+$ lease get dev stray
+lease: refused: bad params: unexpected word "stray" after dev; next: lease get <recipe|kind|lease-id> [k=v…]
+exit 2
+$ lease stop
+lease: refused: bad params; next: lease stop <lease>
+exit 2
+$ lease rm a b
+lease: refused: bad params; next: lease rm <lease>
+exit 2
+$ lease why
+lease: refused: bad params; next: lease why <lease|pid|port|path>
+exit 2
+$ lease logs
+lease: refused: bad params; next: lease logs <lease> [step]
+exit 2
+$ lease logs a b c
+lease: refused: bad params; next: lease logs <lease> [step] [--tail N] [--grep TEXT]
+exit 2
+$ lease api
+lease: refused: bad params; next: lease api <method> '<json>'
+exit 2
+$ lease run dev
+lease: refused: bad params: no command; next: lease run <recipe> -- <cmd…>
+exit 2
+$ lease run --frob dev -- true
+lease: refused: bad params: no flag --frob before the target
+exit 2
+$ lease run dev x=1 stray -- true
+lease: refused: bad params: unexpected word stray
+exit 2
+$ lease exec
+lease: refused: bad params; next: lease exec <lease> -- <cmd…>
+exit 2
+$ lease exec dev -- no-such-program-anywhere
+lease: refused: no-such-program-anywhere is not on your PATH
+exit 2
+$ lease doctor --bogus
+lease: refused: bad params; next: lease doctor [--strays] [--label L]
+exit 2
+$ lease setup frob
+lease: refused: no setup frob; next: lease setup, lease setup pg <major>, lease setup container
+exit 2
+$ lease setup pg
+lease: refused: bad params; next: lease setup pg <major>
+exit 2
+
+## no owner, as [owner] from names it
+$ lease get dev
+lease: refused: no owner (LEASE_OWNER and T3CODE_THREAD_ID are unset); next: lease run dev -- <cmd>
+exit 2
+
+## no owner, the default [owner] from
+$ lease get dev
+lease: refused: no owner (LEASE_OWNER and T3CODE_THREAD_ID are unset); next: lease run dev -- <cmd>
+exit 2
+$ lease stop dev
+lease: refused: no owner (LEASE_OWNER and T3CODE_THREAD_ID are unset)
+exit 2
+
+## a config the CLI cannot read
+$ lease ls
+lease: refused: $TMP/r/config.toml: unknown key frob
+exit 2
+
+## no daemon
+$ lease ls
+lease: unavailable: the daemon at $TMP/r/d.sock: dial unix $TMP/r/d.sock: connect: no such file or directory; next: lease setup
+exit 7
+
+## no lease
+$ lease stop nosuch
+lease: gone: no lease nosuch; next: lease ls
+exit 2
+$ lease rm nosuch
+lease: gone: no lease nosuch; next: lease ls
+exit 2
+$ lease logs nosuch
+lease: gone: no lease nosuch; next: lease ls
+exit 2
+$ lease exec nosuch -- /bin/echo
+lease: gone: no lease nosuch; next: lease ls
+exit 2
+
+## --for with no owner source
+$ lease get --for parent dev
+lease: refused: --for parent: test:o1 has no known parent; next: lease get without --for
+exit 2
+
+## no recipe
+$ lease get dev
+lease: no-recipe: $TMP/co has no lease.toml at this commit; next: lease get pg major=17, or the repo's own tooling
+exit 2
+
+## no such recipe
+$ lease get frob
+lease: no-recipe: $TMP/co/lease.toml has no recipe frob; next: lease ls, or a recipe of that file
+exit 2
+
+## contract
+$ lease get dev
+lease: contract: contract: lease.toml says lease = 2, this lease reads 1; next: upgrade lease
+exit 2
+
+## lease.toml unreadable
+$ lease get dev
+lease: refused: lease.toml: lease.toml: toml: line 3: expected '.' or ']' to end table name, but got '\n' instead
+exit 2
+
+## lease.toml step without run
+$ lease get dev
+lease: refused: lease.toml: recipe dev: step web has no run
+exit 2
+
+## toolchain
+$ lease get dev
+lease: toolchain: no-such-program-anywhere is not on your PATH; next: install it, or fix PATH
+exit 2
+
+## freeze refusals
+$ lease get dev frob=1
+lease: bad params: dev takes no frob
+exit 2
+$ lease get dev --flag
+lease: bad params: dev passes no flags
+exit 2
+$ lease get dir
+lease: bad dir "../x": a name inside the lease folder
+exit 2
+$ lease get tpl
+lease: refused: step web: ${frob} names nothing this recipe declares
+exit 2
+$ lease get prog
+lease: toolchain: ${frob} is not on your PATH; next: install it, or fix PATH
+exit 2
+
+## a fixed port is claimed
+$ lease get dev
+exit 0
+$ lease get dev name=other
+lease: refused: port 21998 is claimed by dev-k0001
+exit 2
+
+## pg refusals
+$ lease get pg
+lease: refused: bad params: pg needs major=
+exit 2
+$ lease get pg major=17 --flag
+lease: refused: bad params: pg passes no flags
+exit 2
+$ lease get pg major=16
+lease: unsatisfiable: pg major=16: this machine's packages give 17; next: lease get pg major=17
+exit 6
+$ lease get pg major=17 extensions=vector,postgis
+lease: unsatisfiable: pg major=17 extensions=postgis,vector: this machine's packages give no major with postgis,vector; next: lease setup pg 17
+exit 6
+$ lease get pg major=17 frob=1
+lease: refused: bad params: pg takes no frob
+exit 2
+
+## no container engine
+$ lease get container image=redis
+lease: unsatisfiable: no container engine on this machine; next: lease setup container
+exit 6
+
+## container refusals
+$ lease get container image=nope
+lease: image nope for linux/arm64: nope: not found
+exit 2
+$ lease get container frob=1
+lease: container takes no frob
+exit 2
+
+## a job fails
+$ lease get dev
+lease: start-failed: dev-k0001: job: up up exited 1; next: lease logs dev-k0001 up
+| npm ERR! missing script: up
+| exit 1
+exit 4
+$ lease run dev -- true
+lease: start-failed: dev-k0002: job: up up exited 1; next: lease logs dev-k0002 up
+| npm ERR! missing script: up
+| exit 1
+exit 125
+
+## a proc is not ready
+$ lease get dev
+lease: start-failed: dev-k0001: not-ready: web web not ready within its bound; next: lease logs dev-k0001 web
+exit 4
+
+## a program is gone
+$ lease get dev
+lease: start-failed: dev-k0001: toolchain: web /bin/sleep is gone since the lease started; next: lease logs dev-k0001 web
+exit 4
+
+## a container has other resources
+$ lease get dev
+lease: dev-k0001: mismatch: web k2345-web has 2 CPUs, 4 asked; next: ask for what the machine resolves
+exit 6
+
+## a restart cannot stop the leftovers
+$ lease get dev
+lease: stop-failed: dev-k0001: web kill k2345/web: 1 processes survive SIGKILL; next: lease rm dev-k0001
+exit 4
+
+## foreign at start
+$ lease get dev
+lease: dev-k0001: foreign: web port 21999 answers from outside dev-k0001; next: lease why 21999
+exit 5
+
+## nothing listens at start
+$ lease get dev
+lease: dev-k0001: foreign: web nothing listens on port 21999; next: rerun the same command, which restarts what stopped serving
+exit 5
+
+## foreign once ready
+$ lease get dev
+exit 0
+$ lease get dev
+lease: foreign: port 21999 answers from outside dev-k0001; next: lease why 21999
+exit 5
+$ lease get dev
+lease: dev-k0001: foreign: web nothing listens on port 21999; next: rerun the same command, which restarts what stopped serving
+exit 5
+
+## conflict
+$ lease get dev
+exit 0
+$ lease get dev flavour=spicy
+lease: conflict: dev-k0001 was made with "dev flavour=plain"; next: lease get <recipe> name=<another name>
+exit 2
+
+## waiting at --max
+$ lease get --max 0.2 dev
+lease: waiting: starting; next: rerun the same command
+exit 3
+$ lease run --max 0.2 dev -- true
+lease: waiting: starting; next: rerun the same command
+exit 3
+
+## waiting for quiet
+$ lease run --quiet --max 0.2 -- true
+lease: waiting: quiet; next: rerun the same command
+exit 3
+
+## stop and rm by another owner, held, deleting
+$ lease get dev
+exit 0
+$ lease stop dev-k0001
+lease: refused: dev-k0001 is owned by test:o1
+exit 2
+$ lease get dev-k0001
+exit 0
+$ lease stop dev
+lease: refused: dev-k0001 is held
+exit 2
+$ lease rm dev
+lease: refused: dev-k0001 is held
+exit 2
+$ lease rm dev-k0001
+lease: refused: dev-k0001 is owned by test:o1
+exit 2
+
+## deleting
+$ lease get dev
+exit 0
+$ lease get dev-k0001
+lease: gone: dev-k0001 is being deleted; next: lease ls
+exit 2
+$ lease exec dev-k0001 -- /bin/echo
+lease: gone: dev-k0001; next: lease ls
+exit 125
+
+## a stop fails
+$ lease get dev
+exit 0
+$ lease stop dev
+lease: stop-failed: dev-k0001: web kill k2345/web: 1 processes survive SIGKILL; next: lease rm dev-k0001
+exit 4
+$ lease ls
+    stop-failed: dev-k0001: web kill k2345/web: 1 processes survive SIGKILL; next: lease rm dev-k0001
+exit 0
+$ lease get dev
+exit 0
+
+## a delete fails
+$ lease get dev
+exit 0
+$ lease rm dev
+lease: stop-failed: dev-k0001: web kill k2345/web: 1 processes survive SIGKILL; next: lease rm dev-k0001
+exit 4
+$ lease ls
+    stop-failed: dev-k0001: web kill k2345/web: 1 processes survive SIGKILL; next: lease rm dev-k0001
+exit 0
+$ lease why dev-k0001
+deleting, stuck: stop-failed: dev-k0001: web kill k2345/web: 1 processes survive SIGKILL; next: lease rm dev-k0001
+exit 0
+
+## a run leaves processes
+$ lease run dev -- true
+WARN=stop-failed: call <call>: kill k2345/web: 1 processes survive SIGKILL; the next lease call retries
+lease: stopped 1 leftover process (node, pid 51234) that the call started; to keep one, use lease get or the client API's spawn
+lease: exit=0 <time> load=<load>
+exit 0
+
+## the checkout moved
+$ lease get dev
+exit 0
+$ lease get dev
+WARN=dev-k0001 runs $TMP/co at a1b2c3d; you are at d4e5f6a
+exit 0
+
+## a need is unsatisfiable
+$ lease get dev
+lease: dev-k0001: mismatch: db unsatisfiable: pg major=16: this machine's packages give 17; next: lease get pg major=17
+exit 6
+
+## a need fails
+$ lease get dev
+lease: start-failed: dev-k0001: need: db dev.db-k0002 failed; next: lease logs dev-k0001 db
+exit 4
+
+## a need's recipe changed or is gone
+$ lease get app
+lease: app-k0001: need: base $TMP/co/lease.toml changed since the lease started; next: lease rm app-k0001, then get it again
+exit 4
+$ lease get app name=app2
+lease: start-failed: app2-k0002: checkout-gone: base $TMP/co/lease.toml is gone since the lease started; next: lease logs app2-k0002 base
+exit 4
+$ lease get dev
+exit 0
+$ lease api need {"name":"db","recipe":"dev"}
+lease: start-failed: $TMP/co/lease.toml is gone since the lease started; next: lease logs dev-k0003
+exit 4
+
+## lease-client/1 on a shed lease
+$ lease get dev
+exit 0
+$ lease stop dev
+exit 0
+$ lease api port {"name":"q"}
+lease: waiting: dev-k0001 is shed; rerun after its next start; next: rerun the same command
+exit 3
+
+## lease-client/1
+$ lease api hello
+lease: refused: not a member
+exit 2
+$ lease api frob
+lease: contract: lease-client/1 has no method frob
+exit 2
+$ lease get dev
+exit 0
+$ lease api frob
+lease: contract: lease-client/1 has no method frob
+exit 2
+$ lease api spawn {}
+lease: refused: spawn needs argv
+exit 2
+$ lease api spawn {"name":"svc","argv":["node"]}
+lease: refused: argv[0] "node" is not absolute
+exit 2
+$ lease api spawn {"name":"svc","argv":["/bin/sleep"],"ready_within":9000}
+lease: refused: ready_within 9000 is over 3600
+exit 2
+$ lease api port {"name":"web"}
+lease: refused: web is a step of dev-k0001
+exit 2
+$ lease api port {"name":"exec-x"}
+lease: refused: bad name "exec-x"
+exit 2
+$ lease api need {}
+lease: refused: need takes {name, kind or recipe, params}
+exit 2
+$ lease api need {"name":"db","kind":"frob"}
+lease: refused: no kind frob
+exit 2
+$ lease api need {"name":"db","kind":"pg","params":{"major":"16"}}
+lease: unsatisfiable: pg major=16: this machine's packages give 17; next: lease get pg major=17
+exit 6
+$ lease api need {"name":"db","kind":"pg","params":{"frob":"1"}}
+lease: start-failed: refused: bad params: pg takes no frob; next: lease logs dev-k0001
+exit 4
+$ lease api need {"name":"db","kind":"container","params":{"image":"redis"}}
+lease: unsatisfiable: no container engine on this machine; next: lease setup container
+exit 6
+$ lease api need {"name":"db","recipe":"frob"}
+lease: start-failed: no-recipe: frob; next: lease logs dev-k0001
+exit 4
+$ lease api need {"name":"db","recipe":"dev","params":{"flavour":1}}
+lease: refused: a recipe need's params are strings
+exit 2
+$ lease api port {"name":"p"}
+exit 0
+$ lease api spawn {"name":"p","argv":["/bin/sleep"]}
+lease: conflict: p is not a proc; next: lease get <recipe> name=<another name>
+exit 2
+$ lease api spawn {"name":"bad","argv":["/bin/sleep"]}
+lease: start-failed: exit: exited before ready; next: lease logs dev-k0001
+exit 4
+$ lease api spawn {"name":"svc","argv":["/bin/sleep"]}
+exit 0
+$ lease api release {"name":"svc"}
+lease: refused: stop-failed: svc kill k2345/web: 1 processes survive SIGKILL
+exit 2
+$ lease stop dev
+lease: stop-failed: dev-k0001: svc kill k2345/web: 1 processes survive SIGKILL; next: lease rm dev-k0001
+exit 4
+
