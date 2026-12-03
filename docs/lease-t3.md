@@ -1,12 +1,12 @@
 # lease-t3, the T3 owner source (unit L7)
 
-`lease-t3` answers `lease-owner/1` (`docs/design.md` §5.3) for T3 Code's owners. It is its own binary (`cmd/lease-t3`), outside the core: `owner/` holds the protocol, its envelope (`Request`, `Response`, `Notification`, and `Incoming`, a line the daemon reads) and method names used on both sides, `t3/` the reader, the hooks and the installer. This note is what the CLI and daemon (L8) and the skill (L9) must hold to.
+`lease-t3` answers `lease-owner/1` (`docs/design.md` §5.3) for T3 Code's owners. It is its own binary (`cmd/lease-t3`), outside the core: `owner/` holds the protocol, its envelope (`Request`, `Response`, `Notification`, and `Incoming`, a line the daemon reads) and method names used on both sides, `t3/` the owner source (the reader and the classifier), `t3/hooks` the Claude Code hooks, and `t3/install` the installer. This note is what the CLI and daemon (L8) and the skill (L9) must hold to.
 
 ## Checks
 
 | Check | Command |
 |---|---|
-| Unit tests: phases from a fixture built from T3's own `CREATE` statements, every altered schema `unknown`, the protocol, the hooks on real processes, the installer on scratch configs | `go test ./owner/ ./t3/ ./cmd/lease-t3/` |
+| Unit tests: phases from a fixture built from T3's own `CREATE` statements, every altered schema `unknown`, the protocol, the hooks on real processes, the installer on scratch configs | `go test ./owner/ ./t3/... ./cmd/lease-t3/` |
 | On a machine with T3: the replay of T3's history, the live projection through the batch path, altered schemas on real rows, batch read time | `go run ./scripts/t3check` (`--db PATH`) |
 | One owner by hand | `lease-t3 phase t3:thread/<id>[/agent/<agent-id>]` |
 
@@ -107,8 +107,8 @@ T3 runs there under `/home/edo/.t3`. From a checkout of this repo at the merged 
 
 1. `go run ./scripts/t3check` (its database defaults to `~/.t3/userdata/statev2.sqlite`; pass `--db` if T3CODE_HOME differs). It must print `PASSED`, and the box's batch times go in its report.
 2. The probe: launch one idle throwaway thread on the box (`t3_thread_launch`, no message), then `go run ./cmd/lease-t3 phase t3:thread/<id>` after each of: launch, `t3_thread_organize settle`, `unsettle`, and a delete from T3's UI. It must read active, ended, active, ended. If the box's T3 is at another projection version, every answer reads unknown and the pin needs a bump here first.
-3. `go test ./owner/ ./t3/ ./cmd/lease-t3/` on the box.
+3. `go test ./owner/ ./t3/... ./cmd/lease-t3/` on the box.
 
 **Delete leg, Mac (30 Nov 2026):** Edo deleted the probe thread `mcp:launch:6953beff…` in T3's UI; `lease-t3 phase` then printed `ended  deleted thread "lease L7 probe thread (throwaway, Mac)"`. The Mac leg reads active, ended, active, ended.
 
-**OVH leg (30 Nov 2026, run by the L4 builder):** `go run ./scripts/t3check` printed `PASSED` on the box's 1.4 GB database (315 threads, 13,279 events): 0 Ended answers for open threads in the replay and in the live projection, and every altered schema answered unknown for 295 of 295 owners. Batch read times on the live database: 1 owner 0.10 ms p50 / 0.33 ms p99; 10 owners 0.34 / 1.35 ms; 50 owners 1.49 / 2.24 ms; 200 owners 2.80 / 4.91 ms; a first batch of 10 on a fresh reader 2.65 ms (load 1.8 of 24). The probe thread `mcp:launch:7050d5bb…` ("lease L7 probe thread (throwaway, OVH)") read `active` (open), `ended` (settled) after `t3_thread_organize settle`, then `active` after `unsettle`. `go test ./owner/ ./t3/ ./cmd/lease-t3/` passed. T3's tools cannot delete a thread, so the delete leg waits for Edo to delete the probe in T3's UI.
+**OVH leg (30 Nov 2026, run by the L4 builder):** `go run ./scripts/t3check` printed `PASSED` on the box's 1.4 GB database (315 threads, 13,279 events): 0 Ended answers for open threads in the replay and in the live projection, and every altered schema answered unknown for 295 of 295 owners. Batch read times on the live database: 1 owner 0.10 ms p50 / 0.33 ms p99; 10 owners 0.34 / 1.35 ms; 50 owners 1.49 / 2.24 ms; 200 owners 2.80 / 4.91 ms; a first batch of 10 on a fresh reader 2.65 ms (load 1.8 of 24). The probe thread `mcp:launch:7050d5bb…` ("lease L7 probe thread (throwaway, OVH)") read `active` (open), `ended` (settled) after `t3_thread_organize settle`, then `active` after `unsettle`. `go test ./owner/ ./t3/... ./cmd/lease-t3/` passed. T3's tools cannot delete a thread, so the delete leg waits for Edo to delete the probe in T3's UI.

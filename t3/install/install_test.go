@@ -1,4 +1,4 @@
-package t3
+package install
 
 import (
 	"os"

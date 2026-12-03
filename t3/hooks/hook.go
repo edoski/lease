@@ -1,8 +1,13 @@
-package t3
+// Package hooks is lease-t3's Claude Code hooks: stamp gives a Bash call
+// its owner, and kill-guard refuses a kill that would hit another owner's
+// lease processes (docs/lease-t3.md).
+package hooks
 
 import (
 	"encoding/json"
 	"regexp"
+
+	"github.com/edoski/lease/t3"
 )
 
 // HookInput is the part of a Claude Code PreToolUse hook's input the hooks
@@ -52,8 +57,8 @@ func Stamp(in HookInput, thread string) HookOutput {
 	if !ok || in.AgentID == "" || !mentionsLease.MatchString(cmd) {
 		return HookOutput{}
 	}
-	o := Owner{Thread: thread, Agent: in.AgentID}
-	if _, err := ParseOwner(o.String()); err != nil {
+	o := t3.Owner{Thread: thread, Agent: in.AgentID}
+	if _, err := t3.ParseOwner(o.String()); err != nil {
 		return HookOutput{}
 	}
 	updated := make(map[string]any, len(in.ToolInput))

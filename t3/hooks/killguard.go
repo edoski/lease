@@ -1,4 +1,4 @@
-package t3
+package hooks
 
 import (
 	"fmt"
@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/t3"
 	"github.com/edoski/lease/wire"
 )
 
@@ -55,8 +56,8 @@ func sameOwner(caller, target string) bool {
 	if caller == target {
 		return true
 	}
-	a, err1 := ParseOwner(caller)
-	b, err2 := ParseOwner(target)
+	a, err1 := t3.ParseOwner(caller)
+	b, err2 := t3.ParseOwner(target)
 	return err1 == nil && err2 == nil && a.Thread == b.Thread
 }
 

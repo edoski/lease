@@ -1,4 +1,6 @@
-package t3
+// Package install adds lease-t3's two lines to machine config
+// (docs/lease-t3.md).
+package install
 
 import "github.com/edoski/lease/config"
 

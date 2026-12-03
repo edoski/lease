@@ -27,6 +27,8 @@ import (
 
 	"github.com/edoski/lease/owner"
 	"github.com/edoski/lease/t3"
+	"github.com/edoski/lease/t3/hooks"
+	"github.com/edoski/lease/t3/install"
 )
 
 func main() {
@@ -75,7 +77,7 @@ func main() {
 		if *config == "" {
 			usage()
 		}
-		changed, err := t3.Install(*config)
+		changed, err := install.Install(*config)
 		check(err)
 		if changed {
 			fmt.Println("lease-t3: added the owner entry and drop_env to", *config)
@@ -113,21 +115,21 @@ func hook(args []string) {
 	if err != nil {
 		return
 	}
-	var in t3.HookInput
+	var in hooks.HookInput
 	if json.Unmarshal(b, &in) != nil {
 		return
 	}
 	thread := os.Getenv("T3CODE_THREAD_ID")
-	var out t3.HookOutput
+	var out hooks.HookOutput
 	switch name {
 	case "stamp":
-		out = t3.Stamp(in, thread)
+		out = hooks.Stamp(in, thread)
 	case "kill-guard":
 		caller := os.Getenv("LEASE_OWNER")
 		if thread != "" {
 			caller = t3.Owner{Thread: thread, Agent: in.AgentID}.String()
 		}
-		out = t3.KillGuard(in, caller, run)
+		out = hooks.KillGuard(in, caller, run)
 	}
 	os.Stdout.Write(out.JSON())
 }
