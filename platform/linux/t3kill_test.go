@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/internal/check"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/platform/conformance"
 )
@@ -100,12 +101,10 @@ func systemctl(args ...string) error {
 // spawnedPid is the pid a t3Spawner wrote.
 func spawnedPid(t *testing.T, path string) int {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if b, err := os.ReadFile(path); err == nil && strings.HasSuffix(string(b), "\n") {
-			pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-			return pid
-		}
+	s, err := check.WaitFile(path, 10*time.Second)
+	if err != nil {
+		t.Fatalf("%v: the spawner in T3's unit failed", err)
 	}
-	t.Fatalf("%s never written: the spawner in T3's unit failed", path)
-	return 0
+	pid, _ := strconv.Atoi(s)
+	return pid
 }

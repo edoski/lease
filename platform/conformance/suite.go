@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/internal/check"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/world"
 )
@@ -128,13 +129,11 @@ func (s *suite) outside(t *testing.T, exe string, env []string, args ...string) 
 
 func waitFile(t *testing.T, path string) string {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
-		if b, err := os.ReadFile(path); err == nil && bytes.HasSuffix(b, []byte("\n")) {
-			return strings.TrimSpace(string(b))
-		}
+	s, err := check.WaitFile(path, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("%s never written", path)
-	return ""
+	return s
 }
 
 func waitPid(t *testing.T, path string) int {

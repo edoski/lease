@@ -12,8 +12,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/internal/check"
 	"github.com/edoski/lease/platform"
 )
 
@@ -272,7 +271,7 @@ func TestLaunchd(t *testing.T) {
 		total += 40
 		okAll += ok
 		t.Logf("bench run %d: %d/40 ok, %d activations, p50 %.2f ms, p90 %.2f ms, max %.2f ms, over 100 ms: %d",
-			run, ok, len(daemons), pct(ms, .5), pct(ms, .9), pct(ms, 1), count(ms, 100))
+			run, ok, len(daemons), check.Quantile(ms, .5), check.Quantile(ms, .9), check.Quantile(ms, 1), count(ms, 100))
 	}
 	t.Logf("bench: %d/%d calls ok", okAll, total)
 
@@ -373,12 +372,6 @@ func waitGone(t *testing.T, pid int) {
 		}
 	}
 	t.Fatalf("pid %d did not exit", pid)
-}
-
-func pct(ms []float64, q float64) float64 {
-	s := slices.Clone(ms)
-	sort.Float64s(s)
-	return s[int(q*float64(len(s)-1))]
 }
 
 func count(ms []float64, over float64) int {

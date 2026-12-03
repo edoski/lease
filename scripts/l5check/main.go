@@ -45,6 +45,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/internal/check"
 	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/kinds/pg"
 )
@@ -645,10 +646,10 @@ func spread(ds []time.Duration) string {
 	if len(ds) == 0 {
 		return "-"
 	}
-	s := slices.Clone(ds)
-	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
-	ms := func(d time.Duration) string { return strconv.FormatFloat(float64(d.Microseconds())/1000, 'f', 1, 64) }
-	return fmt.Sprintf("%s ms (%s-%s)", ms(s[len(s)/2]), ms(s[0]), ms(s[len(s)-1]))
+	ms := func(q float64) string {
+		return strconv.FormatFloat(float64(check.Quantile(ds, q).Microseconds())/1000, 'f', 1, 64)
+	}
+	return fmt.Sprintf("%s ms (%s-%s)", ms(.5), ms(0), ms(1))
 }
 
 // du is the bytes the folder's files hold.

@@ -34,6 +34,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/edoski/lease/internal/check"
 )
 
 type site struct {
@@ -57,14 +59,14 @@ func main() {
 	only := flag.String("only", "", "check only this invariant's guards, e.g. I5")
 	flag.Parse()
 	root, err := os.Getwd()
-	check(err)
+	check.Must(err)
 	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		fail("run from the module root")
+		check.Fatal("run from the module root")
 	}
 	sites, err := findSites(root)
-	check(err)
+	check.Must(err)
 	dirs, err := needed(root)
-	check(err)
+	check.Must(err)
 
 	missing := false
 	for n := 1; n <= 19; n++ {
@@ -182,17 +184,17 @@ func needed(root string) ([]string, error) {
 // what checks it; inv is the invariant of the first violation, "" if none.
 func remove(root string, dirs []string, s site, seeds string) (res, inv string) {
 	tmp, err := os.MkdirTemp("", "lease-guard-")
-	check(err)
+	check.Must(err)
 	defer os.RemoveAll(tmp)
 	for _, p := range append([]string{"go.mod", "go.sum"}, dirs...) {
-		check(copyTree(filepath.Join(root, p), filepath.Join(tmp, p)))
+		check.Must(copyTree(filepath.Join(root, p), filepath.Join(tmp, p)))
 	}
 	path := filepath.Join(tmp, s.file)
 	b, err := os.ReadFile(path)
-	check(err)
+	check.Must(err)
 	lines := strings.Split(string(b), "\n")
 	lines[s.line-1] = neutralise(lines[s.line-1])
-	check(os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644))
+	check.Must(os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644))
 
 	daemon := tagged[strings.Split(filepath.ToSlash(s.file), "/")[0]] == "daemon"
 	cmd := exec.Command("go", "test", "./dst/", "-count=1", "-failfast", "-timeout", "20m", "-run", "TestSeeds")
@@ -210,7 +212,7 @@ func remove(root string, dirs []string, s site, seeds string) (res, inv string) 
 	}
 	text := string(out)
 	if strings.Contains(text, "[build failed]") || strings.Contains(text, "setup failed") {
-		fail("%s:%d: the removal does not build:\n%s", s.file, s.line, text)
+		check.Fatal("%s:%d: the removal does not build:\n%s", s.file, s.line, text)
 	}
 	if m := failRe.FindStringSubmatch(text); m != nil && !daemon {
 		return fmt.Sprintf("seed %s fails %s: %s", m[1], m[2], m[3]), m[2]
@@ -250,15 +252,4 @@ func copyTree(src, dst string) error {
 		}
 		return os.WriteFile(target, b, 0o644)
 	})
-}
-
-func check(err error) {
-	if err != nil {
-		fail("%v", err)
-	}
-}
-
-func fail(format string, a ...any) {
-	fmt.Fprintf(os.Stderr, "guards: "+format+"\n", a...)
-	os.Exit(2)
 }

@@ -48,6 +48,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/internal/check"
 )
 
 var (
@@ -416,7 +417,7 @@ func legDropEnv(t *h) error {
 	id := kv(out, "LEASE")
 	key := id[strings.LastIndexByte(id, '-')+1:]
 	envFile := filepath.Join(t.root, key, "data", "env")
-	step, err := waitFile(envFile, 10*time.Second)
+	step, err := check.WaitFile(envFile, 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -429,7 +430,7 @@ func legDropEnv(t *h) error {
 	if err != nil {
 		return fmt.Errorf("client spawn: %v: %s", err, api)
 	}
-	sp, err := waitFile(spawned, 10*time.Second)
+	sp, err := check.WaitFile(spawned, 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -448,15 +449,6 @@ func legDropEnv(t *h) error {
 	}
 	fmt.Println("  T3CODE_THREAD_ID and L8C_DROP absent from a step's, an exec's and a client spawn's environment")
 	return nil
-}
-
-func waitFile(path string, d time.Duration) (string, error) {
-	for deadline := time.Now().Add(d); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		if b, err := os.ReadFile(path); err == nil && len(b) > 0 && bytes.HasSuffix(b, []byte("\n")) {
-			return string(b), nil
-		}
-	}
-	return "", fmt.Errorf("%s never written", path)
 }
 
 func legShedPort(t *h) error {
@@ -958,7 +950,7 @@ func legBench(t *h) error {
 	}
 	over := false
 	for r := 1; r <= *benchRuns; r++ {
-		load0 := loadavg()
+		load0 := check.LoadAvg()
 		var ds []time.Duration
 		for i := 0; i < *benchN; i++ {
 			cmd := exec.Command(t.bin, "get", target)
@@ -971,14 +963,13 @@ func legBench(t *h) error {
 			}
 			ds = append(ds, d)
 		}
-		slices.Sort(ds)
-		p := func(q float64) time.Duration { return ds[min(len(ds)-1, int(q*float64(len(ds))))] }
+		p := func(q float64) time.Duration { return check.Quantile(ds, q) }
 		v := "ok"
 		if p(0.5) > 10*time.Millisecond || p(0.99) > 20*time.Millisecond {
 			v, over = "OVER", true
 		}
 		fmt.Printf("  %s run %d: n=%d p50=%.2fms p99=%.2fms max=%.2fms load %s→%s/%d %s\n", target, r, *benchN,
-			ms(p(0.5)), ms(p(0.99)), ms(ds[len(ds)-1]), load0, loadavg(), runtime.NumCPU(), v)
+			ms(p(0.5)), ms(p(0.99)), ms(p(1)), load0, check.LoadAvg(), runtime.NumCPU(), v)
 	}
 	if over && *benchGate {
 		return errors.New("over the ready get's bound")
@@ -987,21 +978,6 @@ func legBench(t *h) error {
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
-
-func loadavg() string {
-	out, err := exec.Command("uptime").Output()
-	if err != nil {
-		return "?"
-	}
-	s := string(out)
-	if i := strings.Index(s, "load average"); i >= 0 {
-		f := strings.Fields(strings.NewReplacer(",", " ", ":", " ").Replace(s[i:]))
-		if len(f) >= 3 {
-			return f[2]
-		}
-	}
-	return "?"
-}
 
 // ---------- eve and gtm ----------
 
