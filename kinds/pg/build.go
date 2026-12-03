@@ -198,21 +198,19 @@ func (b *builder) bin(name string) string { return filepath.Join(string(b.sp.Bin
 // run starts one program in the step's unit and waits for it to exit 0.
 func (b *builder) run(ctx context.Context, exe string, argv, env []string, dir string) error {
 	fmt.Fprintf(b.log, "$ %s\n", strings.Join(argv, " "))
-	h, err := b.p.Spawn(b.k, b.step, platform.SpawnSpec{
+	x, err := platform.RunToExit(ctx, b.p, b.k, b.step, platform.SpawnSpec{
 		Exe: core.AbsPath(exe), Argv: argv, Env: env, Dir: core.AbsPath(dir), Stdio: [3]*os.File{nil, b.log, b.log},
-	})
-	if err != nil {
-		return err
-	}
-	select {
-	case x := <-b.p.Watch(h):
-		if x.Code != 0 || x.Signal != "" {
-			return fmt.Errorf("%s exited %d%s", filepath.Base(argv[0]), x.Code, sig(x.Signal))
-		}
-		return nil
-	case <-ctx.Done():
+	}, platform.LeaveUnit) // build's failure stops the unit by INT
+	var over *platform.Overran
+	switch {
+	case errors.As(err, &over):
 		return context.Cause(ctx)
+	case err != nil:
+		return err
+	case x.Code != 0 || x.Signal != "":
+		return fmt.Errorf("%s exited %d%s", filepath.Base(argv[0]), x.Code, sig(x.Signal))
 	}
+	return nil
 }
 
 // psql runs a script on db over the socket, stopping at its first error.

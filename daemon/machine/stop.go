@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/platform"
 )
 
 // stopProcs stops a proc or job step's processes: its hook first when
@@ -36,12 +37,12 @@ func (m *Machine) hook(k core.Key, step string, h core.Hook, vars []core.EnvVar,
 	ctx, cancel := context.WithTimeout(context.Background(), within) // the hook's bound
 	defer cancel()
 	_, err := m.runToExit(ctx, k, step+".stop", launch{exe: core.AbsPath(h.Argv[0]), argv: h.Argv, env: vars, cwd: cwd})
-	var over *overran
+	var over *platform.Overran
 	var kerr error
 	switch {
 	case errors.As(err, &over):
 		m.logf("hook %s/%s overran %s", k, step, within)
-		kerr = over.kill
+		kerr = over.Kill
 	case err != nil:
 		m.logf("hook %s/%s: %v", k, step, err)
 		return nil // a hook that cannot start leaves nothing; the stop goes on

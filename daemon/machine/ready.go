@@ -43,26 +43,22 @@ func (m *Machine) ready(ctx context.Context, k core.Key, step string, pr core.Pr
 }
 
 // cmdProbe runs the probe's command in the step's unit: ready when it
-// exits 0.
+// exits 0. Its overrun is the start's, so it leaves the unit to the
+// start's failure (platform.LeaveUnit).
 func (m *Machine) cmdProbe(k core.Key, step string, pr core.ProbeCmd, vars []core.EnvVar) probe.Try {
 	argv := words(pr.Argv)
 	return func(ctx context.Context) error {
 		if len(argv) == 0 {
 			return errors.New("no command")
 		}
-		h, err := m.p.Spawn(k, step, platform.SpawnSpec{Exe: core.AbsPath(argv[0]), Argv: argv, Env: env(vars), Dir: core.AbsPath(m.leaseDir(k))})
+		x, err := platform.RunToExit(ctx, m.p, k, step, platform.SpawnSpec{Exe: core.AbsPath(argv[0]), Argv: argv, Env: env(vars), Dir: core.AbsPath(m.leaseDir(k))}, platform.LeaveUnit)
 		if err != nil {
 			return err
 		}
-		select {
-		case x := <-m.p.Watch(h):
-			if x.Code != 0 {
-				return fmt.Errorf("exited %d", x.Code)
-			}
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
+		if x.Code != 0 {
+			return fmt.Errorf("exited %d", x.Code)
 		}
+		return nil
 	}
 }
 

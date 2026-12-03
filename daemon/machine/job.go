@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/platform"
 )
 
 // jobStep is a job: run to its exit, its output read; a launcher's leaves
@@ -73,10 +74,10 @@ func (s jobStep) run(ctx context.Context, e core.StartStep, cwd string) (map[str
 		stdout = f
 	}
 	x, err := m.runToExit(ctx, e.Key, st.Name, launch{exe: st.Exe, argv: st.Argv, env: e.Env, cwd: cwd, stdout: stdout})
-	var over *overran
+	var over *platform.Overran
 	if errors.As(err, &over) {
 		c := core.Cause{Kind: core.KindNotReady, Line: fmt.Sprintf("job %s not done within %ds", st.Name, e.Within)}
-		return nil, &causeErr{killedAfter(c, over.kill)}
+		return nil, &causeErr{killedAfter(c, over.Kill)}
 	}
 	if err != nil {
 		return nil, err
