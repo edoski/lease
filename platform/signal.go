@@ -2,6 +2,7 @@ package platform
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,4 +35,24 @@ func SignalName(s syscall.Signal) core.Signal {
 		return core.Signal(strings.TrimPrefix(n, "SIG"))
 	}
 	return core.Signal(strconv.Itoa(int(s)))
+}
+
+// ExitOf is what a spawned process's Wait tells Watch, on both backends: its
+// exit code, or 128 + the signal that killed it (the shell's rule, which
+// agents read in "exited N"), with the signal's name. A failed Wait is -1:
+// an exit nobody could read, never a success.
+func ExitOf(st *os.ProcessState, err error) core.ExitInfo {
+	if err != nil || st == nil {
+		return core.ExitInfo{Code: -1}
+	}
+	ws, ok := st.Sys().(syscall.WaitStatus)
+	switch {
+	case !ok:
+		return core.ExitInfo{Code: -1}
+	case ws.Signaled():
+		return core.ExitInfo{Code: 128 + int(ws.Signal()), Signal: SignalName(ws.Signal())}
+	case ws.Exited():
+		return core.ExitInfo{Code: ws.ExitStatus()}
+	}
+	return core.ExitInfo{Code: -1}
 }

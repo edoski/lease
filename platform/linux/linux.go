@@ -245,20 +245,12 @@ func (p *Linux) awaitScope(pid int, scope string) error {
 func (p *Linux) reap(proc *os.Process, box *exitBox, k core.Key, scope string) {
 	scopeDir, sliceDir := p.sliceDir(k)+"/"+scope, p.sliceDir(k)
 	scopeOOM, sliceOOM := oomKills(scopeDir), oomKills(sliceDir)
-	ps, _ := proc.Wait()
-	if ps != nil {
-		ws := ps.Sys().(syscall.WaitStatus)
-		box.info.Code = ws.ExitStatus()
-		if ws.Signaled() {
-			box.info.Code = 128 + int(ws.Signal())
-			box.info.Signal = platform.SignalName(ws.Signal())
-			if ws.Signal() == syscall.SIGKILL {
-				if _, err := os.Stat(scopeDir); err == nil {
-					box.info.OOM = oomKills(scopeDir) > scopeOOM
-				} else { // the scope is gone: only the slice still counts
-					box.info.OOM = oomKills(sliceDir) > sliceOOM
-				}
-			}
+	box.info = platform.ExitOf(proc.Wait())
+	if box.info.Signal == core.SigKILL {
+		if _, err := os.Stat(scopeDir); err == nil {
+			box.info.OOM = oomKills(scopeDir) > scopeOOM
+		} else { // the scope is gone: only the slice still counts
+			box.info.OOM = oomKills(sliceDir) > sliceOOM
 		}
 	}
 	p.mu.Lock()

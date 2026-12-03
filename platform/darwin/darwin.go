@@ -139,19 +139,7 @@ func (d *Darwin) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.Proc
 }
 
 func (d *Darwin) reap(pr *os.Process, c *child) {
-	st, err := pr.Wait()
-	info := core.ExitInfo{Code: -1}
-	if err == nil {
-		if ws, ok := st.Sys().(syscall.WaitStatus); ok {
-			switch {
-			case ws.Exited():
-				info.Code = ws.ExitStatus()
-			case ws.Signaled(): // the shell's rule, as on Linux
-				info.Code = 128 + int(ws.Signal())
-				info.Signal = platform.SignalName(ws.Signal())
-			}
-		}
-	}
+	info := platform.ExitOf(pr.Wait())
 	d.mu.Lock()
 	c.info = info
 	delete(d.kids, c.h.Pid)
