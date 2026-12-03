@@ -324,6 +324,9 @@ func (o *oracle) restarted(leases []core.Lease, obs core.Observed, effs []core.E
 		if x := o.s.st.Leases[l.ID]; !alive || x != nil && o.wantOf(x) < core.GradeRun {
 			continue // a process died, or its owner or holder ended while the daemon was down
 		}
+		if x := o.s.st.Leases[l.ID]; x != nil && strings.HasPrefix(kindOf(x.State), "shed") {
+			o.s.violate("I4", "%s shed at the restart while wanted: owner %s %v", l.ID, x.Owner, o.s.st.Answers[x.Owner])
+		}
 		if x := o.s.st.Leases[l.ID]; x == nil || kindOf(x.State) != "ready" {
 			o.s.violate("I13", "%s was ready with every process alive, and the restart left it %v", l.ID, x)
 		}
