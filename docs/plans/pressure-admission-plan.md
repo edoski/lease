@@ -262,3 +262,9 @@ Order logic: P0 removes the CPU gate before anything else builds on it. P1 to P3
 ## Scheduling the Mac experiment (Edo, 3 Dec)
 
 Run it late at night, and only once the Academy thread has no running and no planned work: every builder finished and nothing queued in its plan. Check that thread before starting, not just the load.
+
+## Edo's calls (3 Dec)
+
+- **OOM priority on Linux: yes.** Processes `lease` starts get a higher `oom_score_adj` than the agents (T3 gives `claude` 800), so the kernel kills a test or build before an agent. This is a small unit of its own after #14, with a check on the OVH box that a leased process reads the raised score.
+- **More swap on OVH: only if the experiment shows pausing alone cannot stop the OOM kills.**
+- **Killing runaways: no.** Pause only; revisit if the experiment shows runaways matter.
