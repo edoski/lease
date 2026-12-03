@@ -15,15 +15,15 @@ jobs:
         with:
           go-version-file: go.mod
       - name: gofmt
-        run: test -z "$(gofmt -l core dst journal world scripts owner t3 cmd platform kinds config wire daemon probe)"
+        run: test -z "$(gofmt -l $(git ls-files '*.go'))"
       - name: vet
-        run: go vet ./core/... ./dst/... ./journal/... ./world/... ./scripts/... ./owner/... ./t3/... ./cmd/... ./platform/... ./kinds/... ./config/... ./wire/... ./daemon/... ./probe/...
+        run: go vet ./...
       - name: go-sumtype (every sealed interface's switches exhaustive)
-        run: go tool go-sumtype ./core/ ./dst/ ./journal/ ./world/ ./kinds/container/... ./daemon/
+        run: go tool go-sumtype ./...
       - name: core, journal and executor tests, and 10,000 simulation seeds over the real executor
         run: go test ./core/... ./journal/... ./world/... ./dst/... -count=1 -timeout 30m -v
-      - name: lease-t3 (owner protocol, T3 reader, hooks, installer), the CLI and the daemon's units
-        run: go test ./owner/... ./t3/... ./cmd/... ./config/... ./wire/... ./daemon/... ./probe/... -count=1 -v
+      - name: lease-t3 (owner protocol, T3 reader, hooks, installer), the CLI, the daemon's units and the shadow judge
+        run: go test ./owner/... ./t3/... ./cmd/... ./config/... ./wire/... ./daemon/... ./probe/... ./scripts/shadowcheck -count=1 -v
       - name: pg kind (params, keys, refusals, template store)
         run: go test ./kinds/pg/... -count=1 -v
       - name: the container kind, and the driver suite on the runner's own Docker (the Apple leg runs on the Mac, docs/container.md)

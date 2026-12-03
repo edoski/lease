@@ -244,7 +244,8 @@ func (h *harness) Run(j world.Job, done func(core.Input)) {
 		}()
 	case core.CheckListeners:
 		go func() { finish(h.check(e)) }()
-	default:
+	case core.Lower, core.StartAdded, core.StopAdded, core.StartExec, core.StopCall,
+		core.JournalLease, core.JournalCall, core.Tombstone, core.AskOwners, core.Reply:
 		panic(fmt.Sprintf("l5check: a pg lease issued %T", e))
 	}
 }
