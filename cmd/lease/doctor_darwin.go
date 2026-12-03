@@ -110,7 +110,7 @@ func cwds() map[int]string {
 // foreignContainers lists Apple containers without lease's mark. A running
 // system is asked; a stopped one is not started: its containers are read
 // from its data folder.
-func foreignContainers() []finding {
+func foreignContainers(leases map[core.LeaseID]bool) []finding {
 	if _, err := lookExe("container"); err != nil {
 		return []finding{ok("apple containers: no engine")}
 	}
@@ -139,7 +139,7 @@ func foreignContainers() []finding {
 		for i, a := range api {
 			objs[i] = listed{name: a.Configuration.ID, state: a.Status.State, labels: a.Configuration.Labels, labelsRead: true}
 		}
-		return unmarked("apple", "container rm", objs)
+		return unmarked("apple", "container rm -f", objs, leases)
 	}
 	ents, _ := os.ReadDir(filepath.Join(appRoot(), "containers"))
 	var objs []listed
@@ -151,7 +151,7 @@ func foreignContainers() []finding {
 		o.labels, o.labelsRead = labelsOnDisk(filepath.Join(appRoot(), "containers", e.Name()))
 		objs = append(objs, o)
 	}
-	return unmarked("apple", "container system start && container rm", objs)
+	return unmarked("apple", "container system start && container rm -f", objs, leases)
 }
 
 // labelsOnDisk looks for a container's labels in the JSON files of its

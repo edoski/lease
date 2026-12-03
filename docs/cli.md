@@ -27,6 +27,8 @@ lease doctor
 
 `lease setup` installs the LaunchAgent `dev.lease` (Mac) or `lease.socket` and `lease.service` (Linux) with P5's settings, writes the machine config if it is missing, and, when `lease-t3` sits beside the binary, runs `lease-t3 install --config` and adds it to `[owner] sources`. `LEASE_ROOT` and `--label` make a test install beside the real one.
 
+`lease doctor --strays` lists a container as a stray when it has no `lease.mark` label, or when its mark names a lease the daemon no longer holds (edoski/lease#13), each with `next: container rm -f <name>` (`docker rm -f` on Linux).
+
 ## Measured
 
 On this Mac (macOS 27.0, 12 cores, Homebrew 17.11, eve at `origin/dev` 9d1a564, gtm at `origin/main` b8d299e), `l8check` at the PR head:

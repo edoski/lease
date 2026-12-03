@@ -119,7 +119,14 @@ func doctor(args []string) int {
 			report(procStrays(root, procs, cwds, rep.Members)...)
 		}
 		report(colimaProfiles()...)
-		report(foreignContainers()...)
+		var leases map[core.LeaseID]bool // nil: the daemon did not answer
+		if derr == nil {
+			leases = map[core.LeaseID]bool{}
+			for _, id := range rep.IDs {
+				leases[id] = true
+			}
+		}
+		report(foreignContainers(leases)...)
 		report(launchdStrays(root, labelOr(label))...)
 	}
 	for _, f := range out {
@@ -537,16 +544,28 @@ func colimaProfiles() []finding {
 }
 
 // unmarked turns a container listing into findings: one per container
-// without lease's mark label.
-func unmarked(engine, rm string, objs []listed) []finding {
+// without lease's mark label, and one per container whose mark names a
+// lease the daemon no longer holds, which nothing would ever remove
+// (edoski/lease#13). leases is nil when the daemon did not answer.
+func unmarked(engine, rm string, objs []listed, leases map[core.LeaseID]bool) []finding {
 	var out []finding
 	for _, o := range objs {
-		if o.labelsRead && o.labels[container.LabelMark] != "" {
-			continue
-		}
 		problem := "no " + container.LabelMark + " label"
-		if !o.labelsRead {
+		switch {
+		case !o.labelsRead:
 			problem = "its labels could not be read while the engine is stopped"
+		case o.labels[container.LabelMark] != "":
+			m, ok := container.ParseMark(o.labels[container.LabelMark])
+			switch {
+			case !ok:
+				problem = "its " + container.LabelMark + " label " + o.labels[container.LabelMark] + " names no lease"
+			case leases == nil:
+				problem = "its lease " + string(m.ID) + " not checked without the daemon"
+			case leases[m.ID]:
+				continue
+			default:
+				problem = "its lease " + string(m.ID) + " is gone"
+			}
 		}
 		out = append(out, fix(engine+" container "+o.name, problem+" ("+o.state+")", rm+" "+o.name))
 	}

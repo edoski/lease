@@ -15,10 +15,11 @@ import (
 // DoctorReport is the daemon's part of lease doctor: what its state knows.
 // The CLI scans the machine and asks which of the pids it found are members.
 type DoctorReport struct {
-	Pid    int           `json:"pid"`
-	Leases int           `json:"leases"`
-	Strays []core.Key    `json:"strays"` // lease folders with neither a lease nor a plan.json
-	SysV   []core.SysVID `json:"sysv"`   // every id a lease's runs recorded
+	Pid    int            `json:"pid"`
+	Leases int            `json:"leases"`
+	IDs    []core.LeaseID `json:"ids"`    // every lease the state holds, deleting ones included
+	Strays []core.Key     `json:"strays"` // lease folders with neither a lease nor a plan.json
+	SysV   []core.SysVID  `json:"sysv"`   // every id a lease's runs recorded
 	// Members names the mark of each asked pid that is a member.
 	Members map[int]string `json:"members"`
 }
@@ -40,6 +41,7 @@ func (d *Daemon) doctor(c *wire.Conn, r *wire.Request) {
 	keys := map[core.Key]bool{}
 	for _, l := range st.Leases {
 		keys[l.Key] = true
+		rep.IDs = append(rep.IDs, l.ID)
 		for _, run := range l.Runs {
 			rep.SysV = append(rep.SysV, sysvOf(run)...)
 		}
