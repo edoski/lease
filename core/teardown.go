@@ -386,23 +386,35 @@ func (r *red) deleteNext(l *Lease, k int) {
 	r.emit(l, RemoveLease{ID: l.ID, Key: l.Key})
 }
 
-// deleteFailed: step j's delete, or the folder's removal (-1), left
-// something. The lease stays committed at that step, and nothing after it
-// runs, so the folder, its plan.json and the port claims stay for the retry.
+// deleteFailed: step j's delete left something. The lease stays committed
+// at that step, and nothing after it runs, so the folder, its plan.json and
+// the port claims stay for the retry.
 func (r *red) deleteFailed(l *Lease, j int, c Cause) {
-	if st, ok := l.State.(Deleting); ok && st.Next == j {
+	if st, ok := l.State.(Deleting); ok && st.Next == j && j >= 0 {
 		r.set(l, Deleting{Next: j, Stuck: &c})
 	}
 }
 
 func (r *red) deleted(l *Lease, j int) {
 	st, ok := l.State.(Deleting)
-	if !ok || st.Next != j {
+	if !ok || st.Next != j || j < 0 {
 		return
 	}
-	if j >= 0 {
-		l.Runs[j] = NotYet{}
-		r.deleteNext(l, j-1)
+	l.Runs[j] = NotYet{}
+	r.deleteNext(l, j-1)
+}
+
+// removeFailed: the folder's removal left something; it stays, with its
+// plan.json and the port claims, for the retry.
+func (r *red) removeFailed(l *Lease, c Cause) {
+	if st, ok := l.State.(Deleting); ok && st.Next == -1 {
+		r.set(l, Deleting{Next: -1, Stuck: &c})
+	}
+}
+
+// leaseRemoved: the lease's last effect is done; it is gone.
+func (r *red) leaseRemoved(l *Lease) {
+	if st, ok := l.State.(Deleting); !ok || st.Next != -1 {
 		return
 	}
 	s := r.s

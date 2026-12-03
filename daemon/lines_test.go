@@ -431,7 +431,7 @@ func (h *lines) works(e core.Effect) core.Input {
 	case core.DeleteStep:
 		return core.Deleted{ID: e.ID, Index: e.Index}
 	case core.RemoveLease:
-		return core.Deleted{ID: e.ID, Index: -1}
+		return core.Removed{ID: e.ID}
 	case core.Lower:
 		return h.d.plan.Lower(e)
 	case core.CheckListeners:

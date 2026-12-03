@@ -43,7 +43,7 @@ func pgNeed(params string) Need {
 func lowerPG(n *int) func(Lower) Lowered {
 	return func(e Lower) Lowered {
 		*n++
-		return Lowered{ID: e.ID, Index: e.Index, Added: e.Added, Req: e.Req, Ident: "pg " + string(e.Need.Of.(NeedKind).Params), Plan: pgPlan(), Key: "kpg01"}
+		return Lowered{ID: e.ID, For: e.For, Ident: "pg " + string(e.Need.Of.(NeedKind).Params), Plan: pgPlan(), Key: "kpg01"}
 	}
 }
 
@@ -115,7 +115,7 @@ func TestClientNeedLoweringErrors(t *testing.T) {
 	for _, kind := range []Class{ClassUnsatisfiable, ClassStartFailed} {
 		s, l := readyLauncher(t, true)
 		fail := func(e Lower) Lowered {
-			return Lowered{ID: e.ID, Index: e.Index, Added: e.Added, Req: e.Req, Err: Refuse(kind, "pg major 18 is not installed")}
+			return Lowered{ID: e.ID, For: e.For, Err: Refuse(kind, "pg major 18 is not installed")}
 		}
 		rep := replyTo(driveLowering(t, s, need(l, 2, pgNeed(`{"major":"18"}`)), fail), 2)
 		if rep == nil || rep.Refusal == nil || rep.Refusal.Class != kind || rep.Refusal.Lease != l.ID {
@@ -226,7 +226,7 @@ func TestUnsatisfiableNeedStepAnswersUnsatisfiable(t *testing.T) {
 	plan := FrozenPlan{Root: "/l", PATH: "/usr/bin", Steps: []Step{Dir{Name: "scratch", Class: Scratch}, pgNeed(`{"major":"18"}`)}}
 	s := NewState()
 	mismatch := func(e Lower) Lowered {
-		return Lowered{ID: e.ID, Index: e.Index, Err: &Refusal{Class: ClassUnsatisfiable, Cause: "pg major=18: this machine's packages give 17", Next: "lease get pg major=17"}}
+		return Lowered{ID: e.ID, For: e.For, Err: &Refusal{Class: ClassUnsatisfiable, Cause: "pg major=18: this machine's packages give 17", Next: "lease get pg major=17"}}
 	}
 	rep := replyTo(driveLowering(t, s, Get{Req: 1, Owner: testOwner, Caller: testOwner, Name: "app", Ident: "app", Plan: plan, Key: "k2345"}, mismatch), 1)
 	want := "unsatisfiable: app-k2345: db pg major=18: this machine's packages give 17; next: lease get pg major=17"
@@ -344,10 +344,10 @@ func TestClientNeedAskedAgainWhileLowering(t *testing.T) {
 // stays on the step queue (found by the simulation, seed 62 with a client
 // need action: the launcher's need waited out its --max).
 func TestClientNeedLowersOnTheClientQueue(t *testing.T) {
-	if q := QueueOf(Lower{ID: "dev-k2345", Index: -1, Added: "db", Req: 2}); q != (Queue{Lease: "dev-k2345", Client: true}) {
+	if q := QueueOf(Lower{ID: "dev-k2345", For: ForAdded{Name: "db", Req: 2}}); q != (Queue{Lease: "dev-k2345", Client: true}) {
 		t.Fatalf("a client's need lowers on %+v", q)
 	}
-	if q := QueueOf(Lower{ID: "dev-k2345", Index: 1}); q != (Queue{Lease: "dev-k2345"}) {
+	if q := QueueOf(Lower{ID: "dev-k2345", For: ForStep{1}}); q != (Queue{Lease: "dev-k2345"}) {
 		t.Fatalf("a need step lowers on %+v", q)
 	}
 }

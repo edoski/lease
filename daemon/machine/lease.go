@@ -10,7 +10,7 @@ import (
 
 // Remove runs RemoveLease.
 func (m *Machine) Remove(e core.RemoveLease) core.Input {
-	return core.Deleted{ID: e.ID, Index: -1, Err: m.stopFailed("remove "+string(e.ID), m.removeLease(e))}
+	return core.Removed{ID: e.ID, Err: m.stopFailed("remove "+string(e.ID), m.removeLease(e))}
 }
 
 // removeLease kills every member, destroys every object labelled with the

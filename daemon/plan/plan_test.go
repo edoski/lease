@@ -102,7 +102,7 @@ func TestANeedsFamilyIsItsRecipes(t *testing.T) {
 			t.Fatalf("%s: no need step in %v", name, pl.Plan.Steps)
 		}
 		id := core.LeaseID(name + "-k2345")
-		out := d.Lower(core.Lower{ID: id, Index: i, Need: pl.Plan.Steps[i].(core.Need), Name: name + ".db", Source: pl.Plan.Source, PATH: pl.Plan.PATH})
+		out := d.Lower(core.Lower{ID: id, For: core.ForStep{Index: i}, Need: pl.Plan.Steps[i].(core.Need), Name: name + ".db", Source: pl.Plan.Source, PATH: pl.Plan.PATH})
 		if lw := out.(core.Lowered); lw.Err != nil {
 			t.Fatalf("%s: %v", name, lw.Err)
 		}

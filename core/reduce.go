@@ -96,6 +96,14 @@ func (r *red) apply(in Input) {
 			}
 			r.deleted(l, in.Index)
 		}
+	case Removed:
+		if l := s.Leases[in.ID]; l != nil {
+			if in.Err != nil { // guard:L1
+				r.removeFailed(l, *in.Err)
+				break
+			}
+			r.leaseRemoved(l)
+		}
 	case Dropped:
 		r.dropped(in.Effect)
 	case Lowered:

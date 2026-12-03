@@ -209,7 +209,7 @@ func (d *Planner) lowerKind(name string, params map[string]any, checkout core.Ab
 // Lower runs the Lower effect: a need step's or a client's need, made into
 // a plan (§5.1).
 func (d *Planner) Lower(e core.Lower) core.Input {
-	out := core.Lowered{ID: e.ID, Index: e.Index, Added: e.Added, Req: e.Req, Key: NewKey(d.root)}
+	out := core.Lowered{ID: e.ID, For: e.For, Key: NewKey(d.root)}
 	failed := func(rf *core.Refusal) core.Input {
 		out.Err = rf
 		return out

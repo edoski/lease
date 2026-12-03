@@ -125,32 +125,32 @@ func (r *red) need(l *Lease, i int, n Need) {
 		}
 		l.Runs[i] = NotYet{}
 	}
-	r.emit(l, lowerOf(l, n, i, 0))
+	r.emit(l, lowerOf(l, n, ForStep{i}))
 }
 
-// lowerOf asks for need n's plan: step i's, or a client's (i -1, for req),
-// frozen from the needing lease's source with its PATH and login.
-func lowerOf(l *Lease, n Need, i int, req ReqID) Lower {
-	lw := Lower{ID: l.ID, Index: i, Req: req, Need: n, Owner: l.Owner, Name: l.Name + "." + n.Name,
+// lowerOf asks for need n's plan, for a step or a client, frozen from the
+// needing lease's source with its PATH and login.
+func lowerOf(l *Lease, n Need, f NeedFor) Lower {
+	return Lower{ID: l.ID, For: f, Need: n, Owner: l.Owner, Name: l.Name + "." + n.Name,
 		Source: l.Plan.Source, PATH: l.Plan.PATH, Login: l.Plan.Login}
-	if i < 0 {
-		lw.Added = n.Name
-	}
-	return lw
 }
 
 func (r *red) lowered(l *Lease, in Lowered) {
-	if in.Added != "" {
-		r.addedLowered(l, in)
+	var i int
+	switch f := in.For.(type) {
+	case ForAdded:
+		r.addedLowered(l, f, in)
 		return
+	case ForStep:
+		i = f.Index
 	}
 	switch st := l.State.(type) {
 	case Starting:
-		if st.Next != in.Index {
+		if st.Next != i {
 			return
 		}
 	case Shedding:
-		if st.Next == in.Index {
+		if st.Next == i {
 			r.afterInFlight(l, st)
 		}
 		return
@@ -168,25 +168,25 @@ func (r *red) lowered(l *Lease, in Lowered) {
 		default:
 			c.Line = string(in.Err.Class) + ": " + in.Err.Cause
 		}
-		rf := stepRefusal(l.ID, l.Plan.Steps[in.Index].StepName(), c)
+		rf := stepRefusal(l.ID, l.Plan.Steps[i].StepName(), c)
 		rf.Next = in.Err.Next
-		r.failWith(l, in.Index, c, nil, rf)
+		r.failWith(l, i, c, nil, rf)
 		return
 	}
-	name := l.Name + "." + l.Plan.Steps[in.Index].StepName()
+	name := l.Name + "." + l.Plan.Steps[i].StepName()
 	c := ByName(r.s, l.Owner, name)
 	if c == nil {
 		if c = r.create(0, l.Owner, name, in.Ident, in.Plan, in.Asked, in.Key); c == nil {
-			r.fail(l, in.Index, Cause{Kind: KindNeed, Line: "refused: " + name}, nil)
+			r.fail(l, i, Cause{Kind: KindNeed, Line: "refused: " + name}, nil)
 			return
 		}
 	} else if c.Ident != in.Ident {
-		r.fail(l, in.Index, Cause{Kind: KindNeed, Line: fmt.Sprintf("conflict: %s was made with %q", c.ID, c.Ident)}, nil)
+		r.fail(l, i, Cause{Kind: KindNeed, Line: fmt.Sprintf("conflict: %s was made with %q", c.ID, c.Ident)}, nil)
 		return
 	}
-	l.Runs[in.Index] = NeedHeld{ID: c.ID}
+	l.Runs[i] = NeedHeld{ID: c.ID}
 	r.hold(c, HeldByLease{l.ID})
-	if r.up(l, in.Index) {
+	if r.up(l, i) {
 		r.next(l)
 		return
 	}

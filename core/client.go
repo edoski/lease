@@ -311,7 +311,7 @@ func (r *red) clientNeed(l *Lease, req ReqID, n Need) {
 	}
 	l.Added[n.Name] = Added{Step: n, Run: NotYet{}}
 	r.touch(l)
-	r.emit(l, lowerOf(l, n, -1, req))
+	r.emit(l, lowerOf(l, n, ForAdded{Name: n.Name, Req: req}))
 }
 
 func sameNeed(a, b Need) bool {
@@ -336,51 +336,51 @@ func sameNeed(a, b Need) bool {
 
 // addedLowered: a client's need is lowered; its child lease is made or
 // found, held by l, and used, so its reply comes when it is ready.
-func (r *red) addedLowered(l *Lease, in Lowered) {
-	a, ok := l.Added[in.Added]
+func (r *red) addedLowered(l *Lease, f ForAdded, in Lowered) {
+	a, ok := l.Added[f.Name]
 	if h, held := a.Run.(NeedHeld); held && in.Err == nil {
 		if c := r.s.Leases[h.ID]; c != nil && !isDeleting(c) && c.Ident == in.Ident {
-			r.use(c, GetWait{Req: in.Req}, nil, OwnerURI{}, "") // asked again while it was lowered
+			r.use(c, GetWait{Req: f.Req}, nil, OwnerURI{}, "") // asked again while it was lowered
 			return
 		}
 	}
 	if _, notYet := a.Run.(NotYet); !ok || !notYet {
-		r.refuse(in.Req, l.ID, ClassRefused, "%s changed while it was lowered; rerun", in.Added)
+		r.refuse(f.Req, l.ID, ClassRefused, "%s changed while it was lowered; rerun", f.Name)
 		return
 	}
 	if in.Err != nil {
-		delete(l.Added, in.Added)
+		delete(l.Added, f.Name)
 		r.touch(l)
 		rf := *in.Err
 		rf.Lease = l.ID
-		r.refuseWith(in.Req, &rf)
+		r.refuseWith(f.Req, &rf)
 		return
 	}
 	if !live(l) {
-		delete(l.Added, in.Added)
+		delete(l.Added, f.Name)
 		r.touch(l)
-		r.refuse(in.Req, l.ID, ClassWaiting, "%s is %s; rerun after its next start", l.ID, kindOf(l.State))
+		r.refuse(f.Req, l.ID, ClassWaiting, "%s is %s; rerun after its next start", l.ID, kindOf(l.State))
 		return
 	}
-	name := l.Name + "." + in.Added
+	name := l.Name + "." + f.Name
 	c := ByName(r.s, l.Owner, name)
 	if c == nil {
 		if c = r.create(0, l.Owner, name, in.Ident, in.Plan, in.Asked, in.Key); c == nil {
-			delete(l.Added, in.Added)
+			delete(l.Added, f.Name)
 			r.touch(l)
-			r.refuse(in.Req, l.ID, ClassRefused, "%s", name)
+			r.refuse(f.Req, l.ID, ClassRefused, "%s", name)
 			return
 		}
 	} else if c.Ident != in.Ident {
-		delete(l.Added, in.Added)
+		delete(l.Added, f.Name)
 		r.touch(l)
-		r.refuse(in.Req, l.ID, ClassConflict, "%s was made with %q", c.ID, c.Ident)
+		r.refuse(f.Req, l.ID, ClassConflict, "%s was made with %q", c.ID, c.Ident)
 		return
 	}
-	l.Added[in.Added] = Added{Step: a.Step, Run: NeedHeld{ID: c.ID}}
+	l.Added[f.Name] = Added{Step: a.Step, Run: NeedHeld{ID: c.ID}}
 	r.touch(l)
 	r.hold(c, HeldByLease{l.ID})
-	r.use(c, GetWait{Req: in.Req}, nil, OwnerURI{}, "")
+	r.use(c, GetWait{Req: f.Req}, nil, OwnerURI{}, "")
 }
 
 // dropNeed lets go of a child l made: its hold goes, and with no

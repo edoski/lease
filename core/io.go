@@ -142,23 +142,28 @@ type Stopped struct {
 	Err   *Cause
 }
 
-// Deleted completes DeleteStep; Index -1 completes RemoveLease. With Err,
-// the delete failed and what it destroys may still be there.
+// Deleted completes DeleteStep. With Err, the delete failed and what it
+// destroys may still be there.
 type Deleted struct {
 	ID    LeaseID
 	Index int
 	Err   *Cause
 }
 
+// Removed completes RemoveLease. With Err, the folder or what the kinds
+// keep for the lease may still be there.
+type Removed struct {
+	ID  LeaseID
+	Err *Cause
+}
+
 // Dropped: the executor dropped a stale effect before starting it.
 type Dropped struct{ Effect Effect }
 
-// Lowered completes Lower: the plan of the lease a need step names.
+// Lowered completes Lower: the plan of the lease a need names.
 type Lowered struct {
 	ID    LeaseID // the needing lease
-	Index int
-	Added string // a client's need, by name; Index is then -1
-	Req   ReqID  // the client's request it answers
+	For   NeedFor // what Lower asked for, as it asked
 	Ident string
 	Plan  FrozenPlan
 	Asked map[string]string
@@ -236,6 +241,7 @@ func (Started) input()      {}
 func (StartFailed) input()  {}
 func (Stopped) input()      {}
 func (Deleted) input()      {}
+func (Removed) input()      {}
 func (Dropped) input()      {}
 func (Lowered) input()      {}
 func (Exited) input()       {}
@@ -334,15 +340,13 @@ type RemoveLease struct {
 	Key Key
 }
 
-// Lower resolves a need step's target into a plan. Added names a client's
-// need instead of a step; Index is then -1. Source, PATH and Login are the
-// needing lease's frozen ones: a recipe need is frozen from the same file
-// at the same commit, a kind with the same toolchain.
+// Lower resolves a need's target into a plan: a need step's, or a client's.
+// Source, PATH and Login are the needing lease's frozen ones: a recipe need
+// is frozen from the same file at the same commit, a kind with the same
+// toolchain.
 type Lower struct {
 	ID     LeaseID
-	Index  int
-	Added  string
-	Req    ReqID
+	For    NeedFor
 	Need   Need
 	Owner  OwnerURI
 	Name   string
@@ -350,6 +354,21 @@ type Lower struct {
 	PATH   string
 	Login  []EnvVar
 }
+
+//go-sumtype:decl NeedFor
+
+// NeedFor is what a Lower is for: need step Index of the lease, or the
+// need a client added as Name, answering its request Req.
+type NeedFor interface{ needFor() }
+
+type ForStep struct{ Index int }
+type ForAdded struct {
+	Name string
+	Req  ReqID
+}
+
+func (ForStep) needFor()  {}
+func (ForAdded) needFor() {}
 
 // CheckListeners asks who serves each port (I8).
 type CheckListeners struct {
@@ -450,7 +469,8 @@ func QueueOf(e Effect) Queue {
 	case RemoveLease:
 		return Queue{Lease: e.ID}
 	case Lower:
-		return Queue{Lease: e.ID, Client: e.Added != ""} // a client's need never waits behind the step that asked
+		_, client := e.For.(ForAdded)
+		return Queue{Lease: e.ID, Client: client} // a client's need never waits behind the step that asked
 	case CheckListeners:
 		return Queue{Lease: e.ID}
 	case StartExec:

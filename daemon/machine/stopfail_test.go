@@ -69,7 +69,7 @@ func TestAFailedObjectStopIsAFailedStop(t *testing.T) {
 	if err := os.WriteFile(plan, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if in := m.Remove(core.RemoveLease{ID: mark.ID, Key: "k2345"}); !engineRefused(in.(core.Deleted).Err) {
+	if in := m.Remove(core.RemoveLease{ID: mark.ID, Key: "k2345"}); !engineRefused(in.(core.Removed).Err) {
 		t.Fatalf("remove = %#v, want the engine's error as a failed stop", in)
 	}
 	if _, err := os.Stat(plan); err != nil {

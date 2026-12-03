@@ -592,6 +592,8 @@ func brief(in core.Input) string {
 		return fmt.Sprintf("%s #%d", in.ID, in.Index)
 	case core.Deleted:
 		return fmt.Sprintf("%s #%d", in.ID, in.Index)
+	case core.Removed:
+		return string(in.ID)
 	case core.Answers:
 		var parts []string
 		for u, a := range in.Got {

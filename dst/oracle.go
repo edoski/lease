@@ -260,7 +260,7 @@ func (o *oracle) stopsLeftNothing(in core.Input, effs []core.Effect) {
 				check(l, in.Name, a.Run)
 			}
 		}
-	case core.Deleted:
+	case core.Removed:
 		if s.st.Leases[in.ID] != nil {
 			break
 		}

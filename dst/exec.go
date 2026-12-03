@@ -66,7 +66,7 @@ func (s *Sim) exec(it item) {
 		s.o.onDisk(it, "the lease folder's removal")
 		s.at(s.dur(1, 20), true, func() {
 			if err := s.w.tryKill(s.w.members(e.ID, ""), "delete"); err != nil {
-				it.done(core.Deleted{ID: e.ID, Index: -1, Err: err}) // the folder and plan.json stay for the retry
+				it.done(core.Removed{ID: e.ID, Err: err}) // the folder and plan.json stay for the retry
 				return
 			}
 			if ms := s.w.members(e.ID, ""); len(ms) > 0 {
@@ -81,14 +81,14 @@ func (s *Sim) exec(it item) {
 				}
 			}
 			if err := s.w.tryEngine(objs, "destroy", func(*wobj) {}); err != nil {
-				it.done(core.Deleted{ID: e.ID, Index: -1, Err: err}) // the folder and plan.json stay with the objects
+				it.done(core.Removed{ID: e.ID, Err: err}) // the folder and plan.json stay with the objects
 				return
 			}
 			for _, ref := range refs {
 				delete(s.w.objects, ref)
 			}
 			s.w.sweep(e.Key)
-			it.done(core.Deleted{ID: e.ID, Index: -1})
+			it.done(core.Removed{ID: e.ID})
 		})
 	case core.Lower:
 		s.at(s.dur(1, 5), true, func() { it.done(s.lower(e)) })
@@ -445,7 +445,7 @@ func (s *Sim) watchExit(p *wproc) {
 // lower is the fake kinds (kinds.go) and the recipe freezer behind a need
 // step.
 func (s *Sim) lower(e core.Lower) core.Input {
-	out := core.Lowered{ID: e.ID, Index: e.Index, Key: s.key()}
+	out := core.Lowered{ID: e.ID, For: e.For, Key: s.key()}
 	switch t := e.Need.Of.(type) {
 	case core.NeedRecipe:
 		plan, ident, err := s.freeze(t.Recipe, t.Params, nil)
