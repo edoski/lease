@@ -441,7 +441,7 @@ func TestASpawnOverAnotherKindOfNameIsAConflict(t *testing.T) {
 	if a := l.Added["api"]; a.Run != (PortClaimed{Port: port.Ports[0]}) {
 		t.Errorf("the port's entry is now %+v, want its claim kept", a)
 	}
-	if s.Ports[port.Ports[0]].Lease != l.ID {
+	if s.Ports[port.Ports[0]] != (ClaimedByLease{l.ID}) {
 		t.Errorf("port %d is no longer claimed by %s", port.Ports[0], l.ID)
 	}
 }

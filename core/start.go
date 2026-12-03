@@ -41,7 +41,7 @@ func (r *red) next(l *Lease) {
 		r.set(l, Starting{Next: i})
 		switch st := l.Plan.Steps[i].(type) {
 		case Port:
-			p, ok := r.claim(Claim{Lease: l.ID})
+			p, ok := r.claim(ClaimedByLease{l.ID})
 			if !ok {
 				r.fail(l, i, Cause{Kind: KindForeign, Line: "no free port in the band"}, nil)
 				return
@@ -120,7 +120,7 @@ func withinOf(st Step) Seconds {
 func (r *red) need(l *Lease, i int, n Need) {
 	if held, ok := l.Runs[i].(NeedHeld); ok {
 		if c := r.s.Leases[held.ID]; c != nil && !isDeleting(c) {
-			r.use(c, Wait{}, nil, OwnerURI{}, "")
+			r.use(c, nil, nil, OwnerURI{}, "")
 			return
 		}
 		l.Runs[i] = NotYet{}
@@ -190,7 +190,7 @@ func (r *red) lowered(l *Lease, in Lowered) {
 		r.next(l)
 		return
 	}
-	r.use(c, Wait{}, nil, OwnerURI{}, "")
+	r.use(c, nil, nil, OwnerURI{}, "")
 }
 
 func (r *red) started(l *Lease, in Started) {
@@ -305,10 +305,10 @@ func (r *red) answerWaits(l *Lease, rf *Refusal) {
 	ws := r.s.Waits[l.ID]
 	delete(r.s.Waits, l.ID)
 	for _, w := range ws {
-		req := w.Req
-		if w.Call != "" {
-			req = r.s.CallWaits[w.Call]
-			delete(r.s.CallWaits, w.Call)
+		req := reqOf(w)
+		if x, ok := w.(ExecWait); ok {
+			req = r.s.CallWaits[x.Call]
+			delete(r.s.CallWaits, x.Call)
 		}
 		if req != 0 {
 			r.reply(Reply{Req: req, Lease: l.ID, Refusal: rf})
@@ -433,10 +433,10 @@ func (r *red) served(l *Lease) {
 	delete(r.s.Waits, l.ID)
 	exports, err := expandExports(r.s, l)
 	for _, w := range ws {
-		switch {
-		case w.Added != "":
+		switch w := w.(type) {
+		case SpawnWait, ReleaseWait:
 			r.s.Waits[l.ID] = append(r.s.Waits[l.ID], w) // a client's spawn or release answers on its own
-		case w.Call != "":
+		case ExecWait:
 			c := r.s.Calls[w.Call]
 			if c == nil {
 				continue
@@ -444,9 +444,11 @@ func (r *red) served(l *Lease) {
 			mark := LeaseMark{l.ID, ExecStep(c.ID)}
 			x := expander{s: r.s, l: l}
 			r.emit(l, StartExec{Call: c.ID, ID: l.ID, Key: l.Key, Mark: mark, Env: stepEnv(r.s, l, Proc{Name: mark.Step, Env: x.env(l.Plan.Env)})})
-		case w.Req != 0 && err != nil:
-			r.refuse(w.Req, l.ID, ClassStartFailed, "%v", err)
-		case w.Req != 0:
+		case GetWait:
+			if err != nil {
+				r.refuse(w.Req, l.ID, ClassStartFailed, "%v", err)
+				continue
+			}
 			rd, _ := l.State.(Ready)
 			rep := Reply{Req: w.Req, Lease: l.ID, Exports: exports, Warn: objectWarns(r.s, l, 0), Reused: w.ReadyAt != 0 && w.ReadyAt == rd.At}
 			if w.Warn != "" {

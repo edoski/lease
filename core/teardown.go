@@ -407,7 +407,7 @@ func (r *red) deleted(l *Lease, j int) {
 	}
 	s := r.s
 	for p, c := range s.Ports {
-		if c.Lease == l.ID {
+		if c == (ClaimedByLease{l.ID}) {
 			delete(s.Ports, p)
 		}
 	}

@@ -20,7 +20,7 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 		c := calls[i].Clone()
 		s.Calls[c.ID] = &c
 		for _, p := range c.Ports {
-			s.Ports[p] = Claim{Call: c.ID}
+			s.Ports[p] = ClaimedByCall{c.ID}
 		}
 	}
 	for _, id := range sortedCalls(s) {
@@ -47,7 +47,7 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 		}
 		for j, run := range l.Runs {
 			if c, ok := run.(PortClaimed); ok {
-				s.Ports[c.Port] = Claim{Lease: l.ID}
+				s.Ports[c.Port] = ClaimedByLease{l.ID}
 			}
 			if up, ok := run.(ProcUp); ok && !obs.Alive[up.H] { // guard:I13
 				l.Runs[j] = ProcDown{Last: up.H, SysV: up.SysV}
@@ -57,7 +57,7 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 		for _, name := range sortedAdded(&l) {
 			switch run := l.Added[name].Run.(type) {
 			case PortClaimed:
-				s.Ports[run.Port] = Claim{Lease: l.ID}
+				s.Ports[run.Port] = ClaimedByLease{l.ID}
 			case ProcUp:
 				if !obs.Alive[run.H] {
 					l.Added[name] = Added{Step: l.Added[name].Step, Run: ProcDown{Last: run.H}}

@@ -18,6 +18,17 @@ func ByName(s *State, owner OwnerURI, name string) *Lease {
 	return nil
 }
 
+// claimant is the id of what holds a port.
+func claimant(c Claim) string {
+	switch c := c.(type) {
+	case ClaimedByLease:
+		return string(c.ID)
+	case ClaimedByCall:
+		return string(c.ID)
+	}
+	return ""
+}
+
 func isDeleting(l *Lease) bool { _, ok := l.State.(Deleting); return ok }
 
 // create makes a lease in Starting, or refuses with a reply.
@@ -37,7 +48,7 @@ func (r *red) create(req ReqID, owner OwnerURI, name, ident string, plan FrozenP
 	for _, st := range plan.Steps {
 		if p, ok := st.(Port); ok && p.Fixed != 0 {
 			if c, taken := s.Ports[p.Fixed]; taken { // guard:I7
-				r.refuse(req, "", ClassRefused, "port %d is claimed by %s%s", p.Fixed, c.Lease, c.Call)
+				r.refuse(req, "", ClassRefused, "port %d is claimed by %s", p.Fixed, claimant(c))
 				return nil
 			}
 		}
@@ -50,7 +61,7 @@ func (r *red) create(req ReqID, owner OwnerURI, name, ident string, plan FrozenP
 	for i, st := range plan.Steps {
 		l.Runs[i] = NotYet{}
 		if p, ok := st.(Port); ok && p.Fixed != 0 {
-			s.Ports[p.Fixed] = Claim{Lease: id}
+			s.Ports[p.Fixed] = ClaimedByLease{id}
 			l.Runs[i] = PortClaimed{Port: p.Fixed}
 		}
 	}
@@ -100,7 +111,7 @@ func (r *red) get(in Get) {
 	if in.Call != "" {
 		r.holdByCall(l, in.Call)
 	}
-	r.use(l, Wait{Req: in.Req}, in.Inputs, in.Caller, in.Call)
+	r.use(l, GetWait{Req: in.Req}, in.Inputs, in.Caller, in.Call)
 }
 
 func (r *red) useByID(in Use) {
@@ -125,7 +136,7 @@ func (r *red) useByID(in Use) {
 	if in.Call != "" {
 		r.holdByCall(l, in.Call)
 	}
-	r.use(l, Wait{Req: in.Req}, in.Inputs, in.Caller, in.Call)
+	r.use(l, GetWait{Req: in.Req}, in.Inputs, in.Caller, in.Call)
 }
 
 func (r *red) hold(l *Lease, h Holder) {
@@ -163,8 +174,9 @@ func (r *red) holdByCall(l *Lease, c CallID) {
 }
 
 // use is every use of a lease: a get, a run, an exec, a dependent starting.
-// It bumps the epoch, so a queued teardown effect is dropped (I4).
-func (r *red) use(l *Lease, w Wait, inputs map[string]Hash, caller OwnerURI, call CallID) {
+// It bumps the epoch, so a queued teardown effect is dropped (I4). w waits
+// on the lease; a dependent's use passes nil.
+func (r *red) use(l *Lease, w Waiter, inputs map[string]Hash, caller OwnerURI, call CallID) {
 	l.LastUse = r.s.now
 	r.bump(l)
 	j := -1
@@ -172,14 +184,19 @@ func (r *red) use(l *Lease, w Wait, inputs map[string]Hash, caller OwnerURI, cal
 		j = r.changedJob(l, inputs)
 	}
 	rerun := j >= 0
+	warn := ""
 	if rerun && r.othersUsing(l, caller, call) { // guard:I4
-		w.Warn = fmt.Sprintf("%s job %s inputs changed; rerun when free (held by another user)", l.ID, l.Plan.Steps[j].StepName())
+		warn = fmt.Sprintf("%s job %s inputs changed; rerun when free (held by another user)", l.ID, l.Plan.Steps[j].StepName())
 		rerun = false
 	}
-	if w.Req != 0 || w.Call != "" {
+	if g, ok := w.(GetWait); ok {
+		g.Warn = warn
 		if rd, ready := l.State.(Ready); ready && !rerun {
-			w.ReadyAt = rd.At
+			g.ReadyAt = rd.At
 		}
+		w = g
+	}
+	if w != nil {
 		r.s.Waits[l.ID] = append(r.s.Waits[l.ID], w)
 	}
 	switch st := l.State.(type) {
@@ -292,7 +309,7 @@ func (r *red) expire(req ReqID) {
 	for _, id := range sortedWaitIDs(s) {
 		ws := s.Waits[id]
 		for i, w := range ws {
-			if w.Req == req { // guard:I12
+			if reqOf(w) == req { // guard:I12
 				s.Waits[id] = slices.Delete(ws, i, i+1)
 				r.refuse(req, id, ClassWaiting, "%s", kindOf(s.Leases[id].State))
 				return
@@ -310,6 +327,20 @@ func (r *red) expire(req ReqID) {
 			return
 		}
 	}
+}
+
+// reqOf is the request a waiter answers; an exec's is its call's.
+func reqOf(w Waiter) ReqID {
+	switch w := w.(type) {
+	case GetWait:
+		return w.Req
+	case SpawnWait:
+		return w.Req
+	case ReleaseWait:
+		return w.Req
+	case ExecWait:
+	}
+	return 0
 }
 
 func sortedWaitIDs(s *State) []LeaseID {

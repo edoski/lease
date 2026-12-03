@@ -624,21 +624,53 @@ type Ask interface{ ask() }
 func (Light) ask()        {}
 func (QuietWaiting) ask() {}
 
-// Claim: exactly one of Lease or Call is set.
-type Claim struct {
-	Lease LeaseID
-	Call  CallID
+//go-sumtype:decl Claim
+
+// Claim is what holds a band port: a lease, by a port step or a client's
+// port, or a call, by its --ports.
+type Claim interface{ claim() }
+
+type ClaimedByLease struct{ ID LeaseID }
+type ClaimedByCall struct{ ID CallID }
+
+func (ClaimedByLease) claim() {}
+func (ClaimedByCall) claim()  {}
+
+//go-sumtype:decl Waiter
+
+// Waiter is a request waiting on a lease.
+type Waiter interface{ waiter() }
+
+// GetWait: a get or a use, answered with the lease's exports once it is
+// ready. Warn is printed with the reply; ReadyAt is the lease's Ready.At
+// when the get came to it ready, 0 when it had to start.
+type GetWait struct {
+	Req     ReqID
+	Warn    string
+	ReadyAt Instant
 }
 
-// Wait is a request waiting on a lease: a get until ready, or a call's open.
-type Wait struct {
-	Req     ReqID
-	Call    CallID  // set for an exec's open
-	Added   string  // set for a client's spawn or release
-	Release bool    // a release of a running proc, answered by its stop
-	Warn    string  // printed with the reply
-	ReadyAt Instant // the lease's Ready.At when the waiter came to it ready; 0 when it had to start
+// ExecWait: an exec's open, answered once its command starts; its request
+// is the call's in CallWaits.
+type ExecWait struct{ Call CallID }
+
+// SpawnWait: a client's spawn of the added proc Name, answered by its start.
+type SpawnWait struct {
+	Req  ReqID
+	Name string
 }
+
+// ReleaseWait: a client's release of the running added proc Name,
+// answered by its stop.
+type ReleaseWait struct {
+	Req  ReqID
+	Name string
+}
+
+func (GetWait) waiter()     {}
+func (ExecWait) waiter()    {}
+func (SpawnWait) waiter()   {}
+func (ReleaseWait) waiter() {}
 
 type State struct {
 	Leases  map[LeaseID]*Lease
@@ -649,7 +681,7 @@ type State struct {
 
 	// Not journaled: they die with the daemon's connections and sources.
 	Queue      []CallID // quiet calls waiting for admission: urgent first, then by Opened (I19)
-	Waits      map[LeaseID][]Wait
+	Waits      map[LeaseID][]Waiter
 	CallWaits  map[CallID]ReqID    // an open waiting for quiet or its exec lease
 	ending     map[CallID]Call     // an ended call's record while its StopCall runs or after it failed (Stuck)
 	now        Instant             // the latest clock reading an input carried
@@ -670,7 +702,7 @@ func NewState() *State {
 		Calls:     map[CallID]*Call{},
 		Answers:   map[OwnerURI]Answer{},
 		Ports:     map[uint16]Claim{},
-		Waits:     map[LeaseID][]Wait{},
+		Waits:     map[LeaseID][]Waiter{},
 		CallWaits: map[CallID]ReqID{},
 		ending:    map[CallID]Call{},
 		heard:     map[OwnerURI]uint64{},

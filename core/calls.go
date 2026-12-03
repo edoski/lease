@@ -28,7 +28,7 @@ func (r *red) open(in Open) {
 			// an exec re-attaching: its command may never have started, so it
 			// waits for its lease again; StartExec is idempotent by its mark
 			s.CallWaits[c.ID] = in.Req
-			r.use(l, Wait{Call: c.ID}, nil, c.Owner, c.ID)
+			r.use(l, ExecWait{c.ID}, nil, c.Owner, c.ID)
 			return
 		}
 		s.CallWaits[c.ID] = in.Req // admit answers, so a grant still holds
@@ -38,7 +38,7 @@ func (r *red) open(in Open) {
 	c := in.Call
 	c.Uses, c.Ports, c.Admission, c.Opened = nil, nil, Light{}, s.now
 	for range in.Ports {
-		p, ok := r.claim(Claim{Call: c.ID})
+		p, ok := r.claim(ClaimedByCall{c.ID})
 		if !ok {
 			for _, q := range c.Ports {
 				delete(s.Ports, q)
@@ -63,7 +63,7 @@ func (r *red) open(in Open) {
 		return
 	}
 	r.holdByCall(l, c.ID)
-	r.use(l, Wait{Call: c.ID}, nil, c.Owner, c.ID)
+	r.use(l, ExecWait{c.ID}, nil, c.Owner, c.ID)
 }
 
 // end: the call's CLI exited. Its holds, ports and quiet go now (I12);
@@ -82,7 +82,7 @@ func (r *red) end(id CallID) {
 		}
 		ws := s.Waits[l.ID][:0]
 		for _, w := range s.Waits[l.ID] {
-			if w.Call != id {
+			if w != (ExecWait{id}) {
 				ws = append(ws, w)
 			}
 		}

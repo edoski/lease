@@ -796,7 +796,7 @@ func (o *oracle) ended(id core.CallID) {
 		}
 	}
 	for p, c := range st.Ports {
-		if c.Call == id {
+		if c == (core.ClaimedByCall{ID: id}) {
 			o.s.violate("I12", "port %d still claimed by ended call %s", p, id)
 		}
 	}

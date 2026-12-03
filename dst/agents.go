@@ -548,7 +548,7 @@ func (s *Sim) fault() {
 		}
 	case 1: // a foreign listener takes a leased port that nothing serves
 		for _, p := range sortedPorts(s.st) {
-			if _, served := s.w.listen[p]; !served && s.st.Ports[p].Lease != "" && s.rng.IntN(3) == 0 {
+			if _, served := s.w.listen[p]; !served && isLeaseClaim(s.st.Ports[p]) && s.rng.IntN(3) == 0 {
 				f := s.w.spawn(&wproc{foreign: true, tmpdir: "/tmp/other/"})
 				s.w.bind(f, p)
 				s.at(s.dur(100, 20000), false, func() { s.w.exit(f) })
@@ -624,6 +624,8 @@ func (s *Sim) killLeased() {
 		s.watchExit(p)
 	}
 }
+
+func isLeaseClaim(c core.Claim) bool { _, ok := c.(core.ClaimedByLease); return ok }
 
 func sortedPorts(st *core.State) []uint16 {
 	var out []uint16

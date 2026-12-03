@@ -214,12 +214,15 @@ func (d View) Why(st *core.State, what string) string {
 	}
 	if n, err := strconv.Atoi(what); err == nil && n > 0 {
 		if c, ok := st.Ports[uint16(n)]; ok && n <= 65535 {
-			if c.Lease != "" {
-				if l := st.Leases[c.Lease]; l != nil {
-					return fmt.Sprintf("port %d is claimed by %s\n%s", n, c.Lease, d.whyLease(st, l))
+			switch c := c.(type) {
+			case core.ClaimedByLease:
+				if l := st.Leases[c.ID]; l != nil {
+					return fmt.Sprintf("port %d is claimed by %s\n%s", n, c.ID, d.whyLease(st, l))
 				}
+				return fmt.Sprintf("port %d is claimed by %s\n", n, c.ID)
+			case core.ClaimedByCall:
+				return fmt.Sprintf("port %d is claimed by call %s\n", n, c.ID)
 			}
-			return fmt.Sprintf("port %d is claimed by call %s\n", n, c.Call)
 		}
 		if m, h, ok := d.Platform.MemberOf(n); ok {
 			switch m := m.(type) {
