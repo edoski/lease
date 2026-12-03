@@ -12,6 +12,7 @@ import (
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/daemon/plan"
+	"github.com/edoski/lease/daemon/view"
 	"github.com/edoski/lease/wire"
 )
 
@@ -231,7 +232,7 @@ func (d *Daemon) stopOrRmAs(c *wire.Conn, r *wire.Request, l *core.Lease, caller
 	if r.Op == wire.OpRm {
 		lid, dir := l.ID, d.leaseDir(l.Key)
 		d.offLoop(func() func() {
-			freed := duBytes(dir) // a folder walk, off the loop
+			freed := view.Size(dir) // a folder walk, off the loop
 			return func() {
 				p.freed = freed
 				d.deliver(core.Rm{Req: id, Caller: caller, ID: lid})
@@ -376,9 +377,9 @@ func (d *Daemon) Reply(rep core.Reply) {
 		if !rep.Reused {
 			out.Ready = fmt.Sprintf("started %.1fs", d.clock().Sub(p.t0).Seconds())
 		}
-		out.Load = loadText(d.p.Load())
+		out.Load = view.Load(d.p.Load())
 		if l := d.exe.State().Leases[rep.Lease]; l != nil && p.head != "" && l.Plan.Source.Head != "" && l.Plan.Source.Head != p.head {
-			out.Warn = append(out.Warn, fmt.Sprintf("%s runs %s at %s; you are at %s", l.ID, l.Plan.Source.Checkout, short(l.Plan.Source.Head), short(p.head)))
+			out.Warn = append(out.Warn, fmt.Sprintf("%s runs %s at %s; you are at %s", l.ID, l.Plan.Source.Checkout, view.Short(l.Plan.Source.Head), view.Short(p.head)))
 		}
 	case wire.OpStop, wire.OpRm:
 		if rep.Refusal != nil {
@@ -396,7 +397,7 @@ func (d *Daemon) Reply(rep core.Reply) {
 			break
 		}
 		out.Tmp = string(core.CallTmpDir(d.root, p.call))
-		out.Load = loadText(d.p.Load())
+		out.Load = view.Load(d.p.Load())
 	case wire.OpAPI:
 		if rep.Refusal != nil {
 			break
@@ -404,17 +405,6 @@ func (d *Daemon) Reply(rep core.Reply) {
 		out.Body = d.apiBody(p, rep)
 	}
 	p.conn.Write(out)
-}
-
-func short(h string) string {
-	if len(h) > 7 {
-		return h[:7]
-	}
-	return h
-}
-
-func loadText(l core.LoadStamp) string {
-	return fmt.Sprintf("%.1f/%d", float64(l.Load1Milli)/1000, l.Cores)
 }
 
 func (d *Daemon) failLog(rep core.Reply) []string {
@@ -649,4 +639,64 @@ func (d *Daemon) need(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 	id, p := d.newReq(c, r)
 	d.arm(id, p, r.Max)
 	d.deliver(core.Client{Req: id, Now: d.now(), Peer: m, PeerOK: ok, Method: core.ClientNeed{Need: n}})
+}
+
+// ---------- the verbs that only read ----------
+
+// read serves the verbs that only read: ls, why, logs, owns, and the
+// daemon's own state for the test suite. None of them enters the core.
+// They read a copy of the state off the loop, since they may walk folders
+// and start ps or lsof, and a ready get must never wait behind them.
+func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
+	if r.Op == wire.OpLs || r.Op == wire.OpWhy || r.Op == wire.OpLogs {
+		d.deliver(core.Hint{}) // a CLI connection asks the owners again (§5.3)
+	}
+	if r.Op == wire.OpState {
+		b, _ := json.Marshal(d.view.Snapshot(d.exe.State()))
+		c.Write(wire.Reply{ID: r.ID, Body: b})
+		return
+	}
+	st := view.CopyState(d.exe.State())
+	d.offLoop(func() func() { // the idle exit waits for the reply
+		var out wire.Reply
+		switch r.Op {
+		case wire.OpLs:
+			out.Text = d.view.Ls(st, r)
+		case wire.OpWhy:
+			out.Text = d.view.Why(st, r.What)
+		case wire.OpLogs:
+			if l := leaseIn(st, r.Target, ownerOrZero(r.Owner)); l != nil {
+				out.Text = d.view.Logs(l, r)
+			} else {
+				out.Refusal = core.Refuse(core.ClassGone, "no lease %s", r.Target)
+			}
+		case wire.OpOwns:
+			out.Text = d.view.Owns(st, r.Pids)
+		}
+		out.ID = r.ID
+		c.Write(out)
+		return func() {}
+	})
+}
+
+func ownerOrZero(s string) core.OwnerURI {
+	o, _ := core.ParseOwner(s)
+	return o
+}
+
+// doctor answers lease doctor. The state is read on the loop; the
+// membership of the asked pids, which scans the process table, is not.
+func (d *Daemon) doctor(c *wire.Conn, r *wire.Request) {
+	rep, err := d.view.Doctor(d.exe.State())
+	if err != nil {
+		c.Write(wire.Reply{ID: r.ID, Refusal: core.Refuse(core.ClassUnavailable, "%v", err)})
+		return
+	}
+	pids := r.Pids
+	d.offLoop(func() func() {
+		d.view.Members(&rep, pids)
+		b, _ := json.Marshal(rep)
+		c.Write(wire.Reply{ID: r.ID, Body: b})
+		return func() {}
+	})
 }

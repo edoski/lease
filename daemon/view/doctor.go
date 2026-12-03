@@ -1,13 +1,11 @@
-package daemon
+package view
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/journal"
-	"github.com/edoski/lease/wire"
 	"github.com/edoski/lease/world"
 )
 
@@ -23,10 +21,10 @@ type DoctorReport struct {
 	Members map[int]string `json:"members"`
 }
 
-// doctor answers lease doctor. The state is read on the loop; the
-// membership of the asked pids, which scans the process table, is not.
-func (d *Daemon) doctor(c *wire.Conn, r *wire.Request) {
-	st := d.exe.State()
+// Doctor is the part of lease doctor's report the state answers, read on
+// the loop: every lease, every SysV id their runs recorded, and the lease
+// folders with neither a lease nor a plan.json.
+func (d View) Doctor(st *core.State) (DoctorReport, error) {
 	rep := DoctorReport{Pid: os.Getpid(), Leases: len(st.Leases), Members: map[int]string{}}
 	keys := map[core.Key]bool{}
 	for _, l := range st.Leases {
@@ -39,36 +37,35 @@ func (d *Daemon) doctor(c *wire.Conn, r *wire.Request) {
 			rep.SysV = append(rep.SysV, sysvOf(a.Run)...)
 		}
 	}
-	dirs := world.Dirs{Root: d.root}
+	dirs := world.Dirs{Root: d.Root}
 	folders, err := dirs.Folders()
 	if err != nil {
-		c.Write(wire.Reply{ID: r.ID, Refusal: core.Refuse(core.ClassUnavailable, "%v", err)})
-		return
+		return rep, err
 	}
 	for k := range folders.Leases {
 		if !keys[k] && !planNames(dirs, k) {
 			rep.Strays = append(rep.Strays, k)
 		}
 	}
-	pids := r.Pids
-	d.offLoop(func() func() {
-		for _, pid := range pids {
-			switch m, _, ok := d.p.MemberOf(pid); m := m.(type) {
-			case core.LeaseMark:
-				if ok {
-					rep.Members[pid] = fmt.Sprintf("lease %s step %s", m.ID, m.Step)
-				}
-			case core.CallMark:
-				if ok {
-					rep.Members[pid] = "call " + string(m.ID)
-				}
-			default:
+	return rep, nil
+}
+
+// Members names the mark of each of pids that is a member, which scans the
+// process table: off the loop.
+func (d View) Members(rep *DoctorReport, pids []int) {
+	for _, pid := range pids {
+		switch m, _, ok := d.Platform.MemberOf(pid); m := m.(type) {
+		case core.LeaseMark:
+			if ok {
+				rep.Members[pid] = fmt.Sprintf("lease %s step %s", m.ID, m.Step)
 			}
+		case core.CallMark:
+			if ok {
+				rep.Members[pid] = "call " + string(m.ID)
+			}
+		default:
 		}
-		b, _ := json.Marshal(rep)
-		c.Write(wire.Reply{ID: r.ID, Body: b})
-		return func() {}
-	})
+	}
 }
 
 func sysvOf(run core.StepRun) []core.SysVID {

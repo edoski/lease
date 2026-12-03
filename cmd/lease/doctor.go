@@ -15,7 +15,7 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/daemon"
+	"github.com/edoski/lease/daemon/view"
 	"github.com/edoski/lease/kinds/container"
 	"github.com/edoski/lease/kinds/pg"
 	"github.com/edoski/lease/platform"
@@ -229,8 +229,8 @@ func pgChecks(cfg *config.Config) []finding {
 
 // askDaemon dials the socket, which activates the daemon, and reads its
 // report: its records, and which of ask are members.
-func askDaemon(root core.AbsPath, cfg *config.Config, cfgErr error, ask []int) (daemon.DoctorReport, error) {
-	var rep daemon.DoctorReport
+func askDaemon(root core.AbsPath, cfg *config.Config, cfgErr error, ask []int) (view.DoctorReport, error) {
+	var rep view.DoctorReport
 	if cfgErr != nil {
 		return rep, errors.New("not asked: the daemon cannot start with this config")
 	}
@@ -247,7 +247,7 @@ func askDaemon(root core.AbsPath, cfg *config.Config, cfgErr error, ask []int) (
 	return rep, err
 }
 
-func folderStrays(root core.AbsPath, rep daemon.DoctorReport) []finding {
+func folderStrays(root core.AbsPath, rep view.DoctorReport) []finding {
 	if len(rep.Strays) == 0 {
 		return []finding{ok("lease folders: no stray")}
 	}

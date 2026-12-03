@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/view"
 	"github.com/edoski/lease/wire"
 )
 
@@ -86,7 +87,7 @@ func TestTheReadVerbsOnALiveLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	dr := r.ok(r.do(wire.Request{Op: wire.OpDoctor, Pids: []int{pid, os.Getpid()}}), "doctor")
-	var doc DoctorReport
+	var doc view.DoctorReport
 	if err := json.Unmarshal(dr.Body, &doc); err != nil {
 		t.Fatal(err)
 	}

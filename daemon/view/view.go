@@ -1,7 +1,10 @@
-package daemon
+// Package view renders the daemon's state for the verbs that only read: ls,
+// why, logs, owns, the real-OS suite's snapshot and lease doctor's daemon
+// half. It takes a state and returns text; the daemon serves the requests
+// and hands it a copy of the state, off the loop.
+package view
 
 import (
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -15,43 +18,22 @@ import (
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/daemon/machine"
+	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/wire"
 )
 
-// read serves the verbs that only read: ls, why, logs, owns, and the
-// daemon's own state for the test suite. None of them enters the core.
-// They read a copy of the state off the loop, since they may walk folders
-// and start ps or lsof, and a ready get must never wait behind them.
-func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
-	if r.Op == wire.OpLs || r.Op == wire.OpWhy || r.Op == wire.OpLogs {
-		d.deliver(core.Hint{}) // a CLI connection asks the owners again (§5.3)
-	}
-	if r.Op == wire.OpState {
-		b, _ := json.Marshal(d.snapshot(d.exe.State()))
-		c.Write(wire.Reply{ID: r.ID, Body: b})
-		return
-	}
-	st := copyState(d.exe.State())
-	d.offLoop(func() func() { // the idle exit waits for the reply
-		var out wire.Reply
-		switch r.Op {
-		case wire.OpLs:
-			out.Text = d.ls(st, r)
-		case wire.OpWhy:
-			out.Text = d.why(st, r.What)
-		case wire.OpLogs:
-			out.Text, out.Refusal = d.logs(st, r)
-		case wire.OpOwns:
-			out.Text = d.owns(st, r.Pids)
-		}
-		out.ID = r.ID
-		c.Write(out)
-		return func() {}
-	})
+// View reads the machine for what the state does not hold: the load, a
+// pid's membership, a lease's folder and logs.
+type View struct {
+	Root     core.AbsPath
+	Platform platform.Platform
+	Clock    func() time.Time
 }
 
-// copyState is a deep copy of what the read verbs use.
-func copyState(s *core.State) *core.State {
+func (d View) leaseDir(k core.Key) string { return machine.LeaseDir(d.Root, k) }
+
+// CopyState is a deep copy of what the read verbs use.
+func CopyState(s *core.State) *core.State {
 	out := core.NewState()
 	for id, l := range s.Leases {
 		c := l.Clone()
@@ -71,11 +53,11 @@ func copyState(s *core.State) *core.State {
 	return out
 }
 
-func (d *Daemon) ago(t core.Instant) string {
+func (d View) ago(t core.Instant) string {
 	if t == 0 {
 		return "-"
 	}
-	since := d.clock().Sub(time.UnixMicro(int64(t)))
+	since := d.Clock().Sub(time.UnixMicro(int64(t)))
 	switch {
 	case since < time.Minute:
 		return fmt.Sprintf("%ds", int(since.Seconds()))
@@ -96,9 +78,9 @@ func sorted(st *core.State) []*core.Lease {
 	return ls
 }
 
-// ls: id name state idle exports-head owner age; --all adds every lease,
+// Ls: id name state idle exports-head owner age; --all adds every lease,
 // its owner's why, holders, quiet, load and folder size (§4.1).
-func (d *Daemon) ls(st *core.State, r *wire.Request) string {
+func (d View) Ls(st *core.State, r *wire.Request) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%-24s %-16s %-9s %-5s %-40s %s\n", "ID", "NAME", "STATE", "IDLE", "EXPORTS", "OWNER")
 	for _, l := range sorted(st) {
@@ -119,7 +101,7 @@ func (d *Daemon) ls(st *core.State, r *wire.Request) string {
 		}
 		if r.All {
 			why, holders := ownerAndHolders(st, l)
-			fmt.Fprintf(&b, "    owner: %s; holders: %s; want: %s; folder: %s\n", why, orNone(holders), gradeText(core.Want(st, l)), sizeText(duBytes(d.leaseDir(l.Key))))
+			fmt.Fprintf(&b, "    owner: %s; holders: %s; want: %s; folder: %s\n", why, orNone(holders), gradeText(core.Want(st, l)), sizeText(Size(d.leaseDir(l.Key))))
 		}
 	}
 	if r.All {
@@ -130,7 +112,7 @@ func (d *Daemon) ls(st *core.State, r *wire.Request) string {
 			}
 			fmt.Fprintf(&b, "quiet: %s (%T) by %s\n", id, c.Quiet, c.Owner)
 		}
-		fmt.Fprintf(&b, "load: %s\n", loadText(d.p.Load()))
+		fmt.Fprintf(&b, "load: %s\n", Load(d.Platform.Load()))
 	}
 	return b.String()
 }
@@ -175,9 +157,9 @@ func sizeText(n int64) string {
 	return fmt.Sprintf("%d KiB", n>>10)
 }
 
-// why: a lease's owner, holders, state, resolved versions and tools; a pid,
+// Why: a lease's owner, holders, state, resolved versions and tools; a pid,
 // port or path no lease owns is "not leased", with its listener (§4.1).
-func (d *Daemon) why(st *core.State, what string) string {
+func (d View) Why(st *core.State, what string) string {
 	if l := st.Leases[core.LeaseID(what)]; l != nil {
 		return d.whyLease(st, l)
 	}
@@ -190,7 +172,7 @@ func (d *Daemon) why(st *core.State, what string) string {
 			}
 			return fmt.Sprintf("port %d is claimed by call %s\n", n, c.Call)
 		}
-		if m, h, ok := d.p.MemberOf(n); ok {
+		if m, h, ok := d.Platform.MemberOf(n); ok {
 			switch m := m.(type) {
 			case core.LeaseMark:
 				if l := st.Leases[m.ID]; l != nil {
@@ -215,7 +197,7 @@ func (d *Daemon) why(st *core.State, what string) string {
 		return fmt.Sprintf("not leased: nothing answers on %d\n", n)
 	}
 	if abs, err := filepath.Abs(what); err == nil {
-		rel, err := filepath.Rel(string(d.root), abs)
+		rel, err := filepath.Rel(string(d.Root), abs)
 		if err == nil && !strings.HasPrefix(rel, "..") {
 			k := core.Key(strings.Split(rel, string(filepath.Separator))[0])
 			for _, l := range st.Leases {
@@ -244,7 +226,7 @@ func ownerAndHolders(st *core.State, l *core.Lease) (string, []string) {
 	return why, holders
 }
 
-func (d *Daemon) whyLease(st *core.State, l *core.Lease) string {
+func (d View) whyLease(st *core.State, l *core.Lease) string {
 	var b strings.Builder
 	why, holders := ownerAndHolders(st, l)
 	fmt.Fprintf(&b, "lease %s (%s), %s, owner %s (%s)\n", l.ID, l.Ident, core.StateName(l.State), l.Owner, why)
@@ -261,7 +243,7 @@ func (d *Daemon) whyLease(st *core.State, l *core.Lease) string {
 	}
 	fmt.Fprintf(&b, "holders: %s; want: %s; idle %s\n", orNone(holders), gradeText(core.Want(st, l)), d.ago(l.LastUse))
 	if l.Plan.Source.Checkout != "" {
-		fmt.Fprintf(&b, "source: %s at %s\n", l.Plan.Source.Path, short(l.Plan.Source.Head))
+		fmt.Fprintf(&b, "source: %s at %s\n", l.Plan.Source.Path, Short(l.Plan.Source.Head))
 	}
 	var res []string
 	for k, v := range l.Plan.Resolved {
@@ -311,17 +293,13 @@ func runText(r core.StepRun) string {
 	return "?"
 }
 
-// logs prints a lease's step logs, the last Tail lines of each.
-func (d *Daemon) logs(st *core.State, r *wire.Request) (string, *core.Refusal) {
-	l := leaseIn(st, r.Target, ownerOrZero(r.Owner))
-	if l == nil {
-		return "", core.Refuse(core.ClassGone, "no lease %s", r.Target)
-	}
+// Logs prints a lease's step logs, the last Tail lines of each.
+func (d View) Logs(l *core.Lease, r *wire.Request) string {
 	tail := r.Tail
 	if tail <= 0 {
 		tail = 40
 	}
-	dir := machine.LogDir(d.root, l.Key)
+	dir := machine.LogDir(d.Root, l.Key)
 	var names []string
 	if r.Step != "" {
 		names = []string{r.Step}
@@ -343,20 +321,15 @@ func (d *Daemon) logs(st *core.State, r *wire.Request) (string, *core.Refusal) {
 			b.WriteString(line + "\n")
 		}
 	}
-	return b.String(), nil
+	return b.String()
 }
 
-func ownerOrZero(s string) core.OwnerURI {
-	o, _ := core.ParseOwner(s)
-	return o
-}
-
-// owns is the kill guard's lookup: "<pid> <lease-id> <owner>" per leased
+// Owns is the kill guard's lookup: "<pid> <lease-id> <owner>" per leased
 // pid; a call's lease names its call's own owner (docs/lease-t3.md).
-func (d *Daemon) owns(st *core.State, pids []int) string {
+func (d View) Owns(st *core.State, pids []int) string {
 	var b strings.Builder
 	for _, pid := range pids {
-		m, _, ok := d.p.MemberOf(pid)
+		m, _, ok := d.Platform.MemberOf(pid)
 		lm, isLease := m.(core.LeaseMark)
 		if !ok || !isLease {
 			continue
@@ -376,7 +349,13 @@ func (d *Daemon) owns(st *core.State, pids []int) string {
 	return b.String()
 }
 
-// snapshot is the daemon's state for the real-OS suite.
+// Snap is the daemon's state for the real-OS suite.
+type Snap struct {
+	Pid    int         `json:"pid"`
+	Leases []snapLease `json:"leases"`
+	Calls  []string    `json:"calls"`
+}
+
 type snapLease struct {
 	ID    string            `json:"id"`
 	Name  string            `json:"name"`
@@ -388,14 +367,9 @@ type snapLease struct {
 	Ports map[string]uint16 `json:"ports"`
 }
 
-type snap struct {
-	Pid    int         `json:"pid"`
-	Leases []snapLease `json:"leases"`
-	Calls  []string    `json:"calls"`
-}
-
-func (d *Daemon) snapshot(st *core.State) snap {
-	out := snap{Pid: os.Getpid()}
+// Snapshot is st as the real-OS suite reads it.
+func (d View) Snapshot(st *core.State) Snap {
+	out := Snap{Pid: os.Getpid()}
 	for _, l := range sorted(st) {
 		s := snapLease{ID: string(l.ID), Name: l.Name, Key: string(l.Key), State: core.StateName(l.State), Owner: l.Owner.String(),
 			Runs: map[string]string{}, Ports: map[string]uint16{}}
@@ -426,13 +400,8 @@ func (d *Daemon) snapshot(st *core.State) snap {
 
 // ---------- small helpers ----------
 
-func exec1(name string, args ...string) (string, error) {
-	out, err := exec.Command(name, args...).Output()
-	return string(out), err
-}
-
-// duBytes is a folder's size on disk, never following a link.
-func duBytes(dir string) int64 {
+// Size is a folder's size on disk, never following a link.
+func Size(dir string) int64 {
 	var n int64
 	filepath.WalkDir(dir, func(_ string, e fs.DirEntry, err error) error {
 		if err == nil && !e.IsDir() {
@@ -447,10 +416,23 @@ func duBytes(dir string) int64 {
 
 // portListener is the OS's own answer for a port no lease claims.
 func portListener(port uint16) (int, string) {
-	out, err := exec1("lsof", "-nP", "-t", "-iTCP:"+strconv.Itoa(int(port)), "-sTCP:LISTEN")
+	out, err := exec.Command("lsof", "-nP", "-t", "-iTCP:"+strconv.Itoa(int(port)), "-sTCP:LISTEN").Output()
 	if err != nil {
 		return 0, ""
 	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(strings.Split(out, "\n")[0]))
+	pid, _ := strconv.Atoi(strings.TrimSpace(strings.Split(string(out), "\n")[0]))
 	return pid, machine.ProcName(pid)
+}
+
+// Short is a commit's first seven characters.
+func Short(h string) string {
+	if len(h) > 7 {
+		return h[:7]
+	}
+	return h
+}
+
+// Load is the machine's load as a reply's LOAD reads it.
+func Load(l core.LoadStamp) string {
+	return fmt.Sprintf("%.1f/%d", float64(l.Load1Milli)/1000, l.Cores)
 }

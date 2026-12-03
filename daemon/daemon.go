@@ -18,6 +18,7 @@ import (
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/daemon/plan"
+	"github.com/edoski/lease/daemon/view"
 	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/wire"
@@ -51,6 +52,7 @@ type Daemon struct {
 	p        platform.Platform
 	kinds    *kind.Registry
 	m        *machine.Machine
+	view     view.View
 	exe      *world.Executor
 	self     string
 	clock    func() time.Time
@@ -143,6 +145,7 @@ func build(deps Deps) *Daemon {
 		d.cfg = &config.Config{}
 	}
 	d.launched = d.clock()
+	d.view = view.View{Root: d.root, Platform: d.p, Clock: d.clock}
 	return d
 }
 
@@ -372,7 +375,7 @@ func (d *Daemon) Executed(in core.Input, effs []core.Effect) {
 			warn = append(warn, fmt.Sprintf("%s: call %s: %s; the next lease call retries", core.KindStopFailed, cs.Call, cs.Err.Line))
 		}
 		for _, p := range d.ends[cs.Call] {
-			p.conn.Write(wire.Reply{ID: p.req.ID, Stopped: stopped, Warn: warn, Load: loadText(d.p.Load())})
+			p.conn.Write(wire.Reply{ID: p.req.ID, Stopped: stopped, Warn: warn, Load: view.Load(d.p.Load())})
 		}
 		delete(d.ends, cs.Call)
 	}
