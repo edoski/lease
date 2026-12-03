@@ -185,11 +185,9 @@ func (m *Machine) stepMembers(k core.Key, step string) []core.ProcHandle {
 		return nil
 	}
 	var out []core.ProcHandle
-	for _, h := range ms {
-		if mark, _, ok := m.p.MemberOf(h.Pid); ok {
-			if lm, ok := mark.(core.LeaseMark); ok && lm.Step == step {
-				out = append(out, h)
-			}
+	for _, x := range ms {
+		if x.Step == step {
+			out = append(out, x.H)
 		}
 	}
 	return out

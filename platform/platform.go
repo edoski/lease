@@ -25,8 +25,9 @@ type Platform interface {
 	// and the drop list removed before exec (StepEnv). A step CheckStep
 	// refuses starts nothing.
 	Spawn(l core.Key, step string, s SpawnSpec) (core.ProcHandle, error)
-	// Members is every live process of the lease.
-	Members(l core.Key) ([]core.ProcHandle, error)
+	// Members is every live process of the lease, with its step, ordered by
+	// pid: one scan, where a MemberOf per member would scan once each.
+	Members(l core.Key) ([]Member, error)
 	// MemberOf names the lease and step, or the call, that pid belongs to.
 	MemberOf(pid int) (core.Mark, core.ProcHandle, bool)
 	// Kill sends sig to the step's members ("" is the whole lease), waits up

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/platform"
 )
 
 // check answers CheckListeners (I8) on the ready get's own path: who serves
@@ -77,8 +78,8 @@ func (d *Daemon) closure(st *core.State, l *core.Lease) []*core.Lease {
 
 func (d *Daemon) rescan(ls []*core.Lease) {
 	for _, l := range ls {
-		if hs, err := d.p.Members(l.Key); err == nil {
-			d.members[l.Key] = hs
+		if ms, err := d.p.Members(l.Key); err == nil {
+			d.members[l.Key] = platform.Handles(ms)
 		}
 	}
 }

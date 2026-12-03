@@ -449,7 +449,8 @@ func (c *checker) listenerBench() {
 			}
 		}
 	}
-	members, _ := p.Members(k)
+	ms, _ := p.Members(k)
+	members := platform.Handles(ms)
 	rows, _ := exec.Command("sh", "-c", "cat /proc/net/tcp /proc/net/tcp6 | wc -l").Output()
 	fmt.Printf("listener bench: %d members, %d listening ports, %s machine TCP rows\n", len(members), len(ports), strings.TrimSpace(string(rows)))
 	var all []float64

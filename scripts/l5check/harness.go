@@ -418,7 +418,8 @@ func (h *harness) check(e core.CheckListeners) core.Input {
 		}
 	}
 	h.mu.Unlock()
-	members, _ := h.p.Members(key)
+	ms, _ := h.p.Members(key)
+	members := platform.Handles(ms)
 	out := core.Checked{ID: e.ID, Now: now(), Load: h.p.Load()}
 	for _, port := range e.Ports {
 		l := core.Listener{Port: port}

@@ -53,8 +53,8 @@ func testd() {
 	for _, e := range ents { // adoption: what a killed daemon left runs on
 		if len(e.Name()) == 5 && e.IsDir() {
 			ms, _ := p.Members(core.Key(e.Name()))
-			for _, h := range ms {
-				d.supervise(h)
+			for _, m := range ms {
+				d.supervise(m.H)
 			}
 		}
 	}
@@ -153,7 +153,7 @@ func (d *daemon) serve(c net.Conn) {
 				break
 			}
 			if len(ms) > 0 {
-				out["pid"], out["reused"] = ms[0].Pid, true
+				out["pid"], out["reused"] = ms[0].H.Pid, true
 				break
 			}
 			h, err := d.p.Spawn(k, "run", platform.SpawnSpec{Exe: "/bin/sleep", Argv: []string{"/bin/sleep", "100000"}, Dir: "/"})

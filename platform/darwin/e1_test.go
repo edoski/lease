@@ -39,7 +39,7 @@ func TestE1Launcher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := core.Key("e1aaa")
+	key := core.Key("eaaaa")
 	folder := filepath.Join(string(root), string(key))
 	for _, d := range []string{"h", "s"} {
 		os.MkdirAll(filepath.Join(folder, d), 0o700)
@@ -93,8 +93,8 @@ func TestE1Launcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	gotSet := map[int]bool{}
-	for _, h := range got {
-		gotSet[h.Pid] = true
+	for _, m := range got {
+		gotSet[m.H.Pid] = true
 	}
 	var missed, extra []int
 	for pid := range truth {
@@ -110,7 +110,7 @@ func TestE1Launcher(t *testing.T) {
 	readable := 0
 	ps, _ := b.tab.read()
 	for _, p := range ps {
-		if gotSet[p.h.Pid] && p.tmpdir != "" {
+		if gotSet[p.H.Pid] && p.Tmpdir != "" {
 			readable++
 		}
 	}
@@ -130,7 +130,7 @@ func TestE1Launcher(t *testing.T) {
 
 	// Every TCP listener lsof shows on the machine: a member's port must be
 	// found among the members, at that pid; any other port must not.
-	mism, checked, mine := compareLsof(t, b, got)
+	mism, checked, mine := compareLsof(t, b, platform.Handles(got))
 	t.Logf("ListenerOf against lsof: %d ports checked (%d of the lease), %d mismatches", checked, mine, mism)
 	if mism != 0 || mine == 0 {
 		t.Fatal("ListenerOf disagrees with lsof")

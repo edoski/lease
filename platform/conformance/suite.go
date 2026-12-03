@@ -35,6 +35,10 @@ type Harness struct {
 	// Listeners is the OS's own answer: the pids with a TCP socket
 	// listening on port (ss on Linux, lsof on macOS).
 	Listeners func(port uint16) ([]int, error)
+	// Hidden is the argv of a lasting process of this user whose
+	// environment the OS hides from this user (an Apple binary on macOS,
+	// a non-dumpable process on Linux).
+	Hidden []string
 }
 
 // ID is the lease id the suite expects IDOf to give a key.
@@ -50,6 +54,7 @@ func Run(t *testing.T, h Harness) {
 		{"Marks", s.marks},
 		{"BadStep", s.badStep},
 		{"Membership", s.membership},
+		{"HiddenEnv", s.hiddenEnv},
 		{"VerifiedKill", s.verifiedKill},
 		{"KillCall", s.killCall},
 		{"ExitWatch", s.exitWatch},
@@ -228,7 +233,12 @@ func (s *suite) membership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := pids(ms)
+	got := pids(platform.Handles(ms))
+	for _, m := range ms {
+		if want, ok := map[int]string{daemon: "up", carrier.Process.Pid: "carrier"}[m.H.Pid]; ok && (m.Step != want || m.Key != k || m.Call != "") {
+			t.Errorf("Members gives pid %d as %+v, want step %s of %s", m.H.Pid, m.Tag, want, k)
+		}
+	}
 	for _, want := range []int{daemon, carrier.Process.Pid} {
 		if !slices.Contains(got, want) {
 			t.Errorf("Members %v lacks %d", got, want)
@@ -265,6 +275,35 @@ func (s *suite) membership(t *testing.T) {
 	slices.Sort(steps)
 	if !slices.Equal(steps, []string{"carrier", "up", "web"}) {
 		t.Errorf("Leftovers steps = %v, want carrier up web", steps)
+	}
+}
+
+// hiddenEnv: a process whose environment the OS hides, started without a
+// TMPDIR by a member, is a member by the closure (rule 4), which nothing
+// else could make it: a readable environment without a TMPDIR is no
+// member. It stays one once its parent is gone, and the lease's kill takes
+// it.
+func (s *suite) hiddenEnv(t *testing.T) {
+	p, root, k := s.setup(t)
+	dir := t.TempDir()
+	tmp := "TMPDIR=" + string(core.TmpDir(root, k, "carrier"))
+	carrier := s.outside(t, s.h.Helper, []string{tmp}, append([]string{"spawn-argv", filepath.Join(dir, "child")}, s.h.Hidden...)...)
+	child := waitPid(t, filepath.Join(dir, "child"))
+	t.Cleanup(func() { syscall.Kill(child, syscall.SIGKILL) })
+	h := memberHandle(t, p, child)
+	if m, _, ok := p.MemberOf(child); !ok || m != (core.LeaseMark{ID: ID(k), Step: "carrier"}) {
+		t.Fatalf("MemberOf(%d) = %v %v, want the carrier's step by the closure", child, m, ok)
+	}
+	carrier.Process.Kill()
+	carrier.Wait()
+	if m, _, ok := p.MemberOf(child); !ok || m != (core.LeaseMark{ID: ID(k), Step: "carrier"}) {
+		t.Errorf("MemberOf(%d) once its parent is gone = %v %v, want it remembered", child, m, ok)
+	}
+	if err := p.Kill(k, "", "TERM", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if p.Same(h) {
+		t.Error("the hidden member outlived the lease's kill")
 	}
 }
 
@@ -511,10 +550,11 @@ func (s *suite) listenerOf(t *testing.T) {
 	}
 	s.outside(t, s.h.Helper, nil, "listen", filepath.Join(dir, "foreign"))
 	foreign, _ := strconv.Atoi(waitFile(t, filepath.Join(dir, "foreign")))
-	members, err := p.Members(k)
+	ms, err := p.Members(k)
 	if err != nil {
 		t.Fatal(err)
 	}
+	members := platform.Handles(ms)
 	mismatches := 0
 	for port, want := range ports {
 		got, ok := p.ListenerOf(port, members)
@@ -657,6 +697,17 @@ func Main() {
 		}
 		write(arg(0), strconv.Itoa(cmd.Process.Pid))
 		os.Exit(0)
+	case "spawn-argv": // start os.Args[4:] as a child without TMPDIR, report it, stay
+		cmd := exec.Command(os.Args[4], os.Args[5:]...)
+		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TMPDIR=") })
+		if cmd.Start() != nil {
+			os.Exit(1)
+		}
+		write(arg(0), strconv.Itoa(cmd.Process.Pid))
+	case "undumpable": // hide this process's environment from its own user
+		if err := hideEnv(); err != nil {
+			os.Exit(1)
+		}
 	case "spawn": // start arg 0 as a sleeping child, report it, stay
 		cmd := exec.Command(arg(0), "conformance-helper", "sleep")
 		if cmd.Start() != nil {

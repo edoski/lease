@@ -201,13 +201,13 @@ func (f *Platform) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.Pr
 	return p.H, nil
 }
 
-func (f *Platform) Members(k core.Key) ([]core.ProcHandle, error) {
+func (f *Platform) Members(k core.Key) ([]platform.Member, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var out []core.ProcHandle
+	var out []platform.Member
 	for _, p := range f.live() {
-		if key, _, call, ok := p.mark(f); ok && call == "" && key == k {
-			out = append(out, p.H)
+		if key, step, call, ok := p.mark(f); ok && call == "" && key == k {
+			out = append(out, platform.Member{H: p.H, Tag: platform.Tag{Key: key, Step: step}})
 		}
 	}
 	return out, nil

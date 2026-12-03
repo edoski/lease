@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
@@ -61,6 +62,7 @@ func TestConformance(t *testing.T) {
 		},
 		Helper:    self,
 		Listeners: ssListeners,
+		Hidden:    []string{self, "conformance-helper", "undumpable"},
 	})
 }
 
@@ -86,7 +88,7 @@ func ssListeners(port uint16) ([]int, error) {
 func TestScopeAndSliceStop(t *testing.T) {
 	root := core.AbsPath(t.TempDir())
 	p := newPlatform(t, root, nil)
-	k := core.Key("t2" + strconv.Itoa(100+os.Getpid()%900))
+	k := testKey()
 	self, _ := os.Executable()
 	h, err := p.Spawn(k, "exec-123@456", platform.SpawnSpec{
 		Exe: core.AbsPath(self), Argv: []string{"x", "conformance-helper", "sleep"}, Dir: "/",
@@ -158,12 +160,65 @@ func BenchmarkMembers(b *testing.B) {
 	}
 }
 
+// testKey is a fresh lease key for a test of this run.
+func testKey() core.Key {
+	const abc = "abcdefghijklmnopqrstuvwxyz234567"
+	b := make([]byte, 5)
+	rand.Read(b)
+	for i := range b {
+		b[i] = abc[int(b[i])%32]
+	}
+	return core.Key(b)
+}
+
+// A process the daemon spawned for step a is a's by its stamp, rule 1,
+// even once something moves it into step b's scope, rule 2 (design §6): b's
+// kill leaves it, and no cgroup.kill of b's scope reaches it, since that
+// scope then holds a process that is not b's.
+func TestStampBeforeScope(t *testing.T) {
+	p := newPlatform(t, core.AbsPath(t.TempDir()), nil)
+	k := testKey()
+	t.Cleanup(func() { p.Kill(k, "", "KILL", 0) })
+	self, _ := os.Executable()
+	spec := platform.SpawnSpec{Exe: core.AbsPath(self), Argv: []string{"x", "conformance-helper", "sleep"}, Dir: "/"}
+	b, err := p.Spawn(k, "b", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := p.Spawn(k, "a", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	procs := p.sliceDir(k) + "/" + p.scopeName(k, "b") + "/cgroup.procs"
+	if err := os.WriteFile(procs, []byte(strconv.Itoa(a.Pid)), 0); err != nil {
+		t.Fatalf("moving pid %d into b's scope: %v", a.Pid, err)
+	}
+	if m, _, ok := p.MemberOf(a.Pid); !ok || m != (core.LeaseMark{ID: conformance.ID(k), Step: "a"}) {
+		t.Errorf("MemberOf(%d) in b's scope = %v %v, want step a by its stamp", a.Pid, m, ok)
+	}
+	if err := p.Kill(k, "b", "TERM", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if p.Same(b) {
+		t.Error("step b's own process outlived b's kill")
+	}
+	if !p.Same(a) {
+		t.Error("step a's process died with step b")
+	}
+	if err := p.Kill(k, "a", "TERM", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if p.Same(a) {
+		t.Error("step a's process outlived a's kill")
+	}
+}
+
 // A restart is a step's kill then its spawn: the new process starts while
 // systemd may still hold the emptied scope (design §6, "Restarting step S
 // stops S's members first").
 func TestRestartAfterKill(t *testing.T) {
 	p := newPlatform(t, core.AbsPath(t.TempDir()), nil)
-	k := core.Key("t3" + strconv.Itoa(100+os.Getpid()%900))
+	k := testKey()
 	t.Cleanup(func() { p.Kill(k, "", "KILL", 0) })
 	self, _ := os.Executable()
 	spec := platform.SpawnSpec{Exe: core.AbsPath(self), Argv: []string{"x", "conformance-helper", "sleep"}, Dir: "/"}

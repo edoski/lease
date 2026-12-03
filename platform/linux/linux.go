@@ -47,16 +47,11 @@ type Linux struct {
 	mgrCg string // the user manager's cgroup, e.g. /user.slice/user-1001.slice/user@1001.service
 	base  string // /sys/fs/cgroup + mgrCg + /<prefix>.slice
 
-	mu     sync.Mutex
-	stamps map[int]stamp    // what a spawn or a scan found, until the process exits
-	exits  map[int]*exitBox // the processes this daemon spawned, by pid
-}
+	skip map[string]bool // [members] skip, as /proc/<pid>/exe names each
 
-type stamp struct {
-	h    core.ProcHandle
-	key  core.Key
-	step string
-	call core.CallID
+	mu     sync.Mutex
+	stamps map[int]platform.Member // what a spawn or the closure found, until the process exits
+	exits  map[int]*exitBox        // the processes this daemon spawned, by pid
 }
 
 type exitBox struct {
@@ -82,11 +77,6 @@ func New(cfg Config) (*Linux, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, path := range cfg.Skip { // match the executable as /proc/<pid>/exe names it
-		if real, err := filepath.EvalSymlinks(string(path)); err == nil && real != string(path) {
-			cfg.Skip = append(cfg.Skip, core.AbsPath(real))
-		}
-	}
 	if cfg.IDOf == nil {
 		return nil, errors.New("linux platform: IDOf is required")
 	}
@@ -100,7 +90,7 @@ func New(cfg Config) (*Linux, error) {
 	}
 	return &Linux{
 		cfg: cfg, shim: shim, sd: sd, mgrCg: mgr, base: "/sys/fs/cgroup" + mgr + "/" + cfg.Prefix + ".slice",
-		stamps: map[int]stamp{}, exits: map[int]*exitBox{},
+		skip: platform.SkipSet(cfg.Skip), stamps: map[int]platform.Member{}, exits: map[int]*exitBox{},
 	}, nil
 }
 
@@ -210,7 +200,7 @@ func (p *Linux) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.ProcH
 	h := core.ProcHandle{Pid: proc.Pid, StartUs: st.startUs, Unit: scope}
 	box := &exitBox{start: st.startUs, done: make(chan struct{})}
 	p.mu.Lock()
-	p.stamps[h.Pid] = stamp{h: h, key: k, step: step}
+	p.stamps[h.Pid] = platform.Member{H: h, Tag: platform.Tag{Key: k, Step: step}}
 	p.exits[h.Pid] = box
 	p.mu.Unlock()
 	go p.reap(proc, box, k, scope)
@@ -297,117 +287,63 @@ func (p *Linux) Same(h core.ProcHandle) bool {
 	return ok && !st.dead && h.Same(core.ProcHandle{Pid: h.Pid, StartUs: st.startUs})
 }
 
-// who is one process's membership.
-type who struct {
-	key  core.Key
-	step string
-	call core.CallID
-	unit string // the scope holding it, if any
+// scoped is a process a step's scope holds: rule 2.
+type scoped struct {
+	tag  platform.Tag
+	unit string
 }
 
-// classifier applies §6's four rules, reading each process at most once.
-type classifier struct {
-	p      *Linux
-	scopes map[int]who // rule 2 from the cgroup tree; nil: read each process's cgroup
-	stamps map[int]stamp
-	stats  map[int]stat
-	memo   map[int]*who // nil: no member, or being classified (a cycle is no member)
-	closed map[int]stamp
-}
-
-func (p *Linux) classifier(scopes map[int]who) *classifier {
+// resolver resolves membership over /proc, reading each process at most
+// once and only when a rule needs it. scopes is rule 2 from the cgroup
+// tree; nil reads each process's own cgroup.
+func (p *Linux) resolver(scopes map[int]scoped) *platform.Resolver {
 	p.mu.Lock()
-	stamps := maps.Clone(p.stamps)
+	stamps := slices.Collect(maps.Values(p.stamps))
 	p.mu.Unlock()
-	return &classifier{p: p, scopes: scopes, stamps: stamps, stats: map[int]stat{}, memo: map[int]*who{}, closed: map[int]stamp{}}
+	return platform.NewResolver(p.cfg.Root, p.skip, func(pid int) (platform.Proc, bool) { return p.proc(pid, scopes) }, stamps, p.calls())
 }
 
-func (c *classifier) stat(pid int) (stat, bool) {
-	if st, ok := c.stats[pid]; ok {
-		return st, true
-	}
+// proc reads one live process; false for one gone, a zombie or exiting.
+func (p *Linux) proc(pid int, scopes map[int]scoped) (platform.Proc, bool) {
 	st, ok := readStat(pid)
-	if ok {
-		c.stats[pid] = st
+	if !ok || st.dead {
+		return platform.Proc{}, false
 	}
-	return st, ok
+	x := platform.Proc{H: core.ProcHandle{Pid: pid, StartUs: st.startUs}, Parent: st.ppid, Pgid: st.pgrp}
+	sc, in := scopes[pid]
+	if scopes == nil {
+		if k, step, unit, ok := p.unitOf(readCgroup(pid)); ok {
+			sc, in = scoped{tag: platform.Tag{Key: k, Step: step}, unit: unit}, true
+		}
+	}
+	if in {
+		x.Scope, x.H.Unit = sc.tag, sc.unit
+	}
+	x.Tmpdir, x.Env = readTmp(pid)
+	if !x.Env {
+		x.Foreign = !killable(pid) // another user's process: lease could not stop it
+	}
+	if len(p.skip) > 0 {
+		x.Exe = readExe(pid)
+	}
+	return x, true
 }
 
-// of is pid's membership, by the first rule that holds: its scope, the
-// daemon's stamp, its readable TMPDIR, then for an unreadable environment its
-// parent's or group leader's. A skipped executable and its descendants are
-// no members.
-func (c *classifier) of(pid int) (who, bool) {
-	if w, seen := c.memo[pid]; seen {
-		return deref(w)
-	}
-	c.memo[pid] = nil
-	w, ok := c.rules(pid)
-	if ok && c.p.skipped(pid, c.stat) {
-		ok = false
-	}
-	if ok {
-		c.memo[pid] = &w
-	}
-	return w, ok
-}
-
-func deref(w *who) (who, bool) {
-	if w == nil {
-		return who{}, false
-	}
-	return *w, true
-}
-
-func (c *classifier) rules(pid int) (who, bool) {
-	st, ok := c.stat(pid)
-	if !ok || st.dead || pid <= 1 {
-		return who{}, false
-	}
-	if c.scopes != nil {
-		if w, ok := c.scopes[pid]; ok {
-			return w, true
-		}
-	} else if k, step, unit, ok := c.p.unitOf(readCgroup(pid)); ok {
-		return who{key: k, step: step, unit: unit}, true
-	}
-	if s, ok := c.stamps[pid]; ok && s.h.StartUs == st.startUs {
-		return who{key: s.key, step: s.step, call: s.call}, true
-	}
-	if tmp, readable := readTmp(pid); readable {
-		k, step, call, ok := platform.MarkOfTmp(c.p.cfg.Root, tmp)
-		if !ok {
-			return who{}, false
-		}
-		if k != "" && step == "" { // elsewhere in the lease's folder: the closure names the step
-			for _, up := range []int{st.ppid, st.pgrp} {
-				if u, ok := c.of(up); ok && up != pid && u.key == k && u.step != "" {
-					step = u.step
-					break
-				}
-			}
-		}
-		return who{key: k, step: step, call: call}, true
-	}
-	if !killable(pid) { // another user's process: lease could not stop it
-		return who{}, false
-	}
-	for _, up := range []int{st.ppid, st.pgrp} {
-		if up == pid {
-			continue
-		}
-		if u, ok := c.of(up); ok {
-			w := who{key: u.key, step: u.step, call: u.call}
-			c.closed[pid] = stamp{h: core.ProcHandle{Pid: pid, StartUs: st.startUs}, key: w.key, step: w.step, call: w.call}
-			return w, true
+// calls lists the open calls by their folders, <root>/c/<call>/.
+func (p *Linux) calls() []core.CallID {
+	ents, _ := os.ReadDir(filepath.Join(string(p.cfg.Root), "c"))
+	var out []core.CallID
+	for _, e := range ents {
+		if _, ok := platform.CallHandle(core.CallID(e.Name())); ok && e.IsDir() {
+			out = append(out, core.CallID(e.Name()))
 		}
 	}
-	return who{}, false
+	return out
 }
 
 // scopes lists the processes in every step scope under the prefix's slice.
-func (p *Linux) scopes() (map[int]who, error) {
-	out := map[int]who{}
+func (p *Linux) scopes() (map[int]scoped, error) {
+	out := map[int]scoped{}
 	sls, err := os.ReadDir(p.base)
 	if errors.Is(err, fs.ErrNotExist) {
 		return out, nil
@@ -429,15 +365,15 @@ func (p *Linux) scopes() (map[int]who, error) {
 				continue
 			}
 			for _, pid := range cgroupProcs(p.base + "/" + sl.Name() + "/" + sc.Name()) {
-				out[pid] = who{key: k, step: step, unit: unit}
+				out[pid] = scoped{tag: platform.Tag{Key: k, Step: step}, unit: unit}
 			}
 		}
 	}
 	return out, nil
 }
 
-// scan classifies every live process.
-func (p *Linux) scan() (map[int]stamp, error) {
+// scan resolves every live process.
+func (p *Linux) scan() (map[int]platform.Member, error) {
 	scopes, err := p.scopes()
 	if err != nil {
 		return nil, err
@@ -446,107 +382,87 @@ func (p *Linux) scan() (map[int]stamp, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := p.classifier(scopes)
-	out := map[int]stamp{}
+	r := p.resolver(scopes)
+	out := map[int]platform.Member{}
 	for _, pid := range pids {
-		if w, ok := c.of(pid); ok {
-			st, _ := c.stat(pid)
-			out[pid] = stamp{h: core.ProcHandle{Pid: pid, StartUs: st.startUs, Unit: w.unit}, key: w.key, step: w.step, call: w.call}
+		if m, ok := r.Of(pid); ok {
+			out[pid] = m
 		}
 	}
-	p.remember(c.closed)
+	p.remember(r.Closed())
 	return out, nil
-}
-
-// skipped: pid's executable, or an ancestor's, is in [members] skip.
-func (p *Linux) skipped(pid int, statOf func(int) (stat, bool)) bool {
-	if len(p.cfg.Skip) == 0 {
-		return false
-	}
-	for depth := 0; pid > 1 && depth < 64; depth++ {
-		if slices.Contains(p.cfg.Skip, core.AbsPath(readExe(pid))) {
-			return true
-		}
-		st, ok := statOf(pid)
-		if !ok {
-			return false
-		}
-		pid = st.ppid
-	}
-	return false
 }
 
 // remember keeps what the closure found (rule 4) until the process exits,
 // so a process whose parent exits after a scan stays a member. A TMPDIR or
 // a scope is read again each time.
-func (p *Linux) remember(closed map[int]stamp) {
+func (p *Linux) remember(closed []platform.Member) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for pid, s := range p.stamps {
-		if p.exits[pid] == nil && !p.Same(s.h) {
+		if p.exits[pid] == nil && !p.Same(s.H) {
 			delete(p.stamps, pid)
 		}
 	}
-	for pid, s := range closed {
-		if _, ok := p.stamps[pid]; !ok {
-			p.stamps[pid] = s
+	for _, m := range closed {
+		if _, ok := p.stamps[m.H.Pid]; !ok {
+			p.stamps[m.H.Pid] = m
 		}
 	}
 }
 
-func (p *Linux) Members(k core.Key) ([]core.ProcHandle, error) {
+// Members is every live process of the lease and its step, ordered by pid.
+func (p *Linux) Members(k core.Key) ([]platform.Member, error) {
+	return p.where(func(t platform.Tag) bool { return t.Call == "" && t.Key == k })
+}
+
+func (p *Linux) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
+	r := p.resolver(nil)
+	m, ok := r.Of(pid)
+	p.remember(r.Closed())
+	if !ok {
+		return nil, core.ProcHandle{}, false
+	}
+	if m.Call != "" {
+		return core.CallMark{ID: m.Call}, m.H, true
+	}
+	id, known := p.cfg.IDOf(m.Key)
+	if !known {
+		return nil, core.ProcHandle{}, false
+	}
+	return core.LeaseMark{ID: id, Step: m.Step}, m.H, true
+}
+
+// where is every member whose tag matches, ordered by pid.
+func (p *Linux) where(match func(platform.Tag) bool) ([]platform.Member, error) {
 	found, err := p.scan()
 	if err != nil {
 		return nil, err
 	}
-	var out []core.ProcHandle
-	for _, s := range found {
-		if s.key == k {
-			out = append(out, s.h)
+	var out []platform.Member
+	for _, m := range found {
+		if match(m.Tag) {
+			out = append(out, m)
 		}
 	}
-	slices.SortFunc(out, func(a, b core.ProcHandle) int { return a.Pid - b.Pid })
+	slices.SortFunc(out, func(a, b platform.Member) int { return a.H.Pid - b.H.Pid })
 	return out, nil
-}
-
-func (p *Linux) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
-	c := p.classifier(nil)
-	w, ok := c.of(pid)
-	p.remember(c.closed)
-	if !ok {
-		return nil, core.ProcHandle{}, false
-	}
-	st, _ := c.stat(pid)
-	h := core.ProcHandle{Pid: pid, StartUs: st.startUs, Unit: w.unit}
-	if w.call != "" {
-		return core.CallMark{ID: w.call}, h, true
-	}
-	id, known := p.cfg.IDOf(w.key)
-	if !known {
-		return nil, core.ProcHandle{}, false
-	}
-	return core.LeaseMark{ID: id, Step: w.step}, h, true
 }
 
 // ---------- Kill ----------
 
+// targets is the members of the step ("" the whole lease), by pid.
 func (p *Linux) targets(k core.Key, step string) (map[int]core.ProcHandle, error) {
-	return p.where(func(s stamp) bool { return s.call == "" && s.key == k && (step == "" || s.step == step) })
+	return p.byPid(func(t platform.Tag) bool { return t.Call == "" && t.Key == k && (step == "" || t.Step == step) })
 }
 
-// where is every member whose mark matches.
-func (p *Linux) where(match func(stamp) bool) (map[int]core.ProcHandle, error) {
-	found, err := p.scan()
-	if err != nil {
-		return nil, err
-	}
+func (p *Linux) byPid(match func(platform.Tag) bool) (map[int]core.ProcHandle, error) {
+	ms, err := p.where(match)
 	out := map[int]core.ProcHandle{}
-	for pid, s := range found {
-		if match(s) {
-			out[pid] = s.h
-		}
+	for _, m := range ms {
+		out[m.H.Pid] = m.H
 	}
-	return out, nil
+	return out, err
 }
 
 // KillCall stops everything carrying the call's mark: sig by verified
@@ -558,7 +474,9 @@ func (p *Linux) KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([
 	if err != nil {
 		return nil, err
 	}
-	of := func() (map[int]core.ProcHandle, error) { return p.where(func(s stamp) bool { return s.call == c }) }
+	of := func() (map[int]core.ProcHandle, error) {
+		return p.byPid(func(t platform.Tag) bool { return t.Call == c })
+	}
 	t, err := of()
 	if err != nil {
 		return nil, err
