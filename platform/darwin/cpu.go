@@ -82,11 +82,12 @@ func (d *Darwin) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, er
 		out[c] = 0
 	}
 	for _, m := range found {
-		if !slices.Contains(calls, m.Call) {
+		ct, ok := m.Tag.(platform.CallTag)
+		if !ok || !slices.Contains(calls, ct.Call) {
 			continue
 		}
 		if t, ok := cpuOf(m.H); ok {
-			out[m.Call] += t
+			out[ct.Call] += t
 		}
 	}
 	return out, nil

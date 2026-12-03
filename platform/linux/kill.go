@@ -29,7 +29,7 @@ func (p *Linux) Kill(k core.Key, step string, sig core.Signal, grace time.Durati
 	_, err := platform.Kill{
 		What: fmt.Sprintf("%s/%s", k, step),
 		Targets: func() ([]platform.Member, error) {
-			return p.where(func(t platform.Tag) bool { return t.Call == "" && t.Key == k && (step == "" || t.Step == step) })
+			return p.where(func(t platform.Tag) bool { return platform.InLease(t, k, step) })
 		},
 		Same: p.Same, Send: p.signal,
 		BeforeKill: func(ms []platform.Member) {

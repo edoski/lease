@@ -102,9 +102,9 @@ func printJSON(v any) {
 // admitted is the call whose folder the caller's TMPDIR lies in, if any:
 // the call tree it belongs to (§4.4).
 func admitted(root core.AbsPath) string {
-	_, _, call, ok := platform.MarkOfTmp(root, os.Getenv("TMPDIR"))
-	if ok && call != "" {
-		return string(call)
+	t, _ := platform.MarkOfTmp(root, os.Getenv("TMPDIR"))
+	if c, ok := t.(platform.CallTag); ok {
+		return string(c.Call)
 	}
 	return ""
 }

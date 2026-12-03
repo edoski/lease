@@ -88,7 +88,7 @@ func (p *Linux) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.ProcH
 	h := core.ProcHandle{Pid: proc.Pid, StartUs: st.startUs, Unit: scope}
 	box := &exitBox{start: st.startUs, done: make(chan struct{})}
 	p.mu.Lock()
-	p.stamps[h.Pid] = platform.Member{H: h, Tag: platform.Tag{Key: k, Step: step}}
+	p.stamps[h.Pid] = platform.Member{H: h, Tag: platform.StepTag{Key: k, Step: step}}
 	p.exits[h.Pid] = box
 	p.mu.Unlock()
 	go p.reap(proc, box, k, scope)

@@ -17,23 +17,54 @@ type Proc struct {
 	Exe          string // the executable's path; "" when unreadable
 	Env          bool   // its initial environment is readable
 	Tmpdir       string // TMPDIR of that environment; "" when unreadable or unset
-	Scope        Tag    // Linux: the step whose scope holds it (rule 2); zero elsewhere
+	Scope        Tag    // Linux: the step whose scope holds it (rule 2); nil elsewhere
 	Foreign      bool   // another user's: no signal from lease reaches it
 }
 
-// Tag is what a member belongs to: a step of a lease (Step "" when its
-// TMPDIR names the lease and no closure gives a step), or a call.
-type Tag struct {
+//go-sumtype:decl Tag
+
+// Tag is what a member belongs to: a step of a lease, or a call.
+type Tag interface{ tag() }
+
+// StepTag: step Step of the lease keyed Key; Step is "" when its TMPDIR
+// names the lease and no closure gives a step.
+type StepTag struct {
 	Key  core.Key
 	Step string
-	Call core.CallID
+}
+
+// CallTag: what a call's command runs.
+type CallTag struct{ Call core.CallID }
+
+func (StepTag) tag() {}
+func (CallTag) tag() {}
+
+// InLease: t is a member of the lease keyed k, of its step when step is
+// set.
+func InLease(t Tag, k core.Key, step string) bool {
+	s, ok := t.(StepTag)
+	return ok && s.Key == k && (step == "" || s.Step == step)
+}
+
+// MarkOf is t's mark: a call's, or a step's of the lease idOf names its
+// key; false for a key no lease has.
+func MarkOf(t Tag, idOf func(core.Key) (core.LeaseID, bool)) (core.Mark, bool) {
+	switch t := t.(type) {
+	case CallTag:
+		return core.CallMark{ID: t.Call}, true
+	case StepTag:
+		if id, ok := idOf(t.Key); ok {
+			return core.LeaseMark{ID: id, Step: t.Step}, true
+		}
+	}
+	return nil, false
 }
 
 // Member is a live process, its tag and its command's name.
 type Member struct {
 	H    core.ProcHandle
 	Name string
-	Tag
+	Tag  Tag
 }
 
 // Handles is the members' handles, in their order.
@@ -151,31 +182,32 @@ func (r *Resolver) of(pid int) (Tag, bool) {
 func (r *Resolver) rules(pid int) (Tag, bool) {
 	p := r.get(pid)
 	if p == nil || r.isSkipped(pid, 0) {
-		return Tag{}, false
+		return nil, false
 	}
 	if s, ok := r.stamps[pid]; ok && s.H.Same(p.H) {
 		return s.Tag, true
 	}
-	if p.Scope != (Tag{}) {
+	if p.Scope != nil {
 		return p.Scope, true
 	}
 	if p.Env {
-		k, step, call, ok := MarkOfTmp(r.root, p.Tmpdir)
+		t, ok := MarkOfTmp(r.root, p.Tmpdir)
 		if !ok {
-			return Tag{}, false
+			return nil, false
 		}
-		if call == "" && step == "" { // elsewhere in the lease's folder: the closure names the step
+		if s, lease := t.(StepTag); lease && s.Step == "" { // elsewhere in the lease's folder: the closure names the step
 			for _, up := range ups(p) {
-				if u, ok := r.of(up); ok && u.Call == "" && u.Key == k && u.Step != "" {
-					step = u.Step
-					break
+				if u, ok := r.of(up); ok {
+					if us, ok := u.(StepTag); ok && us.Key == s.Key && us.Step != "" {
+						return us, true
+					}
 				}
 			}
 		}
-		return Tag{Key: k, Step: step, Call: call}, true
+		return t, true
 	}
 	if p.Foreign {
-		return Tag{}, false
+		return nil, false
 	}
 	t, ok := r.closure(p)
 	if ok {
@@ -186,14 +218,14 @@ func (r *Resolver) rules(pid int) (Tag, bool) {
 
 func (r *Resolver) closure(p *Proc) (Tag, bool) {
 	if id, ok := r.clis[p.Parent]; ok {
-		return Tag{Call: id}, true
+		return CallTag{id}, true
 	}
 	for _, up := range ups(p) {
 		if t, ok := r.of(up); ok {
 			return t, true
 		}
 	}
-	return Tag{}, false
+	return nil, false
 }
 
 // ups is the processes whose tag p's closure takes: its parent, then its

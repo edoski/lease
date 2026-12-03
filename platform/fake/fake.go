@@ -242,7 +242,7 @@ func (p *Proc) end(x core.ExitInfo) {
 
 // mark is the process's mark, read from its TMPDIR as the real platforms'
 // third rule reads it.
-func (p *Proc) mark(f *Platform) (core.Key, string, core.CallID, bool) {
+func (p *Proc) mark(f *Platform) (platform.Tag, bool) {
 	return platform.MarkOfTmp(f.root, p.Getenv("TMPDIR"))
 }
 
@@ -271,8 +271,8 @@ func (f *Platform) Members(k core.Key) ([]platform.Member, error) {
 	defer f.mu.Unlock()
 	var out []platform.Member
 	for _, p := range f.live() {
-		if key, step, call, ok := p.mark(f); ok && call == "" && key == k {
-			out = append(out, platform.Member{H: p.H, Name: p.Name(), Tag: platform.Tag{Key: key, Step: step}})
+		if t, ok := p.mark(f); ok && platform.InLease(t, k, "") {
+			out = append(out, platform.Member{H: p.H, Name: p.Name(), Tag: t})
 		}
 	}
 	return out, nil
@@ -285,18 +285,15 @@ func (f *Platform) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
 	if p == nil || p.exit != nil {
 		return nil, core.ProcHandle{}, false
 	}
-	key, step, call, ok := p.mark(f)
-	switch {
-	case !ok:
-		return nil, core.ProcHandle{}, false
-	case call != "":
-		return core.CallMark{ID: call}, p.H, true
-	}
-	id, ok := f.idOf(key)
+	t, ok := p.mark(f)
 	if !ok {
 		return nil, core.ProcHandle{}, false
 	}
-	return core.LeaseMark{ID: id, Step: step}, p.H, true
+	mark, ok := platform.MarkOf(t, f.idOf)
+	if !ok {
+		return nil, core.ProcHandle{}, false
+	}
+	return mark, p.H, true
 }
 
 func (f *Platform) Kill(k core.Key, step string, sig core.Signal, grace time.Duration) error {
@@ -313,7 +310,7 @@ func (f *Platform) Kill(k core.Key, step string, sig core.Signal, grace time.Dur
 		}
 	}
 	for _, p := range f.live() {
-		if key, st, call, ok := p.mark(f); ok && call == "" && key == k && (step == "" || st == step) {
+		if t, ok := p.mark(f); ok && platform.InLease(t, k, step) {
 			p.end(core.ExitInfo{Code: 128 + int(s), Signal: sig, ByLease: true})
 		}
 	}
@@ -333,8 +330,8 @@ func (f *Platform) KillCall(c core.CallID, groups []core.ProcHandle, sig core.Si
 	procs := f.table()
 	marked := map[int]platform.Member{}
 	for _, p := range f.live() {
-		if key, step, call, ok := p.mark(f); ok {
-			marked[p.H.Pid] = platform.Member{H: p.H, Name: p.Name(), Tag: platform.Tag{Key: key, Step: step, Call: call}}
+		if t, ok := p.mark(f); ok {
+			marked[p.H.Pid] = platform.Member{H: p.H, Name: p.Name(), Tag: t}
 		}
 	}
 	found := platform.CallTargets(procs, marked, c, groups)
@@ -455,8 +452,10 @@ func (f *Platform) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, 
 		out[c] = 0
 	}
 	for _, p := range f.live() {
-		if _, _, call, ok := p.mark(f); ok && slices.Contains(calls, call) {
-			out[call] += p.cpu.read(now)
+		if t, ok := p.mark(f); ok {
+			if ct, ok := t.(platform.CallTag); ok && slices.Contains(calls, ct.Call) {
+				out[ct.Call] += p.cpu.read(now)
+			}
 		}
 	}
 	return out, nil

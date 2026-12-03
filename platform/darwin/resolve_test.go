@@ -9,7 +9,7 @@ import (
 
 func hd(pid int) core.ProcHandle { return core.ProcHandle{Pid: pid, StartUs: int64(pid) * 10} }
 
-var web = platform.Tag{Key: "aaaaa", Step: "web"}
+var web platform.Tag = platform.StepTag{Key: "aaaaa", Step: "web"}
 
 func st(h core.ProcHandle, seq uint64) stamp {
 	return stamp{Member: platform.Member{H: h, Tag: web}, seq: seq}

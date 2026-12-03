@@ -21,9 +21,9 @@ func p(pid, ppid, pgid int, tmpdir string) Proc {
 func hd(pid int) core.ProcHandle { return core.ProcHandle{Pid: pid, StartUs: int64(pid) * 10} }
 
 var (
-	web    = Tag{Key: "aaaaa", Step: "web"}
-	api    = Tag{Key: "aaaaa", Step: "api"}
-	onCall = Tag{Call: "500@5000"}
+	web    Tag = StepTag{Key: "aaaaa", Step: "web"}
+	api    Tag = StepTag{Key: "aaaaa", Step: "api"}
+	onCall Tag = CallTag{Call: "500@5000"}
 )
 
 func TestResolve(t *testing.T) {
@@ -69,7 +69,7 @@ func TestResolve(t *testing.T) {
 		}
 	}
 	want := map[int]Tag{
-		100: web, 101: web, 102: web, 104: web, 105: {Key: "aaaaa"},
+		100: web, 101: web, 102: web, 104: web, 105: StepTag{Key: "aaaaa"},
 		106: api, 107: api, 300: onCall, 501: onCall,
 		1000: web, 1001: api,
 	}

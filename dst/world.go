@@ -159,17 +159,11 @@ func (w *World) memberOf(p *wproc) (core.Mark, bool) {
 
 // markOfTmp reads a TMPDIR by the platform's own rule (platform.MarkOfTmp).
 func (w *World) markOfTmp(tmp string) (core.Mark, bool) {
-	k, step, call, ok := platform.MarkOfTmp(root, tmp)
-	switch {
-	case !ok:
+	t, ok := platform.MarkOfTmp(root, tmp)
+	if !ok {
 		return nil, false
-	case call != "":
-		return core.CallMark{ID: call}, true
 	}
-	if id, ok := w.sim.leaseByKey(k); ok {
-		return core.LeaseMark{ID: id, Step: step}, true
-	}
-	return nil, false
+	return platform.MarkOf(t, w.sim.leaseByKey)
 }
 
 func handlesOf(run core.StepRun) []core.ProcHandle {
@@ -363,15 +357,14 @@ func (w *World) Leftovers() (world.Leftovers, error) {
 		add(core.Key(k), "")
 	}
 	for _, pid := range sortedPids(w.procs) {
-		k, step, call, ok := platform.MarkOfTmp(root, w.procs[pid].tmpdir)
-		switch {
-		case !ok:
-		case call != "":
-			if !slices.Contains(out.Calls, call) {
-				out.Calls = append(out.Calls, call)
+		t, _ := platform.MarkOfTmp(root, w.procs[pid].tmpdir)
+		switch t := t.(type) {
+		case platform.CallTag:
+			if !slices.Contains(out.Calls, t.Call) {
+				out.Calls = append(out.Calls, t.Call)
 			}
-		default:
-			add(k, step)
+		case platform.StepTag:
+			add(t.Key, t.Step)
 		}
 	}
 	for _, ref := range slices.Sorted(maps.Keys(w.objects)) {

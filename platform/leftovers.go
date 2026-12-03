@@ -19,8 +19,8 @@ func Leftovers(p Platform, folders world.Leftovers) (world.Leftovers, error) {
 			return out, err
 		}
 		for _, m := range ms {
-			if m.Step != "" && !slices.Contains(out.Leases[k], m.Step) {
-				out.Leases[k] = append(out.Leases[k], m.Step)
+			if s, ok := m.Tag.(StepTag); ok && s.Step != "" && !slices.Contains(out.Leases[k], s.Step) {
+				out.Leases[k] = append(out.Leases[k], s.Step)
 			}
 		}
 	}

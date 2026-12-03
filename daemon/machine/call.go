@@ -180,7 +180,7 @@ func (m *Machine) stepMembers(k core.Key, step string) []core.ProcHandle {
 	}
 	var out []core.ProcHandle
 	for _, x := range ms {
-		if x.Step == step {
+		if x.Tag == (platform.StepTag{Key: k, Step: step}) {
 			out = append(out, x.H)
 		}
 	}

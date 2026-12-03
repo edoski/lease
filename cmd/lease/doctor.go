@@ -457,7 +457,7 @@ func postmasters(procs map[int]proc) []int {
 func cwdsIn(root core.AbsPath) map[int]string {
 	out := map[int]string{}
 	for pid, cwd := range cwds() {
-		if _, _, _, in := platform.MarkOfTmp(root, cwd); in && pid != os.Getpid() {
+		if _, in := platform.MarkOfTmp(root, cwd); in && pid != os.Getpid() {
 			out[pid] = cwd
 		}
 	}

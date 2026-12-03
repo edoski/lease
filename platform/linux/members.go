@@ -46,7 +46,7 @@ func (p *Linux) proc(pid int, scopes map[int]scoped) (platform.Proc, bool) {
 	sc, in := scopes[pid]
 	if scopes == nil {
 		if k, step, unit, ok := p.unitOf(readCgroup(pid)); ok {
-			sc, in = scoped{tag: platform.Tag{Key: k, Step: step}, unit: unit}, true
+			sc, in = scoped{tag: platform.StepTag{Key: k, Step: step}, unit: unit}, true
 		}
 	}
 	if in {
@@ -98,7 +98,7 @@ func (p *Linux) scopes() (map[int]scoped, error) {
 				continue
 			}
 			for _, pid := range cgroupProcs(p.base + "/" + sl.Name() + "/" + sc.Name()) {
-				out[pid] = scoped{tag: platform.Tag{Key: k, Step: step}, unit: unit}
+				out[pid] = scoped{tag: platform.StepTag{Key: k, Step: step}, unit: unit}
 			}
 		}
 	}
@@ -150,7 +150,7 @@ func (p *Linux) remember(closed []platform.Member) {
 
 // Members is every live process of the lease and its step, ordered by pid.
 func (p *Linux) Members(k core.Key) ([]platform.Member, error) {
-	return p.where(func(t platform.Tag) bool { return t.Call == "" && t.Key == k })
+	return p.where(func(t platform.Tag) bool { return platform.InLease(t, k, "") })
 }
 
 func (p *Linux) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
@@ -160,14 +160,11 @@ func (p *Linux) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
 	if !ok {
 		return nil, core.ProcHandle{}, false
 	}
-	if m.Call != "" {
-		return core.CallMark{ID: m.Call}, m.H, true
-	}
-	id, known := p.cfg.IDOf(m.Key)
+	mark, known := platform.MarkOf(m.Tag, p.cfg.IDOf)
 	if !known {
 		return nil, core.ProcHandle{}, false
 	}
-	return core.LeaseMark{ID: id, Step: m.Step}, m.H, true
+	return mark, m.H, true
 }
 
 // where is every member whose tag matches, ordered by pid.

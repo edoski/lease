@@ -128,7 +128,7 @@ func (d *Darwin) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.Proc
 	d.kids[h.Pid] = c // before Spawn returns, so Watch finds it
 	go d.reap(pr, c)
 	d.seq++
-	stamps := append(slices.Clone(d.stamps), stamp{Member: platform.Member{H: h, Tag: platform.Tag{Key: k, Step: step}}, seq: d.seq})
+	stamps := append(slices.Clone(d.stamps), stamp{Member: platform.Member{H: h, Tag: platform.StepTag{Key: k, Step: step}}, seq: d.seq})
 	if err := writeStamps(d.stampsPath(), stamps); err != nil {
 		unix.Kill(h.Pid, unix.SIGKILL) // a spawn a restarted daemon could not adopt is no spawn
 		return core.ProcHandle{}, err
@@ -157,7 +157,7 @@ func (d *Darwin) Members(k core.Key) ([]platform.Member, error) {
 
 // of is the lease's members, or one step's when step is set.
 func (d *Darwin) of(k core.Key, step string) ([]platform.Member, error) {
-	return d.where(func(t platform.Tag) bool { return t.Call == "" && t.Key == k && (step == "" || t.Step == step) })
+	return d.where(func(t platform.Tag) bool { return platform.InLease(t, k, step) })
 }
 
 // where is every member whose tag matches, ordered by pid.
@@ -185,14 +185,11 @@ func (d *Darwin) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
 	if !ok {
 		return nil, core.ProcHandle{}, false
 	}
-	if m.Call != "" {
-		return core.CallMark{ID: m.Call}, m.H, true
-	}
-	id, ok := d.cfg.IDOf(m.Key)
+	mark, ok := platform.MarkOf(m.Tag, d.cfg.IDOf)
 	if !ok {
 		return nil, core.ProcHandle{}, false
 	}
-	return core.LeaseMark{ID: id, Step: m.Step}, m.H, true
+	return mark, m.H, true
 }
 
 // scan reads the process table once, resolves membership, and remembers
@@ -349,7 +346,13 @@ type stampRec struct {
 func writeStamps(path string, stamps []stamp) error {
 	recs := make([]stampRec, len(stamps))
 	for i, s := range stamps {
-		recs[i] = stampRec{Pid: s.H.Pid, Start: s.H.StartUs, Key: s.Key, Step: s.Step, Call: s.Call}
+		recs[i] = stampRec{Pid: s.H.Pid, Start: s.H.StartUs}
+		switch t := s.Tag.(type) {
+		case platform.StepTag:
+			recs[i].Key, recs[i].Step = t.Key, t.Step
+		case platform.CallTag:
+			recs[i].Call = t.Call
+		}
 	}
 	b, err := json.Marshal(recs)
 	if err != nil {
@@ -376,7 +379,11 @@ func readStamps(path string) ([]stamp, error) {
 	}
 	out := make([]stamp, len(recs))
 	for i, r := range recs {
-		out[i] = stamp{Member: platform.Member{H: core.ProcHandle{Pid: r.Pid, StartUs: r.Start}, Tag: platform.Tag{Key: r.Key, Step: r.Step, Call: r.Call}}}
+		var t platform.Tag = platform.StepTag{Key: r.Key, Step: r.Step}
+		if r.Call != "" {
+			t = platform.CallTag{Call: r.Call}
+		}
+		out[i] = stamp{Member: platform.Member{H: core.ProcHandle{Pid: r.Pid, StartUs: r.Start}, Tag: t}}
 	}
 	return out, nil
 }

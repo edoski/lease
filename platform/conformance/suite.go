@@ -231,7 +231,7 @@ func (s *suite) membership(t *testing.T) {
 	}
 	got := pids(platform.Handles(ms))
 	for _, m := range ms {
-		if want, ok := map[int]string{daemon: "up", carrier.Process.Pid: "carrier"}[m.H.Pid]; ok && (m.Step != want || m.Key != k || m.Call != "") {
+		if want, ok := map[int]string{daemon: "up", carrier.Process.Pid: "carrier"}[m.H.Pid]; ok && m.Tag != (platform.StepTag{Key: k, Step: want}) {
 			t.Errorf("Members gives pid %d as %+v, want step %s of %s", m.H.Pid, m.Tag, want, k)
 		}
 	}

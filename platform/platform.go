@@ -120,22 +120,22 @@ func CheckStep(k core.Key, step string) error {
 }
 
 // MarkOfTmp reads a TMPDIR under root: a step's mark names its lease and
-// step; elsewhere in a lease's folder it names the lease alone (step "");
+// step; elsewhere in a lease's folder it names the lease alone (Step "");
 // a call's folder names the call. Anything else names nothing.
-func MarkOfTmp(root core.AbsPath, tmp string) (k core.Key, step string, call core.CallID, ok bool) {
+func MarkOfTmp(root core.AbsPath, tmp string) (Tag, bool) {
 	rest, under := strings.CutPrefix(filepath.Clean(tmp)+"/", string(root)+"/")
 	if !under {
-		return "", "", "", false
+		return nil, false
 	}
 	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
 	key, isKey := core.ParseKey(parts[0])
 	switch {
 	case parts[0] == "c" && len(parts) >= 2:
-		return "", "", core.CallID(parts[1]), true
+		return CallTag{core.CallID(parts[1])}, true
 	case !isKey:
-		return "", "", "", false
+		return nil, false
 	case len(parts) >= 3 && parts[1] == "tmp":
-		return key, parts[2], "", true
+		return StepTag{key, parts[2]}, true
 	}
-	return key, "", "", true
+	return StepTag{Key: key}, true
 }

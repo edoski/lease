@@ -19,7 +19,7 @@ func CallTargets(procs []Proc, found map[int]Member, c core.CallID, groups []cor
 	for _, p := range procs {
 		m, member := found[p.H.Pid]
 		switch {
-		case member && m.Call == c:
+		case member && m.Tag == (CallTag{c}):
 			out = append(out, m)
 		case in[p.H.Pid]:
 			out = append(out, Member{H: p.H, Name: p.Name, Tag: m.Tag})
