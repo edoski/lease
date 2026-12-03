@@ -124,6 +124,10 @@ func (d *Daemon) get(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 		refuse(c, r, rf)
 		return
 	}
+	if r.For != "" && r.For != "parent" && r.For != "root" {
+		refuse(c, r, &core.Refusal{Class: core.ClassRefused, Cause: "bad params: --for takes parent or root", Next: "lease get without --for"})
+		return
+	}
 	var call core.CallID
 	if r.InCall {
 		id, ok := callOf(peer)

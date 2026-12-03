@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -291,20 +292,26 @@ func parse(args []string, valued map[string]bool) (parsed, error) {
 	return p, nil
 }
 
-func maxFlag(p parsed) float64 {
-	if v, ok := p.flags["max"]; ok {
-		f, err := strconv.ParseFloat(v, 64)
-		if err == nil {
-			return f
-		}
-	}
-	return 0
+// seconds reads --max: a number of seconds over 0. ok is false for any
+// other value, which the verb refuses rather than read as the default.
+func seconds(v string) (float64, bool) {
+	f, err := strconv.ParseFloat(v, 64)
+	return f, err == nil && f > 0 && !math.IsInf(f, 0)
 }
+
+// badMax refuses a --max that is no number of seconds over 0.
+func badMax(next string) { refused("bad params: --max takes seconds, a number over 0", next) }
 
 func get(args []string) int {
 	p, err := parse(args, map[string]bool{"for": true, "max": true})
 	if err != nil || p.target == "" {
 		refused("bad params: "+errOr(err, "no target"), "lease get <recipe|kind|lease-id> [k=v…]")
+	}
+	max := 0.0
+	if v, ok := p.flags["max"]; ok {
+		if max, ok = seconds(v); !ok {
+			badMax("lease get <recipe|kind|lease-id> [k=v…]")
+		}
 	}
 	c := newClient()
 	owner := c.owner()
@@ -312,7 +319,7 @@ func get(args []string) int {
 		refused(c.cfg.NoOwner(), "lease run "+p.target+" -- <cmd>")
 	}
 	ctx := context()
-	rep := c.do(&wire.Request{Op: wire.OpGet, Owner: owner, For: p.flags["for"], Target: p.target, Params: p.params, Args: p.args, Max: maxFlag(p), Ctx: ctx}, nil, nil)
+	rep := c.do(&wire.Request{Op: wire.OpGet, Owner: owner, For: p.flags["for"], Target: p.target, Params: p.params, Args: p.args, Max: max, Ctx: ctx}, nil, nil)
 	_, js := p.flags["json"]
 	return printGet(rep, js)
 }
@@ -400,9 +407,16 @@ func logs(args []string) int {
 	r := &wire.Request{Op: wire.OpLogs}
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
-		case a == "--tail" && i+1 < len(args):
-			i++
-			r.Tail, _ = strconv.Atoi(args[i])
+		case a == "--tail":
+			n := 0
+			if i+1 < len(args) {
+				i++
+				n, _ = strconv.Atoi(args[i])
+			}
+			if n < 1 {
+				refused("bad params: --tail takes a number of lines over 0", "lease logs <lease> [step] [--tail N] [--grep TEXT]")
+			}
+			r.Tail = n
 		case a == "--grep" && i+1 < len(args):
 			i++
 			r.Grep = args[i]

@@ -144,11 +144,16 @@ func run(args []string) int {
 			ports = append(ports, strings.Split(pre[i], ",")...)
 		case strings.HasPrefix(a, "--ports="):
 			ports = append(ports, strings.Split(strings.TrimPrefix(a, "--ports="), ",")...)
-		case a == "--max" && i+1 < len(pre):
-			i++
-			max, _ = strconv.ParseFloat(pre[i], 64)
-		case strings.HasPrefix(a, "--max="):
-			max, _ = strconv.ParseFloat(strings.TrimPrefix(a, "--max="), 64)
+		case a == "--max" || strings.HasPrefix(a, "--max="):
+			v, has := strings.CutPrefix(a, "--max=")
+			if !has && i+1 < len(pre) {
+				i++
+				v = pre[i]
+			}
+			var ok bool
+			if max, ok = seconds(v); !ok {
+				badMax("lease run <recipe> -- <cmd…>")
+			}
 		case strings.HasPrefix(a, "-") && len(targets) > 0:
 			passed = append(passed, a)
 		case strings.HasPrefix(a, "-"):

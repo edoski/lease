@@ -132,3 +132,29 @@ func TestAnOwnerThatDoesNotParseIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A flag's bad value is refused, never read as its default: --max and
+// --tail that do not parse were the default, and --for took anything but
+// root as parent.
+func TestABadFlagValueIsRefused(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	h := newLines(t, buildCLI(t), lineCase{name: t.Name(), toml: devToml})
+	defer h.stop()
+	run("get", "dev")(h)
+	for args, want := range map[string]string{
+		"get --max soon dev":                 "lease: refused: bad params: --max takes seconds, a number over 0; next: lease get <recipe|kind|lease-id> [k=v…]",
+		"get --max -5 dev":                   "lease: refused: bad params: --max takes seconds, a number over 0; next: lease get <recipe|kind|lease-id> [k=v…]",
+		"run --max=soon -- true":             "lease: refused: bad params: --max takes seconds, a number over 0; next: lease run <recipe> -- <cmd…>",
+		"logs dev --tail many":               "lease: refused: bad params: --tail takes a number of lines over 0; next: lease logs <lease> [step] [--tail N] [--grep TEXT]",
+		"logs dev --tail":                    "lease: refused: bad params: --tail takes a number of lines over 0; next: lease logs <lease> [step] [--tail N] [--grep TEXT]",
+		"get --for grandparent dev name=dv2": "lease: refused: bad params: --for takes parent or root; next: lease get without --for",
+	} {
+		h.out.Reset()
+		h.cli(strings.Fields(args)...)
+		if got := h.out.String(); !strings.Contains(got, want+"\nexit 2\n") {
+			t.Errorf("got\n%swant\n%s", got, want)
+		}
+	}
+}
