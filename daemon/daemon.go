@@ -80,7 +80,7 @@ type Daemon struct {
 	samp      sampler                        // every call's CPU, recorded (sampler.go)
 	wakeAt    core.Instant                   // the admission deadline wakeTimer is armed for
 	wakeTimer *time.Timer
-	work      workBook // <root>/work.json, read at first need
+	work      *workBook // <root>/work.json, read at first need
 	exiting   bool
 
 	// read off the loop too, each guarding itself

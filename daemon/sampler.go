@@ -1,8 +1,10 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -152,28 +154,94 @@ func (d *Daemon) sampled(now time.Time, cpu platform.CPUTimes, trees map[core.Ca
 	s.last = view.CPU{Cores: cpu.Cores, Busy: core.Milli(uint64(cpu.Cores) * 1000 * busy / (busy + idle))}
 }
 
-// workBook is what each run used, by work key: <root>/work.json.
-type workBook map[string]core.Milli
+// maxWorks is how many work keys work.json keeps: the most recently run.
+// A key is a program and its first argument, so a machine meets tens in
+// a week (inferred); 500 keeps months of them and bounds the file, which
+// each run's end rewrites, near 256 KB at the longest key.
+const maxWorks = 500
+
+// workBook is what each run used, by work key: <root>/work.json, one JSON
+// object whose members run from the least recently run key to the most.
+type workBook struct {
+	keys []string // least recently run first
+	use  map[string]core.Milli
+}
+
+// learnt records a run's use under its key, now the most recently run,
+// and drops the least recently run keys past maxWorks.
+func (b *workBook) learnt(work string, m core.Milli) {
+	if _, known := b.use[work]; known {
+		b.keys = slices.DeleteFunc(b.keys, func(k string) bool { return k == work })
+	}
+	b.keys = append(b.keys, work)
+	b.use[work] = m
+	for len(b.keys) > maxWorks {
+		delete(b.use, b.keys[0])
+		b.keys = b.keys[1:]
+	}
+}
+
+// encode writes the book as one JSON object in its keys' order, which a
+// map would lose.
+func (b *workBook) encode() ([]byte, error) {
+	var out bytes.Buffer
+	out.WriteString("{")
+	for i, k := range b.keys {
+		key, err := json.Marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 {
+			out.WriteString(",")
+		}
+		fmt.Fprintf(&out, "\n  %s: %d", key, b.use[k])
+	}
+	out.WriteString("\n}\n")
+	return out.Bytes(), nil
+}
+
+// decodeWorkBook reads work.json's members in their order.
+func decodeWorkBook(data []byte) (*workBook, error) {
+	b := &workBook{use: map[string]core.Milli{}}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, fmt.Errorf("not a JSON object")
+	}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		var m core.Milli
+		if err := dec.Decode(&m); err != nil {
+			return nil, err
+		}
+		b.learnt(t.(string), m)
+	}
+	return b, nil
+}
 
 func (d *Daemon) workPath() string { return filepath.Join(string(d.root), "work.json") }
 
 // works reads work.json once; a file that does not parse is started over.
-func (d *Daemon) works() workBook {
+func (d *Daemon) works() *workBook {
 	if d.work != nil {
 		return d.work
 	}
-	d.work = workBook{}
-	b, err := os.ReadFile(d.workPath())
+	d.work = &workBook{use: map[string]core.Milli{}}
+	data, err := os.ReadFile(d.workPath())
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			d.logf("work.json: %v", err)
 		}
 		return d.work
 	}
-	if err := json.Unmarshal(b, &d.work); err != nil {
+	b, err := decodeWorkBook(data)
+	if err != nil {
 		d.logf("work.json: %v; learning again", err)
-		d.work = workBook{}
+		return d.work
 	}
+	d.work = b
 	return d.work
 }
 
@@ -186,11 +254,11 @@ func (d *Daemon) learn(work string, uses []core.Milli) {
 	sorted := slices.Sorted(slices.Values(uses))
 	p90 := sorted[(len(sorted)*9+9)/10-1]
 	book := d.works()
-	book[work] = p90
-	b, err := json.MarshalIndent(book, "", "  ")
+	book.learnt(work, p90)
+	b, err := book.encode()
 	if err == nil {
 		tmp := d.workPath() + ".tmp"
-		if err = os.WriteFile(tmp, append(b, '\n'), 0o600); err == nil {
+		if err = os.WriteFile(tmp, b, 0o600); err == nil {
 			err = os.Rename(tmp, d.workPath())
 		}
 	}

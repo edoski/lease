@@ -175,3 +175,45 @@ func TestEveryRunIsRecorded(t *testing.T) {
 		t.Fatalf("learned %d for encode, want about 2000: %s", m, b)
 	}
 }
+
+// work.json keeps the most recently run maxWorks keys: a key run again
+// moves to the newest, and the least recently run goes past the bound.
+// What each key records stays its run's p90.
+func TestWorkJSONKeepsTheMostRecentlyRunKeys(t *testing.T) {
+	r := newRig(t)
+	r.onLoop(func() {
+		for i := range maxWorks + 2 {
+			r.d.learn(fmt.Sprintf("/bin/w %d", i), []core.Milli{core.Milli(i + 1)})
+			if i == 0 {
+				r.d.learn("/bin/kept", []core.Milli{5})
+			}
+		}
+		r.d.learn("/bin/kept", []core.Milli{7})
+	})
+	b, err := os.ReadFile(filepath.Join(string(r.root), "work.json"))
+	var book map[string]core.Milli
+	if err != nil || json.Unmarshal(b, &book) != nil {
+		t.Fatalf("work.json: %v %s", err, b)
+	}
+	if len(book) != maxWorks {
+		t.Errorf("work.json holds %d keys, want maxWorks, %d", len(book), maxWorks)
+	}
+	for k, want := range map[string]core.Milli{"/bin/kept": 7, fmt.Sprintf("/bin/w %d", maxWorks+1): maxWorks + 2} {
+		if book[k] != want {
+			t.Errorf("%s records %d, want %d", k, book[k], want)
+		}
+	}
+	for _, gone := range []string{"/bin/w 0", "/bin/w 1", "/bin/w 2"} {
+		if _, ok := book[gone]; ok {
+			t.Errorf("%s, among the least recently run, is still kept", gone)
+		}
+	}
+	r.d.work = nil // read back as a new daemon would: the order survives
+	r.onLoop(func() { r.d.learn("/bin/new", []core.Milli{1}) })
+	b, _ = os.ReadFile(filepath.Join(string(r.root), "work.json"))
+	book = nil
+	json.Unmarshal(b, &book)
+	if _, ok := book["/bin/w 3"]; ok || book["/bin/kept"] != 7 {
+		t.Errorf("after a reread, the next key did not push out the least recently run: %s", b)
+	}
+}
