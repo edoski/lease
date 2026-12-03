@@ -1,0 +1,337 @@
+// Package fake is an in-memory platform.Platform, for tests of what runs
+// on a platform (the daemon): processes that run no program, members by the
+// TMPDIR mark their spawn set (§6's third rule, the one every member of a
+// spawn carries), kills whose errors a test injects, and listeners a test
+// opens for a process, which only ListenerOf sees.
+package fake
+
+import (
+	"maps"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/platform"
+)
+
+// firstPid is above any pid either OS hands out (Linux's pid_max is at
+// most 2^22, macOS's 99,999), so no fake process is ever a real one.
+const firstPid = 9_000_000
+
+var _ platform.Platform = (*Platform)(nil)
+
+// Platform is the fake. It is safe for concurrent use.
+type Platform struct {
+	root core.AbsPath
+	idOf func(core.Key) (core.LeaseID, bool)
+
+	mu       sync.Mutex
+	next     int
+	procs    map[int]*Proc
+	ports    map[uint16]int // a listener's port, and its pid
+	programs map[core.AbsPath]func(*Proc)
+	failKill func(k core.Key, step string, call core.CallID) error
+	kills    []string
+}
+
+// Proc is one fake process.
+type Proc struct {
+	H    core.ProcHandle
+	Spec platform.SpawnSpec // as spawned: Env holds its TMPDIR mark
+	f    *Platform
+	exit *core.ExitInfo
+	subs []chan core.ExitInfo
+}
+
+// New is a fake whose marks are under root; idOf names a key's lease, as
+// the real platforms' Config.IDOf does.
+func New(root core.AbsPath, idOf func(core.Key) (core.LeaseID, bool)) *Platform {
+	return &Platform{root: root, idOf: idOf, next: firstPid, procs: map[int]*Proc{}, ports: map[uint16]int{},
+		programs: map[core.AbsPath]func(*Proc){}}
+}
+
+// Program makes every spawn of exe run run, on the spawning goroutine,
+// before Spawn returns: it may write to the spawn's stdio, listen, or exit.
+// A spawn of a program with none runs until it is killed.
+func (f *Platform) Program(exe core.AbsPath, run func(*Proc)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.programs[exe] = run
+}
+
+// FailKills makes every Kill and KillCall ask fail first: an error leaves
+// what it would have killed running, as a refused signal or a process that
+// survives KILL does. nil makes kills work again.
+func (f *Platform) FailKills(fail func(k core.Key, step string, call core.CallID) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failKill = fail
+}
+
+// Kills is every Kill asked so far: "<key>/<step> <signal> <grace>", step
+// "" for the whole lease.
+func (f *Platform) Kills() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.kills)
+}
+
+// Procs is every process spawned or started so far, in pid order.
+func (f *Platform) Procs() []*Proc {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []*Proc
+	for _, pid := range slices.Sorted(maps.Keys(f.procs)) {
+		out = append(out, f.procs[pid])
+	}
+	return out
+}
+
+// Start is a process that no spawn started, live, with env: the CLI that
+// opened a call, say, or a command of a call carrying its TMPDIR.
+func (f *Platform) Start(env ...string) *Proc {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.add(platform.SpawnSpec{Env: env})
+}
+
+func (f *Platform) add(s platform.SpawnSpec) *Proc {
+	f.next++
+	p := &Proc{H: core.ProcHandle{Pid: f.next, StartUs: int64(f.next)}, Spec: s, f: f}
+	f.procs[p.H.Pid] = p
+	return p
+}
+
+// Getenv is the value of key in the process's environment.
+func (p *Proc) Getenv(key string) string {
+	for _, kv := range p.Spec.Env {
+		if k, v, _ := strings.Cut(kv, "="); k == key {
+			return v
+		}
+	}
+	return ""
+}
+
+// Arg is the word after flag in the process's argv, "" without one.
+func (p *Proc) Arg(flag string) string {
+	if i := slices.Index(p.Spec.Argv, flag); i >= 0 && i+1 < len(p.Spec.Argv) {
+		return p.Spec.Argv[i+1]
+	}
+	return ""
+}
+
+// Listen makes the process listen on port until it exits.
+func (p *Proc) Listen(port uint16) {
+	p.f.mu.Lock()
+	defer p.f.mu.Unlock()
+	if p.exit == nil {
+		p.f.ports[port] = p.H.Pid
+	}
+}
+
+// Exit ends the process with code.
+func (p *Proc) Exit(code int) {
+	p.f.mu.Lock()
+	defer p.f.mu.Unlock()
+	p.end(core.ExitInfo{Code: code})
+}
+
+// Alive reports whether the process still runs.
+func (p *Proc) Alive() bool {
+	p.f.mu.Lock()
+	defer p.f.mu.Unlock()
+	return p.exit == nil
+}
+
+// end, with f.mu held.
+func (p *Proc) end(x core.ExitInfo) {
+	if p.exit != nil {
+		return
+	}
+	p.exit = &x
+	for port, pid := range p.f.ports {
+		if pid == p.H.Pid {
+			delete(p.f.ports, port)
+		}
+	}
+	for _, ch := range p.subs {
+		ch <- x
+	}
+	p.subs = nil
+}
+
+// mark is the process's mark, read from its TMPDIR as the real platforms'
+// third rule reads it.
+func (p *Proc) mark(f *Platform) (core.Key, string, core.CallID, bool) {
+	return platform.MarkOfTmp(f.root, p.Getenv("TMPDIR"))
+}
+
+// ---------- platform.Platform ----------
+
+func (f *Platform) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.ProcHandle, error) {
+	if _, err := os.Stat(string(s.Dir)); s.Dir != "" && err != nil {
+		return core.ProcHandle{}, err // as a real exec fails on a missing working directory
+	}
+	s.Env = platform.StepEnv(s.Env, f.root, k, step, nil)
+	f.mu.Lock()
+	p := f.add(s)
+	run := f.programs[s.Exe]
+	f.mu.Unlock()
+	if run != nil {
+		run(p)
+	}
+	return p.H, nil
+}
+
+func (f *Platform) Members(k core.Key) ([]core.ProcHandle, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []core.ProcHandle
+	for _, p := range f.live() {
+		if key, _, call, ok := p.mark(f); ok && call == "" && key == k {
+			out = append(out, p.H)
+		}
+	}
+	return out, nil
+}
+
+func (f *Platform) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := f.procs[pid]
+	if p == nil || p.exit != nil {
+		return nil, core.ProcHandle{}, false
+	}
+	key, step, call, ok := p.mark(f)
+	switch {
+	case !ok:
+		return nil, core.ProcHandle{}, false
+	case call != "":
+		return core.CallMark{ID: call}, p.H, true
+	}
+	id, ok := f.idOf(key)
+	if !ok {
+		return nil, core.ProcHandle{}, false
+	}
+	return core.LeaseMark{ID: id, Step: step}, p.H, true
+}
+
+func (f *Platform) Kill(k core.Key, step string, sig core.Signal, grace time.Duration) error {
+	s, err := platform.SignalOf(sig)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.kills = append(f.kills, string(k)+"/"+step+" "+string(sig)+" "+grace.String())
+	if f.failKill != nil {
+		if err := f.failKill(k, step, ""); err != nil {
+			return err
+		}
+	}
+	for _, p := range f.live() {
+		if key, st, call, ok := p.mark(f); ok && call == "" && key == k && (step == "" || st == step) {
+			p.end(core.ExitInfo{Code: 128 + int(s), Signal: sig, ByLease: true})
+		}
+	}
+	return nil
+}
+
+func (f *Platform) KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
+	s, err := platform.SignalOf(sig)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.kills = append(f.kills, "call "+string(c)+" "+string(sig)+" "+grace.String())
+	var found []core.ProcHandle
+	for _, p := range f.live() {
+		if _, _, call, ok := p.mark(f); ok && call == c {
+			found = append(found, p.H)
+		}
+	}
+	if f.failKill != nil {
+		if err := f.failKill("", "", c); err != nil {
+			return found, err
+		}
+	}
+	for _, h := range found {
+		f.procs[h.Pid].end(core.ExitInfo{Code: 128 + int(s), Signal: sig})
+	}
+	return found, nil
+}
+
+// Watch reports h's exit once; at once if h is no process of the fake's,
+// or no longer runs.
+func (f *Platform) Watch(h core.ProcHandle) <-chan core.ExitInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ch := make(chan core.ExitInfo, 1)
+	p := f.procs[h.Pid]
+	switch {
+	case p == nil || p.H != h:
+		ch <- core.ExitInfo{Code: -1}
+	case p.exit != nil:
+		ch <- *p.exit
+	default:
+		p.subs = append(p.subs, ch)
+	}
+	return ch
+}
+
+func (f *Platform) Same(h core.ProcHandle) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := f.procs[h.Pid]
+	return p != nil && p.H == h && p.exit == nil
+}
+
+// ListenerOf finds the one of among that listens on port, by the listeners
+// the fake's processes opened; only a live process that is still the one
+// among names counts.
+func (f *Platform) ListenerOf(port uint16, among []core.ProcHandle) (int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	pid, ok := f.ports[port]
+	if !ok {
+		return 0, false
+	}
+	for _, h := range among {
+		if p := f.procs[h.Pid]; h.Pid == pid && p != nil && p.H == h && p.exit == nil {
+			return pid, true
+		}
+	}
+	return 0, false
+}
+
+// Clone copies src to dst.
+func (f *Platform) Clone(src, dst core.AbsPath) (core.CloneMode, error) {
+	if err := os.CopyFS(string(dst), os.DirFS(string(src))); err != nil {
+		return "", err
+	}
+	return platform.CloneCopy, nil
+}
+
+func (f *Platform) Layout() core.Layout  { return core.Layout{Root: f.root, SocketLimit: 100} }
+func (f *Platform) Load() core.LoadStamp { return core.LoadStamp{Load1Milli: 1000, Cores: 8} }
+
+// live is the live processes, in pid order, with f.mu held.
+func (f *Platform) live() []*Proc {
+	var out []*Proc
+	for _, pid := range slices.Sorted(maps.Keys(f.procs)) {
+		if p := f.procs[pid]; p.exit == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// String names the process for a test's message.
+func (p *Proc) String() string {
+	return "pid " + strconv.Itoa(p.H.Pid) + " " + string(p.Spec.Exe)
+}
