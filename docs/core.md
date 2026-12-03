@@ -35,7 +35,7 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 
 ## For owner sources (L7)
 
-`AskOwners{Batch, Owners, Fresh, Outside}` is answered by `Answers{Batch, Got}`. An owner left out of `Got` is unknown. With `Fresh`, answer from the durable record, never a cache, and set `Answer.Fresh`. Answer `Ended` only when irreversible.
+`AskOwners{Batch, Owners, Fresh, Outside}` is answered by `Answers{Batch, Got}`. An owner left out of `Got` is unknown. With `Fresh`, answer from the durable record, never a cache, and set `Answer.Fresh`. Answer `Ended` only when the durable record shows the owner closed. The record may reopen it, so the core deletes only on a second Ended read (I5), and a request from the owner voids an Ended read already held (below).
 
 ## Beyond the design's text
 
