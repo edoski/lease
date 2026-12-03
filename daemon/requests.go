@@ -51,7 +51,7 @@ func callOf(peer core.ProcHandle) (core.CallID, bool) {
 	if peer.Pid <= 0 {
 		return "", false
 	}
-	return core.CallID(fmt.Sprintf("%d@%d", peer.Pid, peer.StartUs)), true
+	return core.CallIDOf(peer), true
 }
 
 func (d *Daemon) newReq(c *wire.Conn, r *wire.Request) (core.ReqID, *pending) {

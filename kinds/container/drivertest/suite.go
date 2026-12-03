@@ -8,9 +8,9 @@ package drivertest
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -68,17 +68,6 @@ func Run(t *testing.T, h Harness) {
 
 type suite struct{ h Harness }
 
-// NewKey is a fresh 5-character base32 key.
-func NewKey() core.Key {
-	const abc = "abcdefghijklmnopqrstuvwxyz234567"
-	b := make([]byte, 5)
-	rand.Read(b)
-	for i := range b {
-		b[i] = abc[int(b[i])%32]
-	}
-	return core.Key(b)
-}
-
 // Lease is one container lease the suite made: its key, mark, folders,
 // ports and lowered spec, expanded as the core would.
 type Lease struct {
@@ -119,7 +108,7 @@ func (s *suite) params(cpus int, mem string, extra string) map[string]any {
 // holding index.html, and expands its spec as the core would.
 func Lower(t *testing.T, k container.Kind, params map[string]any) *Lease {
 	t.Helper()
-	key := NewKey()
+	key := core.NewKey(rand.IntN, nil)
 	l := &Lease{Key: key, Mark: core.LeaseMark{ID: core.LeaseID("t-" + string(key)), Step: container.Step}, Ports: map[string]uint16{}}
 	l.Data = t.TempDir()
 	if err := os.WriteFile(filepath.Join(l.Data, "index.html"), []byte(string(l.Mark.ID)+"\n"), 0o644); err != nil {
@@ -366,7 +355,7 @@ func (s *suite) listAndLeftovers(t *testing.T) {
 	if err := s.h.Kind.StopObject(context.Background(), b.Key, b.Mark); err != nil {
 		t.Fatal(err)
 	}
-	stray := NewKey()
+	stray := core.NewKey(rand.IntN, nil)
 	s.lookAlike(t, stray)
 
 	seen := map[core.LeaseMark]bool{}

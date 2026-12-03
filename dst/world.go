@@ -8,6 +8,7 @@ import (
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/journal"
+	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/world"
 )
 
@@ -156,19 +157,17 @@ func (w *World) memberOf(p *wproc) (core.Mark, bool) {
 	return w.markOfTmp(p.tmpdir)
 }
 
+// markOfTmp reads a TMPDIR by the platform's own rule (platform.MarkOfTmp).
 func (w *World) markOfTmp(tmp string) (core.Mark, bool) {
-	rest, ok := strings.CutPrefix(tmp, string(root)+"/")
-	if !ok {
+	k, step, call, ok := platform.MarkOfTmp(root, tmp)
+	switch {
+	case !ok:
 		return nil, false
+	case call != "":
+		return core.CallMark{ID: call}, true
 	}
-	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
-	if len(parts) == 2 && parts[0] == "c" {
-		return core.CallMark{ID: core.CallID(parts[1])}, true
-	}
-	if len(parts) == 3 && parts[1] == "tmp" {
-		if id, ok := w.sim.leaseByKey(core.Key(parts[0])); ok {
-			return core.LeaseMark{ID: id, Step: parts[2]}, true
-		}
+	if id, ok := w.sim.leaseByKey(k); ok {
+		return core.LeaseMark{ID: id, Step: step}, true
 	}
 	return nil, false
 }
@@ -364,18 +363,15 @@ func (w *World) Leftovers() (world.Leftovers, error) {
 		add(core.Key(k), "")
 	}
 	for _, pid := range sortedPids(w.procs) {
-		rest, ok := strings.CutPrefix(w.procs[pid].tmpdir, string(root)+"/")
-		if !ok {
-			continue
-		}
-		parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
+		k, step, call, ok := platform.MarkOfTmp(root, w.procs[pid].tmpdir)
 		switch {
-		case len(parts) == 2 && parts[0] == "c":
-			if !slices.Contains(out.Calls, core.CallID(parts[1])) {
-				out.Calls = append(out.Calls, core.CallID(parts[1]))
+		case !ok:
+		case call != "":
+			if !slices.Contains(out.Calls, call) {
+				out.Calls = append(out.Calls, call)
 			}
-		case len(parts) == 3 && parts[1] == "tmp":
-			add(core.Key(parts[0]), parts[2])
+		default:
+			add(k, step)
 		}
 	}
 	for _, ref := range slices.Sorted(maps.Keys(w.objects)) {

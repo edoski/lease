@@ -3,8 +3,6 @@ package world
 import (
 	"maps"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/journal"
@@ -85,7 +83,7 @@ func Reconcile(leases []core.Lease, calls []core.Call, scan Scan) (Recovery, err
 		if cids[id] {
 			continue
 		}
-		if h, ok := callHandle(id); ok {
+		if h, ok := id.Handle(); ok {
 			r.Calls = append(r.Calls, core.Call{ID: id, CLI: h, Admission: core.Light{}})
 			r.Marked = append(r.Marked, id)
 			cids[id] = true
@@ -246,15 +244,4 @@ func dropDangling(l *core.Lease, ids map[core.LeaseID]bool, cids map[core.CallID
 			delete(l.Added, name)
 		}
 	}
-}
-
-// callHandle reads a call's CLI handle from its id, "<pid>@<startUs>".
-func callHandle(id core.CallID) (core.ProcHandle, bool) {
-	pid, start, ok := strings.Cut(string(id), "@")
-	p, err1 := strconv.Atoi(pid)
-	s, err2 := strconv.ParseInt(start, 10, 64)
-	if !ok || err1 != nil || err2 != nil {
-		return core.ProcHandle{}, false
-	}
-	return core.ProcHandle{Pid: p, StartUs: s}, true
 }

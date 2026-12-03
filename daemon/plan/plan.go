@@ -6,12 +6,12 @@ package plan
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -287,19 +287,12 @@ func (d *Planner) repoID(checkout string) string {
 	return id
 }
 
-// NewKey is a fresh 5-character base32 key no folder under root uses.
+// NewKey is a fresh lease key no folder under root uses.
 func NewKey(root core.AbsPath) core.Key {
-	const b32 = "abcdefghijklmnopqrstuvwxyz234567"
-	for {
-		b := make([]byte, 5)
-		rand.Read(b)
-		for i := range b {
-			b[i] = b32[int(b[i])%32]
-		}
-		if _, err := os.Lstat(filepath.Join(string(root), string(b))); errors.Is(err, os.ErrNotExist) {
-			return core.Key(b)
-		}
-	}
+	return core.NewKey(rand.IntN, func(k core.Key) bool {
+		_, err := os.Lstat(filepath.Join(string(root), string(k)))
+		return !errors.Is(err, os.ErrNotExist)
+	})
 }
 
 // look resolves a program on the caller's PATH (I10).

@@ -140,7 +140,7 @@ func readExit(path string) (int, bool) {
 // removes the call's folder. It returns what it stopped, for the CLI's line,
 // and an error when something carrying the mark may survive.
 func (m *Machine) stopCall(e core.StopCall) ([]string, error) {
-	step := "exec-" + string(e.Call)
+	step := core.ExecStep(e.Call)
 	dirs := []core.AbsPath{core.CallTmpDir(m.root, e.Call)}
 	if e.Exec != "" {
 		dirs = append(dirs, core.TmpDir(m.root, e.Key, step))

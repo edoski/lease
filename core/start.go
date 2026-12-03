@@ -441,7 +441,7 @@ func (r *red) served(l *Lease) {
 			if c == nil {
 				continue
 			}
-			mark := LeaseMark{l.ID, "exec-" + string(c.ID)}
+			mark := LeaseMark{l.ID, ExecStep(c.ID)}
 			x := expander{s: r.s, l: l}
 			r.emit(l, StartExec{Call: c.ID, ID: l.ID, Key: l.Key, Mark: mark, Env: stepEnv(r.s, l, Proc{Name: mark.Step, Env: x.env(l.Plan.Env)})})
 		case w.Req != 0 && err != nil:

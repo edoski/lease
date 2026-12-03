@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -135,7 +136,7 @@ func TestSystemStop(t *testing.T) {
 		t.Fatalf("with a lease's container running the system is %s", st)
 	}
 
-	hand := "l6-hand-" + string(drivertest.NewKey())
+	hand := "l6-hand-" + string(core.NewKey(rand.IntN, nil))
 	if out, err := raw("run", "-d", "--platform", "linux/arm64", "--name", hand, image, "sleep", "600"); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}

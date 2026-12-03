@@ -3,8 +3,8 @@
 package linux
 
 import (
-	"crypto/rand"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"regexp"
@@ -92,7 +92,7 @@ func ssListeners(port uint16) ([]int, error) {
 func TestScopeAndSliceStop(t *testing.T) {
 	root := core.AbsPath(t.TempDir())
 	p := newPlatform(t, root, nil)
-	k := testKey()
+	k := core.NewKey(rand.IntN, nil)
 	self, _ := os.Executable()
 	h, err := p.Spawn(k, "exec-123@456", platform.SpawnSpec{
 		Exe: core.AbsPath(self), Argv: []string{"x", "conformance-helper", "sleep"}, Dir: "/",
@@ -164,24 +164,13 @@ func BenchmarkMembers(b *testing.B) {
 	}
 }
 
-// testKey is a fresh lease key for a test of this run.
-func testKey() core.Key {
-	const abc = "abcdefghijklmnopqrstuvwxyz234567"
-	b := make([]byte, 5)
-	rand.Read(b)
-	for i := range b {
-		b[i] = abc[int(b[i])%32]
-	}
-	return core.Key(b)
-}
-
 // A process the daemon spawned for step a is a's by its stamp, rule 1,
 // even once something moves it into step b's scope, rule 2 (design §6): b's
 // kill leaves it, and no cgroup.kill of b's scope reaches it, since that
 // scope then holds a process that is not b's.
 func TestStampBeforeScope(t *testing.T) {
 	p := newPlatform(t, core.AbsPath(t.TempDir()), nil)
-	k := testKey()
+	k := core.NewKey(rand.IntN, nil)
 	t.Cleanup(func() { p.Kill(k, "", "KILL", 0) })
 	self, _ := os.Executable()
 	spec := platform.SpawnSpec{Exe: core.AbsPath(self), Argv: []string{"x", "conformance-helper", "sleep"}, Dir: "/"}
@@ -222,7 +211,7 @@ func TestStampBeforeScope(t *testing.T) {
 // stops S's members first").
 func TestRestartAfterKill(t *testing.T) {
 	p := newPlatform(t, core.AbsPath(t.TempDir()), nil)
-	k := testKey()
+	k := core.NewKey(rand.IntN, nil)
 	t.Cleanup(func() { p.Kill(k, "", "KILL", 0) })
 	self, _ := os.Executable()
 	spec := platform.SpawnSpec{Exe: core.AbsPath(self), Argv: []string{"x", "conformance-helper", "sleep"}, Dir: "/"}

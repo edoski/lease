@@ -173,7 +173,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 		if now == "shed" && o.idle(l.ID) {
 			for _, pid := range sortedPids(s.w.procs) {
 				// an exec's command whose call's stop failed waits for that stop's retry
-				if p := s.w.procs[pid]; p.lease == l.ID && !p.foreign && !o.stuck[core.CallID(strings.TrimPrefix(p.step, "exec-"))] {
+				if p := s.w.procs[pid]; p.lease == l.ID && !p.foreign && !o.stuck[execCall(p.step)] {
 					s.violate("shed", "%s is shed, but pid %d of its step %s runs", l.ID, pid, p.step)
 				}
 			}
@@ -280,7 +280,7 @@ func (o *oracle) stopsLeftNothing(in core.Input, effs []core.Effect) {
 		}
 		for _, pid := range sortedPids(s.w.procs) {
 			p := s.w.procs[pid]
-			if c := s.calls[in.Call]; p.call == in.Call && (c == nil || p != c.proc) || p.step == "exec-"+string(in.Call) {
+			if c := s.calls[in.Call]; p.call == in.Call && (c == nil || p != c.proc) || p.step == core.ExecStep(in.Call) {
 				s.violate("L1", "call %s's record ended, but pid %d carrying its mark runs", in.Call, pid)
 				break
 			}
@@ -1080,4 +1080,10 @@ func (o *oracle) holds(l *core.Lease) string {
 	}
 	slices.Sort(hs)
 	return strings.Join(hs, ", ")
+}
+
+// execCall is the call an exec's step runs for; "" for any other step.
+func execCall(step string) core.CallID {
+	c, _ := core.ExecCall(step)
+	return c
 }

@@ -230,7 +230,7 @@ func (d *Darwin) calls() []core.CallID {
 	ents, _ := os.ReadDir(filepath.Join(string(d.cfg.Root), "c"))
 	var out []core.CallID
 	for _, e := range ents {
-		if _, ok := platform.CallHandle(core.CallID(e.Name())); ok && e.IsDir() {
+		if _, ok := core.CallID(e.Name()).Handle(); ok && e.IsDir() {
 			out = append(out, core.CallID(e.Name()))
 		}
 	}

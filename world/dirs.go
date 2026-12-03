@@ -44,7 +44,7 @@ func (d Dirs) Folders() (Leftovers, error) {
 		return out, err
 	}
 	for _, e := range ents {
-		if e.IsDir() && isKey(e.Name()) {
+		if _, ok := core.ParseKey(e.Name()); ok && e.IsDir() {
 			out.Leases[core.Key(e.Name())] = nil
 		}
 	}
@@ -53,22 +53,9 @@ func (d Dirs) Folders() (Leftovers, error) {
 		return out, err
 	}
 	for _, e := range calls {
-		if _, ok := callHandle(core.CallID(e.Name())); ok && e.IsDir() {
+		if _, ok := core.CallID(e.Name()).Handle(); ok && e.IsDir() {
 			out.Calls = append(out.Calls, core.CallID(e.Name()))
 		}
 	}
 	return out, nil
-}
-
-// isKey: 5 base32 characters, the shape of a lease key.
-func isKey(s string) bool {
-	if len(s) != 5 {
-		return false
-	}
-	for _, c := range s {
-		if (c < 'a' || c > 'z') && (c < '2' || c > '7') {
-			return false
-		}
-	}
-	return true
 }

@@ -145,7 +145,7 @@ func (s *Sim) exec(it item) {
 				if cm, isCall := m.(core.CallMark); ok && isCall && cm.ID == e.Call {
 					ps = append(ps, p)
 				}
-				if lm, isLease := m.(core.LeaseMark); ok && isLease && e.Exec != "" && lm.ID == e.Exec && lm.Step == "exec-"+string(e.Call) {
+				if lm, isLease := m.(core.LeaseMark); ok && isLease && e.Exec != "" && lm.ID == e.Exec && lm.Step == core.ExecStep(e.Call) {
 					ps = append(ps, p)
 				}
 			}

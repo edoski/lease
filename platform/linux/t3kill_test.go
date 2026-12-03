@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,7 +49,7 @@ func t3Spawner(args []string) {
 func TestT3KillsMissAStep(t *testing.T) {
 	root := core.AbsPath(t.TempDir())
 	p := newPlatform(t, root, nil)
-	k := testKey()
+	k := core.NewKey(rand.IntN, nil)
 	agents := testPrefix + "agents.slice"
 	agent := testPrefix + "agent-" + string(k) + ".scope"
 	server := testPrefix + "t3-" + string(k) + ".service"

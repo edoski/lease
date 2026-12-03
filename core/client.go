@@ -118,7 +118,7 @@ func live(l *Lease) bool {
 // addable: a name a client may add under, its own mark, apart from every
 // step's and every exec's (I2, I14).
 func (r *red) addable(l *Lease, name string) error {
-	if !validName(name) || strings.HasPrefix(name, "exec-") {
+	if !validName(name) || strings.HasPrefix(name, execPrefix) {
 		return fmt.Errorf("bad name %q", name)
 	}
 	for _, st := range l.Plan.Steps {

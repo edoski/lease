@@ -1,8 +1,6 @@
 package dst
 
 import (
-	"fmt"
-
 	"github.com/edoski/lease/core"
 )
 
@@ -85,7 +83,7 @@ func FsyncsPerVerb(seed uint64) ([]VerbFsyncs, error) {
 func (s *Sim) scriptedCall(owner core.OwnerURI, id core.LeaseID, exec bool, reply func(core.Reply)) {
 	p := s.w.spawn(&wproc{tmpdir: "/tmp/agent/"})
 	c := &cli{proc: p, owner: owner}
-	c.id = core.CallID(fmt.Sprintf("%d@%d", p.pid, p.start))
+	c.id = core.CallIDOf(core.ProcHandle{Pid: p.pid, StartUs: p.start})
 	p.call = c.id
 	s.calls[c.id] = c
 	call := core.Call{ID: c.id, CLI: s.w.handle(p), Owner: owner}

@@ -6,8 +6,8 @@ package conformance
 
 import (
 	"bytes"
-	"crypto/rand"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -78,21 +78,10 @@ func Run(t *testing.T, h Harness) {
 
 type suite struct{ h Harness }
 
-// newKey is a fresh 5-character base32 key.
-func newKey() core.Key {
-	const abc = "abcdefghijklmnopqrstuvwxyz234567"
-	b := make([]byte, 5)
-	rand.Read(b)
-	for i := range b {
-		b[i] = abc[int(b[i])%32]
-	}
-	return core.Key(b)
-}
-
 func (s *suite) setup(t *testing.T, skip ...core.AbsPath) (platform.Platform, core.AbsPath, core.Key) {
 	root := core.AbsPath(t.TempDir())
 	p := s.h.New(t, root, skip)
-	k := newKey()
+	k := core.NewKey(rand.IntN, nil)
 	t.Cleanup(func() {
 		if err := p.Kill(k, "", "KILL", 0); err != nil {
 			t.Errorf("cleanup kill: %v", err)

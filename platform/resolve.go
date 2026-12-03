@@ -5,8 +5,6 @@ package platform
 
 import (
 	"path/filepath"
-	"strconv"
-	"strings"
 
 	"github.com/edoski/lease/core"
 )
@@ -89,7 +87,7 @@ func NewResolver(root core.AbsPath, skip map[string]bool, proc func(int) (Proc, 
 		r.stamps[s.H.Pid] = s
 	}
 	for _, id := range calls {
-		if h, ok := CallHandle(id); ok {
+		if h, ok := id.Handle(); ok {
 			if p := r.get(h.Pid); p != nil && h.Same(p.H) {
 				r.clis[h.Pid] = id
 			}
@@ -238,15 +236,4 @@ func SkipSet(skip []core.AbsPath) map[string]bool {
 		}
 	}
 	return out
-}
-
-// CallHandle reads a call's CLI handle from its id, "<pid>@<startUs>".
-func CallHandle(id core.CallID) (core.ProcHandle, bool) {
-	pid, start, ok := strings.Cut(string(id), "@")
-	p, err1 := strconv.Atoi(pid)
-	s, err2 := strconv.ParseInt(start, 10, 64)
-	if !ok || err1 != nil || err2 != nil || p <= 0 {
-		return core.ProcHandle{}, false
-	}
-	return core.ProcHandle{Pid: p, StartUs: s}, true
 }

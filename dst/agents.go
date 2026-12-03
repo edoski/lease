@@ -136,14 +136,7 @@ func (s *Sim) replied(rep core.Reply) {
 
 // ---------- recipes ----------
 
-func (s *Sim) key() core.Key {
-	const b32 = "abcdefghijklmnopqrstuvwxyz234567"
-	var k [5]byte
-	for i := range k {
-		k[i] = b32[s.rng.IntN(32)]
-	}
-	return core.Key(k[:])
-}
+func (s *Sim) key() core.Key { return core.NewKey(s.rng.IntN, nil) }
 
 func (s *Sim) freeze(name string, params map[string]string, args []string) (core.FrozenPlan, string, error) {
 	in := core.FreezeInput{
@@ -345,7 +338,7 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 	}
 	p := s.w.spawn(&wproc{tmpdir: tmp})
 	c := &cli{proc: p, owner: owner, ask: s.pickAsk()}
-	c.id = core.CallID(fmt.Sprintf("%d@%d", p.pid, p.start))
+	c.id = core.CallIDOf(core.ProcHandle{Pid: p.pid, StartUs: p.start})
 	p.call = c.id
 	s.calls[c.id] = c
 	call := core.Call{ID: c.id, CLI: s.w.handle(p), Owner: owner}
@@ -410,7 +403,7 @@ func (s *Sim) pickAsk() core.Ask {
 func (s *Sim) exec1(owner core.OwnerURI, id core.LeaseID) {
 	p := s.w.spawn(&wproc{tmpdir: "/tmp/agent/"})
 	c := &cli{proc: p, owner: owner}
-	c.id = core.CallID(fmt.Sprintf("%d@%d", p.pid, p.start))
+	c.id = core.CallIDOf(core.ProcHandle{Pid: p.pid, StartUs: p.start})
 	p.call = c.id
 	s.calls[c.id] = c
 	call := core.Call{ID: c.id, CLI: s.w.handle(p), Owner: owner, Exec: id}

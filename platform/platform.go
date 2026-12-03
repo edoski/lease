@@ -113,7 +113,7 @@ func StepEnv(env []string, root core.AbsPath, k core.Key, step string, drop []st
 // and a step name that MarkOfTmp would read back as another, one that is
 // empty, "." or "..", or holds a "/".
 func CheckStep(k core.Key, step string) error {
-	if !isKey(string(k)) || step == "" || step == "." || step == ".." || strings.Contains(step, "/") {
+	if _, ok := core.ParseKey(string(k)); !ok || step == "" || step == "." || step == ".." || strings.Contains(step, "/") {
 		return fmt.Errorf("spawn: bad step %q of %q", step, k)
 	}
 	return nil
@@ -128,26 +128,14 @@ func MarkOfTmp(root core.AbsPath, tmp string) (k core.Key, step string, call cor
 		return "", "", "", false
 	}
 	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
+	key, isKey := core.ParseKey(parts[0])
 	switch {
 	case parts[0] == "c" && len(parts) >= 2:
 		return "", "", core.CallID(parts[1]), true
-	case !isKey(parts[0]):
+	case !isKey:
 		return "", "", "", false
 	case len(parts) >= 3 && parts[1] == "tmp":
-		return core.Key(parts[0]), parts[2], "", true
+		return key, parts[2], "", true
 	}
-	return core.Key(parts[0]), "", "", true
-}
-
-// isKey: 5 base32 characters, the shape of a lease key.
-func isKey(s string) bool {
-	if len(s) != 5 {
-		return false
-	}
-	for _, c := range s {
-		if (c < 'a' || c > 'z') && (c < '2' || c > '7') {
-			return false
-		}
-	}
-	return true
+	return key, "", "", true
 }
