@@ -575,7 +575,7 @@ func (d *Daemon) stopStep(e core.StopStep) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			if err := d.ctr.Stop(ctx, k, e.Mark); err != nil {
-				d.logf("stop object %s: %v", e.Mark, err)
+				return fmt.Errorf("container %s: %w", e.Mark.Step, err) // it may still run, and serve its ports
 			}
 			d.uncacheObject(e.Mark)
 		}
@@ -630,7 +630,7 @@ func (d *Daemon) deleteStep(e core.DeleteStep) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			if err := d.ctr.Destroy(ctx, e.Key, e.Mark); err != nil {
-				d.logf("destroy object %s: %v", e.Mark, err)
+				return fmt.Errorf("container %s: %w", e.Mark.Step, err)
 			}
 			d.uncacheObject(e.Mark)
 		}
@@ -663,19 +663,20 @@ func (d *Daemon) removeDir(k core.Key, m core.DirMade) {
 }
 
 // removeLease kills every member, destroys every object labelled with the
-// lease, and removes its folder (and on Linux its slice). When a member may
-// survive, the folder and its plan.json stay: the retry, and the reconcile
-// pass after a lost journal, find the lease by them.
+// lease, and removes its folder (and on Linux its slice). When a member or
+// an object may survive, the folder and its plan.json stay: the retry, and
+// the reconcile pass after a lost journal, find the lease by them.
 func (d *Daemon) removeLease(e core.RemoveLease) error {
 	if err := d.p.Kill(e.Key, "", "TERM", Grace); err != nil {
 		return err
 	}
 	if d.ctr != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		if err := d.ctr.DestroyLease(ctx, e.Key, e.ID); err != nil {
-			d.logf("remove %s objects: %v", e.ID, err)
-		}
+		err := d.ctr.DestroyLease(ctx, e.Key, e.ID)
 		cancel()
+		if err != nil {
+			return fmt.Errorf("containers: %w", err) // the folder stays with them, as with a survivor
+		}
 	}
 	dir := d.leaseDir(e.Key)
 	if fi, err := os.Lstat(dir); err == nil && fi.IsDir() {
