@@ -7,7 +7,7 @@
 | Check | Command |
 |---|---|
 | 10,000 seeds, the teardown-race and misread schedules, recipe tests | `go test ./core/... ./dst/...` (`DST_SEEDS`, `DST_FROM`; `DST_SEED=<n>` reruns one with its trace) |
-| Each guard of I1 to I16 and L1 removed fails a run on its own invariant: a seed for the core's and the executor's, the daemon's in-process tests for its own | `go run ./scripts/guards` (`-only I5`) |
+| Each guard of I1 to I17 and L1 removed fails a run on its own invariant: a seed for the core's and the executor's, the daemon's in-process tests for its own | `go run ./scripts/guards` (`-only I5`) |
 | `core` imports no I/O package | `TestCoreImportsNoIO` |
 | Every switch over a sealed interface is exhaustive | `go tool go-sumtype ./core/ ./dst/` |
 
@@ -55,7 +55,7 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 
 ## Not built here
 
-`pid:` owners (§2.3; today they read as unknown, so they never end); the port move with `WARN` when a foreign process took a shed lease's port (E3); template-build arbitration (L5, in its store). After a restart the quiet queue keeps held grants first, then waiting calls in call-id order, not arrival order. L8 built the client API's `need`, `--for` and an owner's ancestors' rights (in the daemon, through the owner source), and `ls`, `why` and `logs`, which read state and need no reducer input (`docs/cli.md`).
+`pid:` owners (§2.3; today they read as unknown, so they never end); the port move with `WARN` when a foreign process took a shed lease's port (E3); template-build arbitration (L5, in its store). After a restart the admission queue holds the waiting quiet and heavy calls in call-id order, not arrival order; grants are journaled with their calls. L8 built the client API's `need`, `--for` and an owner's ancestors' rights (in the daemon, through the owner source), and `ls`, `why` and `logs`, which read state and need no reducer input (`docs/cli.md`).
 
 ## Added by L8
 

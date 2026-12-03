@@ -32,8 +32,10 @@ description: Get ports, Postgres, containers and dev sandboxes on this machine t
 
 Without a recipe, ask for a kind: `lease get pg major=17 extensions=vector` prints `url.postgres=…`, and `lease run pg major=17 -- sh -c 'psql "$(printenv url.postgres)"'` gets it in the command's environment. Containers are `lease get container image=redis:7`. You get exactly what you ask for or a refusal, never a substitute.
 
-**Errors** are one line, `lease: <code>: <cause>; next: <command>`: run the `next`. Exit 3 means still waiting (starting, shedding, or behind a quiet run): rerun the same command. Exit 5 means something outside lease answers on its port: `lease why <port>`.
+**Errors** are one line, `lease: <code>: <cause>; next: <command>`: run the `next`. Exit 3 means still waiting (starting, shedding, behind a quiet run, or heavy work waiting for CPU): rerun the same command. Exit 5 means something outside lease answers on its port: `lease why <port>`.
 
-**Timing work** (benchmarks, renders, perf runs): `lease run --quiet -- <cmd>` waits until no other lease work runs and keeps new lease work waiting until it ends. It can wait minutes: use `run_in_background` and `--max 3600`.
+**Heavy work** (renders, encodes, batch builds: CPU-heavy, result independent of timing): `lease run --heavy -- <cmd>`. As many run at once as the machine has free CPU for; a kind of work lease has not seen runs alone once while lease learns its use. Add `--work NAME` when the command line does not say what the work is, such as a generic launcher.
+
+**Timing work** (timings, benchmarks, frame-paced recordings: the result depends on an idle machine): `lease run --quiet -- <cmd>`, and only then. It waits until no other lease work runs, heavy work included, and keeps new work waiting until it ends. Light commands take neither flag. Heavy and quiet calls can wait minutes: use `run_in_background` and `--max 3600`.
 
 **Killing.** Before `kill`, `pkill` or `killall` on a process you did not start, run `lease why <pid>`: a leased process belongs to its owner, and the kill guard refuses a kill that would hit another thread's lease.
