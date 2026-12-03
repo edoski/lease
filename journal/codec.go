@@ -399,7 +399,33 @@ func planIn(w wPlan) (core.FrozenPlan, error) {
 			p.Steps[i] = s
 		}
 	}
+	pgBeforeKinds(&p)
 	return p, nil
+}
+
+// pgBeforeKinds converts a pg plan frozen before steps carried their kind
+// and stop grace (before edoski/lease#14): the daemon then knew pg's
+// postmaster by its name and its INT, and gave it 60 s and an at-ready
+// record. Without this, a pg lease live across the upgrade would stop with
+// the default 10 s and, once KILLed, leak its SysV ids. The values are pg's
+// at that release, written here because journal imports no kind. Drop this
+// in the release after the one that ships it (docs/design.md §3, Storage).
+func pgBeforeKinds(p *core.FrozenPlan) {
+	pg := false
+	for _, st := range p.Steps {
+		if t, ok := st.(core.Template); ok && t.Kind == "pg" {
+			pg = true
+		}
+	}
+	if !pg {
+		return
+	}
+	for i, st := range p.Steps {
+		if pr, ok := st.(core.Proc); ok && pr.Name == "postgres" && pr.StopSignal == core.SigINT && pr.Kind == "" && pr.StopGrace == 0 {
+			pr.StopGrace, pr.Kind = 60, "pg"
+			p.Steps[i] = pr
+		}
+	}
 }
 
 func callIn(w *wCall) (core.Call, error) {
