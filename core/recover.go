@@ -26,10 +26,19 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 	for _, id := range sortedCalls(s) {
 		switch s.Calls[id].Admission.(type) {
 		case QuietWaiting:
-			s.Queue = append(s.Queue, id) // arrival order is not journaled
+			s.Queue = append(s.Queue, id)
 		case Light, QuietHeld:
 		}
 	}
+	slices.SortStableFunc(s.Queue, func(a, b CallID) int { // urgent first, then by Opened (I19)
+		if ahead(s.Calls[a], s.Calls[b]) {
+			return -1
+		}
+		if ahead(s.Calls[b], s.Calls[a]) {
+			return 1
+		}
+		return 0
+	})
 	for i := range leases {
 		l := leases[i].Clone()
 		s.Leases[l.ID] = &l

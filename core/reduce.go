@@ -54,7 +54,10 @@ func (r *red) apply(in Input) {
 		r.outside()
 		r.open(in)
 	case End:
+		r.clock(in.Now)
 		r.end(in.Call)
+	case Tick:
+		r.clock(in.Now)
 	case Hint:
 		r.outside()
 	case Busy:
@@ -62,6 +65,7 @@ func (r *red) apply(in Input) {
 			s.busy[p] = true
 		}
 	case Expired:
+		r.clock(in.Now)
 		r.expire(in.Req)
 	case Client:
 		r.clock(in.Now)

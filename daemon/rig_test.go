@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +45,7 @@ type rig struct {
 	pg     *pgKind
 	obj    *objKind
 	done   bool
+	skew   atomic.Int64 // the daemon's clock runs this many nanoseconds ahead
 }
 
 func newRig(t *testing.T) *rig {
@@ -119,6 +121,7 @@ func (r *rig) start() {
 	r.d, err = New(Deps{
 		Root: r.root, Config: &config.Config{}, Self: "/bin/false", Platform: r.p, IDs: r.ids,
 		Kinds: []kind.Kind{r.pg, r.obj}, Journal: log, Leases: leases, Calls: calls, Listener: ln, Log: r.log,
+		Now: func() time.Time { return time.Now().Add(time.Duration(r.skew.Load())) },
 	})
 	if err != nil {
 		t.Fatal(err)

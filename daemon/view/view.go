@@ -127,16 +127,40 @@ func (d View) admission(st *core.State) string {
 	var b strings.Builder
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
 		c := st.Calls[id]
-		if a, ok := c.Admission.(core.QuietHeld); ok {
-			fmt.Fprintf(&b, "quiet: %s held %s by %s\n", id, d.ago(a.Since), c.Owner)
+		if _, ok := c.Admission.(core.QuietHeld); ok {
+			fmt.Fprintf(&b, "quiet: %s %s, by %s\n", id, d.quiet(st, c), c.Owner)
 		}
 	}
-	for i, id := range st.Queue {
+	for _, id := range st.Queue {
 		if c := st.Calls[id]; c != nil {
-			fmt.Fprintf(&b, "quiet: %s waiting, %d ahead, by %s\n", id, i, c.Owner)
+			fmt.Fprintf(&b, "quiet: %s %s, by %s\n", id, d.quiet(st, c), c.Owner)
 		}
 	}
 	return b.String()
+}
+
+// quiet is where a quiet call stands: "held 4m[, urgent: <why>][,
+// disturbed by <n>]" or "waiting[, urgent: <why>], <n> ahead"; "" for
+// light work.
+func (d View) quiet(st *core.State, c *core.Call) string {
+	urgent := func(why string) string {
+		if why == "" {
+			return ""
+		}
+		return ", urgent: " + why
+	}
+	switch a := c.Admission.(type) {
+	case core.QuietHeld:
+		s := "held " + d.ago(a.Since) + urgent(a.Urgent)
+		if a.Disturbed > 0 {
+			s += fmt.Sprintf(", disturbed by %d", a.Disturbed)
+		}
+		return s
+	case core.QuietWaiting:
+		return fmt.Sprintf("waiting%s, %d ahead", urgent(a.Urgent), slices.Index(st.Queue, c.ID))
+	case core.Light:
+	}
+	return ""
 }
 
 // cores is milli-cores as cores, to a tenth.
@@ -204,11 +228,14 @@ func (d View) Why(st *core.State, what string) string {
 					return fmt.Sprintf("pid %d (%s) is step %s of %s\n%s", n, d.name(h.Pid), m.Step, m.ID, d.whyLease(st, l))
 				}
 			case core.CallMark:
-				owner := "?"
+				owner, quiet := "?", ""
 				if c := st.Calls[m.ID]; c != nil {
 					owner = c.Owner.String()
+					if q := d.quiet(st, c); q != "" {
+						quiet = "; quiet " + q
+					}
 				}
-				return fmt.Sprintf("pid %d (%s) runs in call %s of %s\n", n, d.name(h.Pid), m.ID, owner)
+				return fmt.Sprintf("pid %d (%s) runs in call %s of %s%s\n", n, d.name(h.Pid), m.ID, owner, quiet)
 			}
 		}
 		if n <= 65535 {

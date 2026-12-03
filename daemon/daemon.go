@@ -78,7 +78,9 @@ type Daemon struct {
 	owners    *owners
 	members   map[core.Key][]core.ProcHandle // the last scan's members, for I8
 	samp      sampler                        // every call's CPU, recorded (sampler.go)
-	work      workBook                       // <root>/work.json, read at first need
+	wakeAt    core.Instant                   // the admission deadline wakeTimer is armed for
+	wakeTimer *time.Timer
+	work      workBook // <root>/work.json, read at first need
 	exiting   bool
 
 	// read off the loop too, each guarding itself
@@ -109,6 +111,7 @@ type pending struct {
 	freed int64
 	head  string // the caller's HEAD, for the drift warning
 	hold  *core.Lease
+	warn  []string // end: the call's quiet, as its CLI prints it
 	// api: the client method, its body decoded once
 	method core.ClientMethod
 }
@@ -287,7 +290,7 @@ func (d *Daemon) watchCall(id core.CallID, h core.ProcHandle) {
 		<-exit
 		d.post(func() {
 			if d.exe.State().Calls[id] != nil {
-				d.deliver(core.End{Call: id})
+				d.deliver(core.End{Call: id, Now: d.now()})
 			}
 		})
 	}()
@@ -380,7 +383,7 @@ func (d *Daemon) Executed(in core.Input, effs []core.Effect) {
 			warn = append(warn, fmt.Sprintf("%s: call %s: %s; the next lease call retries", core.KindStopFailed, cs.Call, cs.Err.Line))
 		}
 		for _, p := range d.ends[cs.Call] {
-			p.conn.Write(wire.Reply{ID: p.req.ID, Stopped: stopped, Warn: warn, Load: load(d.p.Load())})
+			p.conn.Write(wire.Reply{ID: p.req.ID, Stopped: stopped, Warn: append(slices.Clip(p.warn), warn...), Load: load(d.p.Load())})
 		}
 		delete(d.ends, cs.Call)
 	}
@@ -427,7 +430,33 @@ func (d *Daemon) afterReduce() {
 	}
 	d.until = keep
 	d.sampling()
+	d.wake()
 	d.maybeIdle()
+}
+
+// wake arms one timer for the core's next admission deadline (§4.4): at it
+// the daemon delivers a Tick, as it delivers Expired at a request's --max.
+func (d *Daemon) wake() {
+	at, ok := core.Deadline(d.exe.State())
+	if ok && at == d.wakeAt {
+		return
+	}
+	if d.wakeTimer != nil {
+		d.wakeTimer.Stop()
+	}
+	d.wakeAt, d.wakeTimer = 0, nil
+	if !ok {
+		return
+	}
+	d.wakeAt = at
+	d.wakeTimer = time.AfterFunc(max(0, time.UnixMicro(int64(at)).Sub(d.clock())), func() {
+		d.post(func() {
+			if d.wakeAt == at {
+				d.wakeAt = 0
+				d.deliver(core.Tick{Now: max(d.now(), at)})
+			}
+		})
+	})
 }
 
 // ---------- idle exit (§3, Daemon lifetime) ----------

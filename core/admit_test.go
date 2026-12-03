@@ -2,6 +2,8 @@ package core
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -9,6 +11,7 @@ import (
 type admission struct {
 	t    *testing.T
 	s    *State
+	now  Instant
 	req  ReqID
 	reqs map[ReqID]CallID
 	ans  map[CallID]bool // answered: let in
@@ -22,8 +25,17 @@ func newAdmission(t *testing.T) *admission {
 func (a *admission) open(id, parent CallID, ask Ask) {
 	a.req++
 	a.reqs[a.req] = id
-	a.answers(drive(a.t, a.s, Open{Req: a.req, Call: Call{ID: id, Owner: testOwner, Admitted: parent}, Ask: ask}))
+	a.answers(drive(a.t, a.s, Open{Req: a.req, Now: a.now, Call: Call{ID: id, Owner: testOwner, Admitted: parent}, Ask: ask}))
 }
+
+// at moves the clock to t seconds and delivers the Tick the daemon would.
+func (a *admission) at(t Seconds) {
+	a.now = Instant(0).Add(t)
+	a.deliver(Tick{Now: a.now})
+}
+
+// end ends call id now.
+func (a *admission) end(id CallID) { a.deliver(End{Call: id, Now: a.now}) }
 
 // answers records the calls effs let in.
 func (a *admission) answers(effs []Effect) {
@@ -80,9 +92,9 @@ func TestQuietDrainsRunningWork(t *testing.T) {
 	if a.ans["3@1"] {
 		t.Fatal("light work ran past a queued quiet")
 	}
-	a.deliver(End{Call: "1@1"})
+	a.end("1@1")
 	a.is(map[CallID]string{"2@1": "QuietHeld", "3@1": "Light"})
-	a.deliver(End{Call: "2@1"})
+	a.end("2@1")
 	a.is(map[CallID]string{"3@1": "Light"})
 	if !a.ans["3@1"] {
 		t.Fatal("light work still waits with no quiet")
@@ -105,21 +117,132 @@ func TestTreeWorkNeverWaits(t *testing.T) {
 	}
 }
 
+// A light call waits on a held quiet at most LightWaitMax, then runs
+// beside it, counted on the hold (I17).
+func TestLightWaitsOnAHoldAtMostLightWaitMax(t *testing.T) {
+	a := newAdmission(t)
+	a.at(1000)
+	a.open("1@1", "", QuietWaiting{})
+	a.at(1010)
+	a.open("2@1", "", Light{})
+	a.at(1010 + LightWaitMax - 1)
+	a.is(map[CallID]string{"1@1": "QuietHeld", "2@1": "Light"})
+	if a.ans["2@1"] {
+		t.Fatal("light work ran beside a hold before LightWaitMax")
+	}
+	if at, _ := Deadline(a.s); at != Instant(0).Add(1010+LightWaitMax) {
+		t.Fatalf("the next deadline is %d, want the light call's bound", at)
+	}
+	a.at(1010 + LightWaitMax)
+	a.is(map[CallID]string{"1@1": "QuietHeld", "2@1": "Light"})
+	if h := a.s.Calls["1@1"].Admission.(QuietHeld); h.Disturbed != 1 {
+		t.Fatalf("the hold counts %d disturbances, want 1", h.Disturbed)
+	}
+	want := []string{"quiet disturbed by 1 call: each waited 30s, then ran beside it"}
+	if got := EndWarn(a.s.Calls["1@1"]); !slices.Equal(got, want) {
+		t.Fatalf("EndWarn %q, want %q", got, want)
+	}
+}
+
+// The queue's head holds new light work back only during its one drain
+// window: past it light work runs at once, and the head keeps its place
+// until nothing outside its tree runs (I17).
+func TestTheHeadDrainsOnce(t *testing.T) {
+	a := newAdmission(t)
+	a.at(1000)
+	a.open("1@1", "", Light{})
+	a.open("2@1", "", QuietWaiting{})
+	a.at(1001)
+	a.open("3@1", "", Light{})
+	a.is(map[CallID]string{"2@1": "QuietWaiting", "3@1": "Light"})
+	if a.ans["3@1"] {
+		t.Fatal("light work ran during the head's drain window")
+	}
+	a.at(1000 + LightWaitMax)
+	if !a.ans["3@1"] {
+		t.Fatal("light work still waits past the drain window")
+	}
+	a.at(1100)
+	a.open("4@1", "", Light{})
+	a.is(map[CallID]string{"2@1": "QuietWaiting", "4@1": "Light"})
+	if !a.ans["4@1"] {
+		t.Fatal("light work waits on a head whose drain window is over")
+	}
+	for _, id := range []CallID{"1@1", "3@1", "4@1"} {
+		a.end(id)
+	}
+	a.is(map[CallID]string{"2@1": "QuietHeld"})
+}
+
+// A hold lapses at QuietHoldMax: the call runs on as light work, the next
+// quiet waits for it like any outside work, and its end warns (I18).
+func TestAHoldLapses(t *testing.T) {
+	a := newAdmission(t)
+	a.at(1000)
+	a.open("1@1", "", QuietWaiting{})
+	a.open("2@1", "", QuietWaiting{})
+	a.at(1000 + QuietHoldMax - 1)
+	a.is(map[CallID]string{"1@1": "QuietHeld", "2@1": "QuietWaiting"})
+	a.at(1000 + QuietHoldMax)
+	a.is(map[CallID]string{"1@1": "Light", "2@1": "QuietWaiting"})
+	want := []string{"quiet lapsed after 30m0s: the run past it was not on a quiet machine"}
+	if got := EndWarn(a.s.Calls["1@1"]); !slices.Equal(got, want) {
+		t.Fatalf("EndWarn %q, want %q", got, want)
+	}
+	a.end("1@1")
+	a.is(map[CallID]string{"2@1": "QuietHeld"})
+}
+
+// An urgent quiet goes ahead of every waiting quiet that is not urgent,
+// urgent ones in the order they opened; nothing held is preempted (I19).
+func TestUrgentGoesAheadAndPreemptsNothing(t *testing.T) {
+	a := newAdmission(t)
+	a.at(1000)
+	a.open("1@1", "", QuietWaiting{})
+	a.at(1001)
+	a.open("2@1", "", QuietWaiting{})
+	a.at(1002)
+	a.open("3@1", "", QuietWaiting{Urgent: "prod down"})
+	a.at(1003)
+	a.open("4@1", "", QuietWaiting{Urgent: "a user is blocked"})
+	a.is(map[CallID]string{"1@1": "QuietHeld"})
+	if !slices.Equal(a.s.Queue, []CallID{"3@1", "4@1", "2@1"}) {
+		t.Fatalf("queue %v, want the urgent calls first, in order", a.s.Queue)
+	}
+	a.end("1@1")
+	a.is(map[CallID]string{"3@1": "QuietHeld", "4@1": "QuietWaiting", "2@1": "QuietWaiting"})
+}
+
 func TestQuietWaitingLine(t *testing.T) {
 	a := newAdmission(t)
 	a.open("1@1", "", Light{})
-	a.open("2@1", "", QuietWaiting{})
+	a.open("2@1", "", QuietWaiting{Urgent: "prod down"})
 	var line string
 	for _, e := range drive(t, a.s, Expired{Req: 2}) {
 		if r, ok := e.(Reply); ok && r.Refusal != nil {
 			line = r.Refusal.Line()
 		}
 	}
-	want := "lease: waiting: quiet; next: rerun the same command"
+	want := "lease: waiting: quiet: urgent, 0 ahead, 1 running outside it; next: rerun with run_in_background and --max 3600"
 	if line != want {
 		t.Fatalf("got  %s\nwant %s", line, want)
 	}
 	if ClassWaiting.Exit() != 3 {
 		t.Fatal("waiting does not exit 3")
+	}
+}
+
+func TestCheckUrgent(t *testing.T) {
+	for _, c := range []struct {
+		why   string
+		quiet bool
+		ok    bool
+	}{
+		{"prod down", true, true}, {"prod down", false, false}, {"", true, false},
+		{"two\nlines", true, false}, {strings.Repeat("x", MaxUrgent), true, true}, {strings.Repeat("x", MaxUrgent+1), true, false},
+	} {
+		if rf := CheckUrgent(c.why, c.quiet); (rf == nil) != c.ok {
+			t.Errorf("CheckUrgent(%q, %v) = %v", c.why, c.quiet, rf)
+		}
 	}
 }

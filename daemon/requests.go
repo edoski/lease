@@ -66,7 +66,7 @@ func (d *Daemon) arm(id core.ReqID, p *pending, max float64) {
 	p.timer = time.AfterFunc(maxOf(max), func() {
 		d.post(func() {
 			if d.pend[id] == p {
-				d.deliver(core.Expired{Req: id})
+				d.deliver(core.Expired{Req: id, Now: d.now()})
 			}
 		})
 	})
@@ -291,8 +291,15 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	}
 	call := core.Call{ID: id, CLI: peer, Owner: owner, Admitted: core.CallID(r.Admitted)}
 	var ask core.Ask = core.Light{}
+	if r.Urgent != "" {
+		if rf := core.CheckUrgent(r.Urgent, r.Quiet); rf != nil {
+			closeFds(fds)
+			refuse(c, r, rf)
+			return
+		}
+	}
 	if r.Quiet {
-		ask = core.QuietWaiting{}
+		ask = core.QuietWaiting{Urgent: r.Urgent}
 	}
 	if r.Exec != "" {
 		l := d.leaseOf(r.Exec, owner)
@@ -352,10 +359,14 @@ func (d *Daemon) end(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 		refuse(c, r, core.Refuse(core.ClassRefused, "cannot read the caller's process"))
 		return
 	}
-	_, open := d.exe.State().Calls[id]
-	d.ends[id] = append(d.ends[id], &pending{conn: c, req: r})
+	call, open := d.exe.State().Calls[id]
+	p := &pending{conn: c, req: r}
 	if open {
-		d.deliver(core.End{Call: id})
+		p.warn = core.EndWarn(call)
+	}
+	d.ends[id] = append(d.ends[id], p)
+	if open {
+		d.deliver(core.End{Call: id, Now: d.now()})
 		d.deliver(core.Hint{}) // a CLI connection: an outside event (§5.3)
 		return
 	}

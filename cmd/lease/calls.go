@@ -125,13 +125,18 @@ func run(args []string) int {
 	var targets, ports []string
 	params := map[string]string{}
 	var passed []string
-	quiet := false
+	quiet, urgent, urgentSet := false, "", false
 	max := 0.0
 	for i := 0; i < len(pre); i++ {
 		a := pre[i]
 		switch {
 		case a == "--quiet":
 			quiet = true
+		case a == "--urgent" && i+1 < len(pre):
+			i++
+			urgent, urgentSet = pre[i], true
+		case strings.HasPrefix(a, "--urgent="):
+			urgent, urgentSet = strings.TrimPrefix(a, "--urgent="), true
 		case a == "--ports" && i+1 < len(pre):
 			i++
 			ports = append(ports, strings.Split(pre[i], ",")...)
@@ -160,11 +165,16 @@ func run(args []string) int {
 			refused("bad params: unexpected word "+a, "")
 		}
 	}
+	if urgentSet {
+		if rf := core.CheckUrgent(urgent, quiet); rf != nil {
+			refuse(rf)
+		}
+	}
 	c := newClient()
 	owner := c.owner()
 	start := time.Now()
 	var load0 *core.LoadStamp
-	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Work: workOf(cmd), Max: max, Admitted: admitted(c.root)}
+	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Work: workOf(cmd), Max: max, Admitted: admitted(c.root)}
 	reattach := func() error {
 		rep := c.do(open, nil, nil)
 		if rep.Refusal != nil {

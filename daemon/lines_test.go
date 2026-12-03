@@ -354,6 +354,36 @@ func read(f *os.File) string {
 // deliver hands the core one input on the loop, as a request would.
 func (h *lines) deliver(in core.Input) { h.onLoop(func() { h.d.deliver(in) }) }
 
+// otherQuiet opens a quiet call of another owner's, now.
+func (h *lines) otherQuiet(id core.CallID, urgent string) {
+	h.onLoop(func() {
+		h.d.deliver(core.Open{Req: 0, Now: h.d.now(), Call: core.Call{ID: id, Owner: mustOwner("test:other")}, Ask: core.QuietWaiting{Urgent: urgent}})
+	})
+}
+
+// untilHeld waits until some call holds quiet.
+func (h *lines) untilHeld() {
+	for range 500 {
+		held := false
+		h.onLoop(func() {
+			for _, c := range h.d.exe.State().Calls {
+				_, ok := c.Admission.(core.QuietHeld)
+				held = held || ok
+			}
+		})
+		if held {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.t.Error("no call holds quiet")
+}
+
+// later moves the core's clock d past its last reading, by a Tick.
+func (h *lines) later(d core.Seconds) {
+	h.onLoop(func() { h.d.deliver(core.Tick{Now: h.d.exe.State().Now().Add(d)}) })
+}
+
 // ---------- the script ----------
 
 // linesMachine answers the core's effects as a machine where everything
@@ -661,10 +691,27 @@ run = ["${frob}"]
 		run("get", "--max", "0.2", "dev"), run("run", "--max", "0.2", "dev", "--", "true"),
 	}},
 	{name: "waiting for quiet", steps: []func(*lines){
-		func(h *lines) {
-			h.deliver(core.Open{Req: 0, Call: core.Call{ID: "1@1", Owner: mustOwner("test:other")}, Ask: core.QuietWaiting{}})
-		},
+		func(h *lines) { h.otherQuiet("1@1", "") },
 		run("run", "--quiet", "--max", "0.2", "--", "true"),
+	}},
+	{name: "an urgent quiet waits", steps: []func(*lines){
+		func(h *lines) { h.otherQuiet("1@1", ""); h.otherQuiet("2@1", "") },
+		run("run", "--quiet", "--urgent", "prod down", "--max", "0.2", "--", "true"),
+	}},
+	{name: "--urgent refused", steps: []func(*lines){
+		run("run", "--urgent", "prod down", "--", "true"), run("run", "--quiet", "--urgent=", "--", "true"),
+	}},
+	{name: "a quiet run lapses, disturbed", steps: []func(*lines){
+		func(h *lines) {
+			go func() {
+				h.untilHeld()
+				h.deliver(core.Open{Req: 0, Call: core.Call{ID: "1@1", Owner: mustOwner("test:other")}, Ask: core.Light{}})
+				h.later(core.LightWaitMax)
+				h.later(core.QuietHoldMax)
+				h.write(filepath.Join(h.co, "go"), "")
+			}()
+		},
+		run("run", "--quiet", "--", "/bin/sh", "-c", "while [ ! -e go ]; do sleep 0.05; done"),
 	}},
 	{name: "stop and rm by another owner, held, deleting", toml: devToml, steps: []func(*lines){
 		run("get", "dev"),

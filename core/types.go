@@ -128,6 +128,9 @@ func (HeldByCall) holder()  {}
 type Instant int64 // microseconds, supplied by the daemon's clock
 type Seconds uint32
 
+// Add is t plus d.
+func (t Instant) Add(d Seconds) Instant { return t + Instant(d)*1_000_000 }
+
 type Lease struct {
 	ID      LeaseID
 	Name    string   // unique per owner among leases not committed to delete (I7)
@@ -556,27 +559,57 @@ type Call struct {
 	Uses      []LeaseID
 	Ports     []uint16
 	Admission Admission
-	Stuck     *Cause `json:",omitempty"` // an ended call whose stop failed; the next start retries it
+	Stuck     *Cause  `json:",omitempty"` // an ended call whose stop failed; the next start retries it
+	Opened    Instant `json:",omitempty"` // its open: a light call waits on quiet at most LightWaitMax from here (I17)
 }
 
 // Milli is CPU in thousandths of a core: 1000 is one core kept busy. The
 // daemon records each call's use in it (§4.4); nothing in the core reads it.
 type Milli int
 
+// The bounds of quiet work (§4.4). Each bounds one operation, as
+// ready_within does, and is no lifecycle timer (§0).
+const (
+	// LightWaitMax is the longest a light call waits on quiet work (I17).
+	LightWaitMax Seconds = 30
+	// QuietHoldMax is the longest a quiet call holds the machine (I18): a
+	// timing run measured at 4 minutes (Daedalus's quiet check), against
+	// renders that held quiet 54 minutes and over an hour on 3 Dec.
+	QuietHoldMax Seconds = 30 * 60
+	// MaxUrgent is the longest --urgent reason, in bytes.
+	MaxUrgent = 200
+)
+
 //go-sumtype:decl Admission
 
 // Admission is a call's class and where it stands in admission (§4.4).
-// Light work never waits on the machine; quiet work runs alone.
+// Light work never waits on the machine, and on quiet work at most
+// LightWaitMax; quiet work runs alone, for at most QuietHoldMax.
 type Admission interface{ admission() }
 
 // Light: no --quiet, or a call inside a running call's tree, whose
-// admission covers it (I15).
-type Light struct{}
+// admission covers it (I15). Lapsed is a quiet call's hold, as it stood
+// when it lapsed at QuietHoldMax: the call runs on as light work. Never
+// changed once set.
+type Light struct {
+	Lapsed *QuietHeld `json:",omitempty"`
+}
 
 // QuietWaiting and QuietHeld: --quiet, queued, then holding the one
-// exclusive grant.
-type QuietWaiting struct{}
-type QuietHeld struct{ Since Instant }
+// exclusive grant. Urgent is --urgent's reason: an urgent call queues
+// ahead of every waiting quiet that is not (I19). Head is when the call
+// reached the queue's head, which starts its one drain window. Disturbed
+// counts the light calls let in beside the hold once they had waited
+// LightWaitMax.
+type QuietWaiting struct {
+	Urgent string  `json:",omitempty"`
+	Head   Instant `json:",omitempty"`
+}
+type QuietHeld struct {
+	Since     Instant
+	Urgent    string `json:",omitempty"`
+	Disturbed int    `json:",omitempty"`
+}
 
 func (Light) admission()        {}
 func (QuietWaiting) admission() {}
@@ -614,7 +647,7 @@ type State struct {
 	Batch   uint64 // the last owner batch sent (§5.3)
 
 	// Not journaled: they die with the daemon's connections and sources.
-	Queue      []CallID // quiet calls waiting for admission, in arrival order
+	Queue      []CallID // quiet calls waiting for admission: urgent first, then by Opened (I19)
 	Waits      map[LeaseID][]Wait
 	CallWaits  map[CallID]ReqID    // an open waiting for quiet or its exec lease
 	ending     map[CallID]Call     // an ended call's record while its StopCall runs or after it failed (Stuck)
@@ -626,6 +659,9 @@ type State struct {
 	again      bool                // a trigger arrived while it was in flight
 	againOut   bool
 }
+
+// Now is the latest clock reading an input carried.
+func (s *State) Now() Instant { return s.now }
 
 func NewState() *State {
 	return &State{

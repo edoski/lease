@@ -19,8 +19,9 @@
 //     killed, nothing left after.
 //   - quiet: Daedalus's check: a quiet call runs a lease get, a nested
 //     lease run, Chrome and ffmpeg inside its tree without waiting on
-//     itself; a plain lease run waits for it; a process outside lease
-//     does not.
+//     itself; a plain lease run waits on it at most LightWaitMax, then
+//     runs beside it, and the quiet call's end counts it; a process outside
+//     lease does not wait.
 //   - bench: the ready get, p50 ≤ 10 ms and p99 ≤ 20 ms (eve's sandbox with
 //     -eve, else a server recipe).
 //   - eve, gtm: their recipes from recipes/, in the scratch checkouts given,
@@ -45,6 +46,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/edoski/lease/core"
 )
 
 var (
@@ -863,7 +866,8 @@ func legQuiet(t *h) error {
 		return err
 	}
 	time.Sleep(3 * time.Second)
-	// a render started as a plain lease run waits for the quiet call
+	// a plain lease run waits on the quiet call at most LightWaitMax
+	rOpen := time.Now()
 	r := exec.Command(t.bin, "run", "--max", "3600", "--", "/bin/sh", "-c", fmt.Sprintf("date +%%s > %s/render.start", dir))
 	r.Env, r.Dir = t.env, t.co
 	var rout bytes.Buffer
@@ -893,9 +897,12 @@ func legQuiet(t *h) error {
 	}
 	rs, _ := os.ReadFile(filepath.Join(dir, "render.start"))
 	rsec, _ := strconv.ParseInt(strings.TrimSpace(string(rs)), 10, 64)
-	qEnd := t0.Add(qd).Unix()
-	if rsec < qEnd-1 {
-		return fmt.Errorf("the plain run started at %d, before the quiet call ended at %d", rsec, qEnd)
+	bound := int64(core.LightWaitMax)
+	if waited := rsec - rOpen.Unix(); waited < bound-2 || waited > bound+5 {
+		return fmt.Errorf("the plain run waited %ds on the quiet call, want about %ds", waited, bound)
+	}
+	if !strings.Contains(qout.String(), "WARN=quiet disturbed by 1 call") {
+		return fmt.Errorf("the quiet call's end does not count the plain run beside it: %s", qout.String())
 	}
 	for _, f := range []string{"get.out", "nested.out"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
@@ -914,8 +921,8 @@ func legQuiet(t *h) error {
 	if ff != "" {
 		extra = append(extra, "ffmpeg")
 	}
-	fmt.Printf("  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run started %ds after it ended; the outside render ran in %v; %s",
-		*quietDur, extra, qd.Round(time.Second), rsec-qEnd, oTook.Round(time.Millisecond), lastLine(qout.String()))
+	fmt.Printf("  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run waited %ds on it; the outside render ran in %v; %s",
+		*quietDur, extra, qd.Round(time.Second), rsec-rOpen.Unix(), oTook.Round(time.Millisecond), lastLine(qout.String()))
 	return nil
 }
 

@@ -36,7 +36,7 @@ func (r *red) open(in Open) {
 	}
 	r.heard(in.Call.Owner)
 	c := in.Call
-	c.Uses, c.Ports, c.Admission = nil, nil, Light{}
+	c.Uses, c.Ports, c.Admission, c.Opened = nil, nil, Light{}, s.now
 	for range in.Ports {
 		p, ok := r.claim(Claim{Call: c.ID})
 		if !ok {
@@ -124,88 +124,6 @@ func sortedEnding(s *State) []CallID {
 	}
 	slices.Sort(ids)
 	return ids
-}
-
-// queue queues a quiet call for admission. A call inside a running call's
-// tree is that call's work, already admitted: it waits on nothing (I15),
-// whatever it asks.
-func (r *red) queue(c *Call, a Ask) {
-	switch a := a.(type) {
-	case QuietWaiting:
-		c.Admission = a
-	case Light, nil:
-		return
-	}
-	if r.inRunningTree(c) { // guard:I15
-		c.Admission = Light{}
-		return
-	}
-	r.s.Queue = append(r.s.Queue, c.ID)
-}
-
-// admit holds the queue's head once no work from outside its tree runs,
-// in arrival order: nothing overtakes (§4.4). Then it answers every call it
-// lets in.
-func (r *red) admit() {
-	s := r.s
-	for len(s.Queue) > 0 {
-		c := s.Calls[s.Queue[0]]
-		if r.outsideWork(c) { // guard:I17
-			break
-		}
-		c.Admission = QuietHeld{Since: s.now}
-		s.Queue = s.Queue[1:]
-		r.calls = append(r.calls, JournalCall{Call: c.Clone()})
-	}
-	ids := make([]CallID, 0, len(s.CallWaits))
-	for id := range s.CallWaits {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		c := s.Calls[id]
-		if c == nil || c.Exec != "" {
-			continue // an exec answers when its command starts
-		}
-		switch c.Admission.(type) {
-		case QuietHeld:
-		case QuietWaiting:
-			continue
-		case Light:
-			if !r.lightAdmitted(c) {
-				continue
-			}
-		}
-		req := s.CallWaits[id]
-		delete(s.CallWaits, id)
-		r.reply(Reply{Req: req, Ports: c.Ports})
-	}
-}
-
-func (r *red) quietHeld() bool {
-	for _, c := range r.s.Calls {
-		if _, held := c.Admission.(QuietHeld); held {
-			return true
-		}
-	}
-	return false
-}
-
-// lightAdmitted: light work runs unless a quiet is held or queued, but
-// inside a running call's tree it always runs.
-func (r *red) lightAdmitted(c *Call) bool {
-	if r.inRunningTree(c) { // guard:I15
-		return true
-	}
-	if r.quietHeld() {
-		return false
-	}
-	for _, id := range r.s.Queue {
-		if _, quiet := r.s.Calls[id].Admission.(QuietWaiting); quiet {
-			return false
-		}
-	}
-	return true
 }
 
 // Running: the call was let in and its command may run.

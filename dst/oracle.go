@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/edoski/lease/core"
 )
@@ -52,14 +53,19 @@ type snap struct {
 	kinds   map[core.LeaseID]string
 	holders map[core.LeaseID][]core.Holder
 	shed    map[core.LeaseID]uint64
-	queue   []core.CallID // the admission queue, in arrival order
 	calls   map[core.CallID]bool
+	held    map[core.CallID]core.QuietHeld // each held quiet
+	waits   map[core.CallID]core.ReqID     // each call's open still waiting
 }
 
 func (o *oracle) snapshot() snap {
-	sn := snap{kinds: map[core.LeaseID]string{}, holders: map[core.LeaseID][]core.Holder{}, shed: map[core.LeaseID]uint64{}, queue: slices.Clone(o.s.st.Queue), calls: map[core.CallID]bool{}}
-	for id := range o.s.st.Calls {
+	sn := snap{kinds: map[core.LeaseID]string{}, holders: map[core.LeaseID][]core.Holder{}, shed: map[core.LeaseID]uint64{}, calls: map[core.CallID]bool{},
+		held: map[core.CallID]core.QuietHeld{}, waits: maps.Clone(o.s.st.CallWaits)}
+	for id, c := range o.s.st.Calls {
 		sn.calls[id] = true
+		if h, ok := c.Admission.(core.QuietHeld); ok {
+			sn.held[id] = h
+		}
 	}
 	for _, l := range sortedLeases(o.s.st) {
 		sn.kinds[l.ID] = kindOf(l.State)
@@ -188,7 +194,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 	}
 	o.unique()
 	o.quiet()
-	o.admission(in, before)
+	o.admission(in, effs, before)
 	if e, ok := in.(core.End); ok {
 		o.ended(e.Call)
 	}
@@ -555,59 +561,184 @@ func (o *oracle) quiet() {
 	}
 }
 
-// admission checks I17: a held quiet never runs beside a run from outside
-// its tree (an exec waits for its lease, not for quiet); quiet is held in
-// arrival order; and the queue's head waits only while work from outside
-// its tree runs.
-func (o *oracle) admission(in core.Input, before snap) {
+// admission checks I17 to I19 after every step (§4.4).
+//
+// I17: a light run waits only behind a held quiet or the queue's head in
+// its drain window, and never past LightWaitMax from its open.
+// I18: a quiet is held only once no run from outside its tree runs and no
+// lease starts, and for at most QuietHoldMax; a run let in beside a hold
+// is counted on it; the queue's head waits only while outside work runs.
+// I19: quiet is held urgent first, then in the order calls opened, and a
+// hold ends only with its call or at QuietHoldMax.
+func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 	s, st := o.s, o.s.st
+	now := st.Now()
+	var held *core.Call
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
-		q := st.Calls[id]
-		if _, held := q.Admission.(core.QuietHeld); !held {
-			continue
-		}
-		for _, c := range slices.Sorted(maps.Keys(st.Calls)) {
-			if o.runs(c) && o.outside(c, id) {
-				s.violate("I17", "quiet %s held while %s runs outside its tree", id, c)
+		if _, ok := st.Calls[id].Admission.(core.QuietHeld); ok {
+			if held != nil {
+				s.violate("I18", "quiet %s and %s held at once", held.ID, id)
 				return
 			}
+			held = st.Calls[id]
 		}
 	}
-	// arrival order: the queue before, then a call this input opened
-	order := before.queue
-	if op, ok := in.(core.Open); ok && !before.calls[op.Call.ID] {
-		order = append(slices.Clone(order), op.Call.ID)
+	var head *core.Call
+	if len(st.Queue) > 0 {
+		head = st.Calls[st.Queue[0]]
 	}
-	waiting := core.CallID("")
-	for _, id := range order {
+
+	// I17
+	for _, id := range slices.Sorted(maps.Keys(st.CallWaits)) {
+		c := st.Calls[id]
+		if c == nil || c.Exec != "" || o.inRunningTree(c) {
+			continue // an exec waits for its lease; I15 covers a tree
+		}
+		if _, light := c.Admission.(core.Light); !light {
+			continue
+		}
+		if now >= c.Opened.Add(core.LightWaitMax) {
+			s.violate("I17", "light %s still waits on quiet %v after its open", id, time.Duration(now-c.Opened)*time.Microsecond)
+			return
+		}
+		draining := false
+		if head != nil {
+			w, _ := head.Admission.(core.QuietWaiting)
+			draining = now < w.Head.Add(core.LightWaitMax)
+		}
+		if held == nil && !draining {
+			s.violate("I17", "light %s waits with no quiet held and no head draining", id)
+			return
+		}
+	}
+
+	// I18
+	if held != nil {
+		h := held.Admission.(core.QuietHeld)
+		if now >= h.Since.Add(core.QuietHoldMax) {
+			s.violate("I18", "quiet %s held past QuietHoldMax, since %d", held.ID, h.Since)
+			return
+		}
+		if was, ok := before.held[held.ID]; !ok {
+			for _, c := range slices.Sorted(maps.Keys(st.Calls)) {
+				if o.runs(c) && o.outside(c, held.ID) {
+					s.violate("I18", "quiet %s held while %s runs outside its tree", held.ID, c)
+					return
+				}
+			}
+			for _, l := range sortedLeases(st) {
+				if _, starting := l.State.(core.Starting); starting {
+					s.violate("I18", "quiet %s held while %s starts", held.ID, l.ID)
+					return
+				}
+			}
+		} else {
+			let := 0 // light runs let in this step, outside any running tree
+			waits := before.waits
+			if op, ok := in.(core.Open); ok { // a new call, or one re-attaching
+				waits = maps.Clone(waits)
+				waits[op.Call.ID] = op.Req
+			}
+			for _, e := range effs {
+				r, ok := e.(core.Reply)
+				if !ok || r.Refusal != nil {
+					continue
+				}
+				for id, req := range waits {
+					c := st.Calls[id]
+					if req != r.Req || c == nil || c.Exec != "" || o.inRunningTree(c) {
+						continue
+					}
+					if _, light := c.Admission.(core.Light); light {
+						let++
+					}
+				}
+			}
+			if h.Disturbed-was.Disturbed != let {
+				s.violate("I18", "quiet %s let in %d runs from outside its tree and counts %d", held.ID, let, h.Disturbed-was.Disturbed)
+				return
+			}
+			s.Stats.Disturbed += let
+		}
+	}
+	if head != nil {
+		if _, waiting := head.Admission.(core.QuietWaiting); !waiting {
+			s.violate("I18", "%s is queued, held or light", head.ID)
+			return
+		}
+		if !o.outsideWork(st, head) {
+			s.violate("I18", "quiet %s waits at the head with nothing outside its tree running", head.ID)
+			return
+		}
+	}
+
+	// I19
+	for _, id := range slices.Sorted(maps.Keys(before.held)) {
 		c := st.Calls[id]
 		if c == nil {
-			continue
+			continue // it ended
 		}
-		switch c.Admission.(type) {
+		switch a := c.Admission.(type) {
 		case core.QuietHeld:
-			if waiting != "" {
-				s.violate("I17", "%s held ahead of %s, which queued before it", id, waiting)
+		case core.Light:
+			if a.Lapsed == nil || now < a.Lapsed.Since.Add(core.QuietHoldMax) {
+				s.violate("I19", "held quiet %s preempted", id)
 				return
 			}
+			s.Stats.Lapses++
 		case core.QuietWaiting:
-			if waiting == "" {
-				waiting = id
-			}
-		case core.Light:
+			s.violate("I19", "held quiet %s queued again", id)
+			return
 		}
 	}
-	if len(st.Queue) == 0 {
-		return
+	if held != nil {
+		if _, was := before.held[held.ID]; !was {
+			if urgentOf(held) {
+				s.Stats.UrgentHolds++
+			}
+			for _, id := range st.Queue {
+				if w := st.Calls[id]; precedes(w, held) {
+					s.violate("I19", "quiet %s held while %s, ahead of it, waits", held.ID, id)
+					return
+				}
+			}
+		}
 	}
-	head := st.Calls[st.Queue[0]]
-	if _, waiting := head.Admission.(core.QuietWaiting); !waiting {
-		s.violate("I17", "%s is queued, held or light", head.ID)
-		return
+}
+
+// precedes: quiet call a goes ahead of b, urgent first, then in the order
+// they opened.
+func precedes(a, b *core.Call) bool {
+	ua, ub := urgentOf(a), urgentOf(b)
+	if ua != ub {
+		return ua
 	}
-	if !o.outsideWork(st, head) {
-		s.violate("I17", "quiet %s waits at the head with nothing outside its tree running", head.ID)
+	if a.Opened != b.Opened {
+		return a.Opened < b.Opened
 	}
+	return a.ID < b.ID
+}
+
+func urgentOf(c *core.Call) bool {
+	switch a := c.Admission.(type) {
+	case core.QuietWaiting:
+		return a.Urgent != ""
+	case core.QuietHeld:
+		return a.Urgent != ""
+	case core.Light:
+	}
+	return false
+}
+
+// inRunningTree: some call c was started inside is running.
+func (o *oracle) inRunningTree(c *core.Call) bool {
+	st := o.s.st
+	for a, i := st.Calls[c.Admitted], 0; a != nil && i < 64; a, i = st.Calls[a.Admitted], i+1 {
+		if core.Running(st, a) {
+			return true
+		}
+	}
+	return false
 }
 
 // runs: run c's open was answered and its CLI lives. A call the core

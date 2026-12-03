@@ -399,7 +399,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 // the daemon is down, in which case the restart observes it.
 func (s *Sim) watchExit(p *wproc) {
 	if c := s.calls[p.call]; c != nil && c.proc == p {
-		s.at(s.dur(0, 3), true, func() { s.deliver(core.End{Call: c.id}) })
+		s.at(s.dur(0, 3), true, func() { s.deliver(core.End{Call: c.id, Now: s.now}) })
 		return
 	}
 	if s.st == nil || p.foreign || p.lease == "" {

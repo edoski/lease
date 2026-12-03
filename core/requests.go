@@ -302,6 +302,10 @@ func (r *red) expire(req ReqID) {
 	for c, q := range s.CallWaits {
 		if q == req {
 			delete(s.CallWaits, c)
+			if w, quiet := s.Calls[c].Admission.(QuietWaiting); quiet {
+				r.refuseWith(req, r.quietWaiting(s.Calls[c], w))
+				return
+			}
 			r.refuse(req, "", ClassWaiting, "quiet")
 			return
 		}

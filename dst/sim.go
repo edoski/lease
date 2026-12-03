@@ -90,6 +90,7 @@ type Sim struct {
 	events int
 
 	launcherWaits map[core.LeaseID]core.Instant // a launcher's start waiting on its own spawn
+	wakes         map[core.Instant]bool         // admission deadlines a Tick is scheduled for
 
 	owners  map[core.OwnerURI]*owner
 	reqs    map[core.ReqID]*req
@@ -116,6 +117,9 @@ type Stats struct {
 	Fsyncs         int
 	KillsFailed    int // stops and deletes whose kill failed, leaving the processes alive
 	EngineFailed   int // object stops and destroys the engine refused, leaving the objects
+	UrgentHolds    int // urgent quiet calls held
+	Disturbed      int // light runs let in beside a held quiet after LightWaitMax
+	Lapses         int // quiet holds lapsed at QuietHoldMax
 }
 
 func (a *Stats) Add(b Stats) {
@@ -128,6 +132,9 @@ func (a *Stats) Add(b Stats) {
 	a.Fsyncs += b.Fsyncs
 	a.KillsFailed += b.KillsFailed
 	a.EngineFailed += b.EngineFailed
+	a.UrgentHolds += b.UrgentHolds
+	a.Disturbed += b.Disturbed
+	a.Lapses += b.Lapses
 }
 
 // Config shapes one run.
@@ -148,6 +155,7 @@ func New(seed uint64, cfg Config) *Sim {
 	s.kinds, _ = kind.New(fakePG{s}, fakeContainer{}) // two names: it cannot fail
 	s.disk = &disk{s: s}
 	s.launcherWaits = map[core.LeaseID]core.Instant{}
+	s.wakes = map[core.Instant]bool{}
 	s.o = newOracle(s)
 	s.gen = 1
 	s.boot()
@@ -400,12 +408,27 @@ func (s *Sim) Executed(in core.Input, effs []core.Effect) {
 	if o, ok := in.(core.Open); ok {
 		// the daemon watches the call's CLI; a watch on a dead process fires at once
 		if c := s.calls[o.Call.ID]; c != nil && !c.proc.alive {
-			s.at(0, true, func() { s.deliver(core.End{Call: c.id}) })
+			s.at(0, true, func() { s.deliver(core.End{Call: c.id, Now: s.now}) })
 		}
 	}
 	if s.onReduce != nil && s.err == nil {
 		s.onReduce(in)
 	}
+	s.wake()
+}
+
+// wake is the daemon's admission timer: a Tick at the core's next
+// deadline (§4.4).
+func (s *Sim) wake() {
+	if s.st == nil {
+		return
+	}
+	at, ok := core.Deadline(s.st)
+	if !ok || s.wakes[at] {
+		return
+	}
+	s.wakes[at] = true
+	s.at(max(0, at-s.now), true, func() { s.deliver(core.Tick{Now: s.now}) })
 }
 
 func (s *Sim) Queued(j world.Job) {
@@ -483,6 +506,7 @@ func (s *Sim) down() {
 	s.gen++
 	s.meta, s.flight = map[uint64]item{}, map[core.Queue]*item{}
 	s.launcherWaits = map[core.LeaseID]core.Instant{}
+	s.wakes = map[core.Instant]bool{}
 	s.o.flights = map[core.LeaseID]flight{}
 }
 
@@ -515,6 +539,7 @@ func (s *Sim) restart() {
 		return // it died again during its reconcile; another restart follows
 	}
 	s.o.afterRecover()
+	s.wake()
 	// CLIs that were waiting retry; calls re-attach.
 	for _, id := range sortedReqs(s.reqs) {
 		r := s.reqs[id]
@@ -580,6 +605,8 @@ func brief(in core.Input) string {
 		return fmt.Sprintf("call %s exec %s ask %T%v req=%d", in.Call.ID, in.Call.Exec, in.Ask, in.Ask, in.Req)
 	case core.End:
 		return string(in.Call)
+	case core.Tick:
+		return fmt.Sprint(in.Now)
 	case core.Exited:
 		return fmt.Sprintf("%s %s", in.ID, in.Step)
 	case core.StartFailed:

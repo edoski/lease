@@ -115,7 +115,7 @@ func (s *Sim) requestFrom(cliProc *wproc, kind string, max core.Instant, build f
 		if r, pending := s.reqs[id]; !pending || s.st == nil || r.cli != nil && !r.cli.alive {
 			return // answered, retried, or nobody waits any more
 		}
-		s.deliver(core.Expired{Req: id})
+		s.deliver(core.Expired{Req: id, Now: s.now})
 		if _, pending := s.reqs[id]; pending {
 			s.violate("I12", "request %d (%s) got no reply at its --max", id, kind)
 		}
@@ -353,6 +353,9 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 		call.Admitted = parent.id
 	}
 	life := s.dur(10, 8000)
+	if _, quiet := c.ask.(core.QuietWaiting); quiet && s.rng.IntN(4) == 0 {
+		life = s.dur(20_000, 2_400_000) // past LightWaitMax, and at times past QuietHoldMax
+	}
 	if s.cfg.Faults && s.rng.IntN(5) == 0 {
 		s.at(s.dur(1, 3000), false, func() { s.cliExit(c) }) // killed mid-call
 	}
@@ -391,10 +394,14 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 	})
 }
 
-// pickAsk is a run's class: mostly light, sometimes quiet.
+// pickAsk is a run's class: mostly light, sometimes quiet, a third of
+// those urgent.
 func (s *Sim) pickAsk() core.Ask {
-	if s.rng.IntN(6) == 0 {
+	switch s.rng.IntN(18) {
+	case 0, 1:
 		return core.QuietWaiting{}
+	case 2:
+		return core.QuietWaiting{Urgent: "prod down"}
 	}
 	return core.Light{}
 }
@@ -425,7 +432,7 @@ func (s *Sim) cliExit(c *cli) {
 		return
 	}
 	s.w.exit(c.proc)
-	s.at(s.dur(0, 3), true, func() { s.deliver(core.End{Call: c.id}) })
+	s.at(s.dur(0, 3), true, func() { s.deliver(core.End{Call: c.id, Now: s.now}) })
 }
 
 // ---------- the schedule ----------

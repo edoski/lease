@@ -60,7 +60,10 @@ type Open struct {
 }
 
 // End: the call's CLI exited, however it died.
-type End struct{ Call CallID }
+type End struct {
+	Call CallID
+	Now  Instant
+}
 
 // Hint is an owner source's `changed`; any CLI connection triggers the same.
 type Hint struct{}
@@ -71,7 +74,15 @@ type Hint struct{}
 type Busy struct{ Ports []uint16 }
 
 // Expired: the request's --max passed.
-type Expired struct{ Req ReqID }
+type Expired struct {
+	Req ReqID
+	Now Instant
+}
+
+// Tick is a clock reading the daemon delivers at Deadline: the instant a
+// bound of quiet work runs out with no other input (§4.4), as --max's
+// Expired.
+type Tick struct{ Now Instant }
 
 // Client is one lease-client/1 call. Peer is what MemberOf resolved from the
 // socket's peer credentials.
@@ -218,6 +229,7 @@ func (End) input()          {}
 func (Hint) input()         {}
 func (Busy) input()         {}
 func (Expired) input()      {}
+func (Tick) input()         {}
 func (Client) input()       {}
 func (Answers) input()      {}
 func (Started) input()      {}

@@ -10,7 +10,7 @@ The one idea: **`lease` grants, it does not wrap.** A lease is a folder, some po
 
 **eve has two officially supported paths; gtm has one.** On agent machines eve's dev sandbox takes every resource from `lease`. Production, the cloud fixer and lease-less laptops run eve's own mechanism, which moves as is behind one seam in eve and stays documented and tested, with the parity and fixer gates on every change to it (§5.4, §9). Neither production nor the fixer runs `lease`. gtm's sandbox is agent-only, so its own mechanism is deleted and gtm is a pure client. Agents use eight verbs (§4); the sandboxes use the client API (§5.4).
 
-The lifecycle is on demand, with no lifecycle timer. Nothing runs before something asks. Everything stops when no owner or holder needs it: leased processes, containers, the Mac's container services and builder, Postgres clusters, and the daemon itself. Every stop is triggered by an event. The only clocks bound one operation: a step's `ready_within`, a hook's `stop_within`, a command's `--max`. One OS floor sits beside them: on the Mac the daemon lives at least 1 s after its launch, because launchd delays the relaunch of a job that exits sooner (P5). One sampler runs while any call is open, and only then: no OS event says what a call used, so it reads the machine's CPU and each running call's once a second and records them (§4.4). Nothing admits by its readings.
+The lifecycle is on demand, with no lifecycle timer. Nothing runs before something asks. Everything stops when no owner or holder needs it: leased processes, containers, the Mac's container services and builder, Postgres clusters, and the daemon itself. Every stop is triggered by an event. The only clocks bound one operation: a step's `ready_within`, a hook's `stop_within`, a command's `--max`, a light call's wait on quiet work (`LightWaitMax`, 30 s) and a quiet call's hold (`QuietHoldMax`, 30 min) (§4.4). One OS floor sits beside them: on the Mac the daemon lives at least 1 s after its launch, because launchd delays the relaunch of a job that exits sooner (P5). One sampler runs while any call is open, and only then: no OS event says what a call used, so it reads the machine's CPU and each running call's once a second and records them (§4.4). Nothing admits by its readings.
 
 The example recipes are real files in `recipes/`. Each parses with Python's `tomllib` (measured).
 
@@ -254,7 +254,8 @@ type Call struct {
 	Exec     LeaseID    // exec only: the lease whose unit runs the command, as step "exec-<call>"
 	Uses     []LeaseID  // each held by HeldByCall{ID}
 	Ports    []uint16
-	Admission Admission // Light | QuietWaiting | QuietHeld{Since}
+	Admission Admission // Light{Lapsed *QuietHeld} | QuietWaiting{Urgent; Head} | QuietHeld{Since; Urgent; Disturbed}
+	Opened    Instant   // a light call waits on quiet at most LightWaitMax from here (I17)
 }
 
 type State struct {
@@ -263,7 +264,7 @@ type State struct {
 	Answers   map[OwnerURI]Answer
 	Ports     map[uint16]Claim      // lease or call
 	Templates map[Hash]TplState     // Building{By LeaseID} | Stored{Family; At}
-	Queue     []CallID              // quiet calls waiting, in arrival order; not journaled
+	Queue     []CallID              // quiet calls waiting, urgent first, then by Opened; rebuilt at a restart
 	Batch     uint64                // the last owner batch sent (§5.3)
 }
 ```
@@ -343,7 +344,7 @@ The CLI finds the caller's owner from machine config: `[owner] from = ["$LEASE_O
 
 ## 3. Invariants
 
-The deterministic simulation (DST) drives the real reducer with a seeded schedule against a fake platform, fake drivers, fake clients and fake owner sources. Its faults: a daemon crash between any two effects, including during a live `lease run` or `exec`; a CLI killed mid-call; an idle exit with leases shed; pid reuse; a process escaping its unit; stale and reordered answers; sources that die or answer Unknown; an Ended misread that corrects itself; foreign listeners on leased ports, URLs and container addresses; half-done effects; a kill that fails, once or for a while, leaving its processes alive; a container engine that refuses an object's stop or destroy, once or for a while, leaving the object; look-alike objects without the label; a client acting on another lease; an input change under another holder; a start that never readies; a `get` at every teardown stage; and quiet and light calls, nested and not. It checks I1 to I17 after every step, and L1 and L2 once a run goes quiet.
+The deterministic simulation (DST) drives the real reducer with a seeded schedule against a fake platform, fake drivers, fake clients and fake owner sources. Its faults: a daemon crash between any two effects, including during a live `lease run` or `exec`; a CLI killed mid-call; an idle exit with leases shed; pid reuse; a process escaping its unit; stale and reordered answers; sources that die or answer Unknown; an Ended misread that corrects itself; foreign listeners on leased ports, URLs and container addresses; half-done effects; a kill that fails, once or for a while, leaving its processes alive; a container engine that refuses an object's stop or destroy, once or for a while, leaving the object; look-alike objects without the label; a client acting on another lease; an input change under another holder; a start that never readies; a `get` at every teardown stage; and quiet, urgent quiet and light calls, nested and not, with quiet calls that outlive `LightWaitMax` and `QuietHoldMax`. It checks I1 to I19 after every step, and L1 and L2 once a run goes quiet.
 
 | # | Invariant | How the design holds it |
 |---|---|---|
@@ -363,7 +364,9 @@ The deterministic simulation (DST) drives the real reducer with a seeded schedul
 | I14 | **The core deletes only what it made.** Tool caches, image caches and runtime seed stores are never touched. | No API takes an arbitrary path or id; a recipe cannot name a `Dir` outside its lease folder. |
 | I15 | **No self-deadlock on admission.** Work started inside a running call's tree never waits on admission, whatever it asks. | Admission is per call tree (§4.4): such a call is admitted at once as its tree's work. |
 | I16 | **Bounded starts.** No lease stays `Starting` past the `ReadyWithin` of its current step. | Expiry gives `Failed{not-ready}`, which ends its share of quiet, frees template waiters (the next one builds) and lets the daemon idle. |
-| I17 | **Quiet alone, in order.** A held quiet never runs beside a run from outside its tree; quiet is held in arrival order; the queue's head waits only while work from outside its tree runs. | One walk of the queue in the reducer (§4.4). |
+| I17 | **Light work waits on quiet briefly.** A light run waits only behind a held quiet or the queue's head in its one drain window, and never past `LightWaitMax` from its open. | Each waiting call's bound, and the head's window, are deadlines the daemon wakes at (§4.4). |
+| I18 | **Quiet alone, and bounded.** A quiet is held only once no run from outside its tree runs and no lease starts, the head waits only while such work runs, a run let in beside a hold is counted on it, and no hold outlives `QuietHoldMax`. | A hold past its bound lapses to light work; its CLI warns at exit. |
+| I19 | **Quiet in order, never preempted.** Quiet is held urgent first, then in the order calls opened; a hold ends only with its call or at `QuietHoldMax`. | The queue is kept in that order, and rebuilt in it at a restart from the journaled `Opened` and `Urgent`. |
 
 Each invariant has a DST seed that fails when its guard is removed. Liveness, checked once a run goes quiet, and at each stop's, delete's and failed start's completion (nothing the core records as stopped, removed or never started still runs): **L1**, if every reference of a lease is Ended, the lease ends with no marked process, object, port, folder or SysV id; the daemon re-asks owners in batches (§5.3), so this holds while the daemon runs, not only at activation. **L2**, after a crash or idle exit, one reconcile pass at the next start makes journal and world agree: a marked thing of a live lease or call is adopted, one of a deleting lease destroyed, one of a call whose CLI is gone stopped, and one with no record is matched to its folder's `plan.json` and destroyed only after the two-step rule says its owner ended.
 
@@ -387,13 +390,13 @@ Lease's own flags come before the target. After it, `k=v` words are parameters a
 
 | Command | What it does | Blocks |
 |---|---|---|
-| `lease run [<lease-id\|recipe>,…] [--ports NAME,…] [--quiet] [--max S] -- <cmd…>` | Runs `cmd` as the CLI's child, in the caller's tree, with the leases' exports, its own `TMPDIR` under `~/.lease/c/<call>/` and `NAME=<port>` per requested port. A recipe makes a lease owned by `call:<id>`, so two runs never share one, unless `name=N` names the caller's own lease to use or make. A lease id is held for the call. At exit, stops what still carries the call's mark and removes its folder. Prints `lease: exit=0 48s load=9.8→11.0/12` on stderr | until `cmd` ends |
+| `lease run [<lease-id\|recipe>,…] [--ports NAME,…] [--quiet [--urgent WHY]] [--max S] -- <cmd…>` | Runs `cmd` as the CLI's child, in the caller's tree, with the leases' exports, its own `TMPDIR` under `~/.lease/c/<call>/` and `NAME=<port>` per requested port. A recipe makes a lease owned by `call:<id>`, so two runs never share one, unless `name=N` names the caller's own lease to use or make. A lease id is held for the call. At exit, stops what still carries the call's mark and removes its folder. Prints `lease: exit=0 48s load=9.8→11.0/12` on stderr | until `cmd` ends |
 | `lease get [--for parent\|root] [--max S] <recipe\|kind> [name=N] [k=v…] [--flag…]` | Makes or resumes the caller's lease named N (default: the recipe's name) and waits until ready. Same owner and name returns the same lease; other parameters are a `conflict`. `--for` makes the caller's parent or root owner the owner; the caller holds it only for its call, so the owner can stop and remove it | until ready or `--max` (100 s); the start continues, bounded by `ready_within` |
 | `lease get <lease-id>` | Holds another owner's lease, resuming it if shed. A holder may `get`, `run` and `exec`, never `stop` or `rm` | the same |
 | `lease exec <lease> -- <cmd…>` | Runs `cmd` inside the lease's unit, env and mark, as step `exec-<call>`, with the CLI's stdin, stdout and stderr passed to the daemon by `SCM_RIGHTS`. The command's tree lives as long as the CLI: when the CLI exits or is killed, the daemon stops it. What must outlive the call is started through the client API's `spawn`. For a runtime's own verbs, such as `pnpm -s sandbox scenario …` | until `cmd` ends |
 | `lease stop <lease>` | Sheds now; a later use resumes it. Owner or ancestors only; refused while another owner holds it | until done |
 | `lease rm <lease>` | Deletes now, on the same terms. Prints `REMOVED=<id> FREED=<bytes>` | until done |
-| `lease ls [--all]` | `id name state idle exports-head owner age`; `idle` is the time since last use. `--all` adds every lease, its owner's `why`, holders, folder size, every quiet call held or waiting, the CPU busy over the sampler's last second, and load | no |
+| `lease ls [--all]` | `id name state idle exports-head owner age`; `idle` is the time since last use. `--all` adds every lease, its owner's `why`, holders, folder size, every quiet call held or waiting (`quiet: <id> held 4m, urgent: <why>, disturbed by 2, by <owner>`, `quiet: <id> waiting, urgent: <why>, 1 ahead, by <owner>`), the CPU busy over the sampler's last second, and load | no |
 | `lease why <lease\|pid\|port\|path>` | Owner, holders, state, resolved versions, digest and tools, last five journal lines; for a thing no lease owns, `not leased` plus the listener's pid and command, or `skipped` for a shared daemon (§6) | no |
 | `lease logs <lease> [step] [--tail N] [--grep RE]` | Log lines of the lease's steps | no |
 
@@ -417,11 +420,14 @@ lease: toolchain: /Users/edo/Library/pnpm/pnpm is gone since sandbox-k1z9p start
 lease: stop-failed: app-q2w3e: web kill k2345/web: 1 processes survive SIGKILL; next: lease rm app-q2w3e
 lease: foreign: WEB=http://127.0.0.1:21412 of app-q2w3e answers from pid 4411 (node, cwd ~/dev/x); next: lease why 21412
 lease: waiting: sandbox-k1z9p is shedding (graceful stop, 41s); it resumes after; next: rerun the same command
-lease: waiting: quiet held by t3:thread/3c2d… ("Bench") for 4m12s; next: rerun with run_in_background and --max 3600
+lease: waiting: quiet: urgent, 1 ahead, held by t3:thread/3c2d… for 4m12s; next: rerun with run_in_background and --max 3600
+lease: refused: bad params: --urgent orders quiet runs; a plain run waits at most 30s, so it has nothing to order; next: lease run -- <cmd…>, or lease run --quiet --urgent "<why>" -- <cmd…> for a timing a production problem waits on
 lease: contract: lease.toml says lease = 2, this lease reads 1; next: upgrade lease
 lease: stopped 1 leftover process (node, pid 51234) that the call started; to keep one, use lease get or the client API's spawn
 WARN=sandbox-k1z9p runs ~/.t3/worktrees/eve/t3-ab12 at a1b2c3d; you are at d4e5f6a
 WARN=dev-q2w3e port web moved 21412→21877 (another process took it while the lease was shed)
+WARN=quiet lapsed after 30m0s: the run past it was not on a quiet machine
+WARN=quiet disturbed by 2 calls: each waited 30s, then ran beside it
 WARN=db-7m2qa job migrate inputs changed; rerun when free (held by a running call)
 WARN=s3-4kd2p serves on its container address 192.168.64.5 (localhost publishing failed on this Mac)
 ```
@@ -447,16 +453,19 @@ A builder session (one database, one app stack, three test runs, one log read) c
 
 ### 4.4 Admission: light and quiet work, per call tree
 
-A `lease run` is one of two classes, by what its result depends on.
+A `lease run` is light or quiet, by what its result depends on. Work waits only when waiting makes the waiting work finish sooner (Edo, 3 Dec): CPU, disk bandwidth and GPU time are shared by the OS without loss, so a busy machine is never a reason to wait. A timing measurement is the one waiting this design keeps: its result is wrong on a busy machine.
 
-- **Light** (no flag): never waits on the machine. It waits only while a quiet is queued or held, so quiet's drain finishes.
-- **Quiet** (`--quiet`): work whose result depends on an otherwise idle machine, such as timings, benchmarks and frame-paced recordings. It runs alone.
+- **Light** (no flag; every call, and every lease start): no gate on the machine. It waits on quiet work at most `LightWaitMax` (30 s), so a plain `lease run` never waits longer, and a `lease get` never waits on quiet at all.
+- **Quiet** (`--quiet`): timing measurements only, such as timings, benchmarks and frame-paced recordings, whose result depends on an otherwise idle machine. Its gate: it is held once nothing from outside its tree runs, no run and no lease in `Starting` (which I16 bounds), and it holds the machine for at most `QuietHoldMax` (30 min). Evidence: Daedalus's quiet check, a timing run measured at 4 minutes, against renders sent to `--quiet` that held it for 54 minutes and for over an hour on 3 Dec, with 6 calls queued behind one and a plain `lease run <pg> -- psql` answered `waiting: quiet`. 30 minutes leaves a timing run 7 times its measured length and caps such a hold at half the shortest of them.
+- **Urgent** (`--quiet --urgent "<why>"`): an order, not a class. An urgent quiet goes ahead of every waiting quiet that is not urgent, urgent ones in the order they opened; nothing held is preempted. Its evidence: a production fix's timing run waited about 50 minutes behind other threads' quiet renders on 3 Dec. The reason is one line of 1 to 200 bytes, shown by `ls --all`, `why` and the waiting line, so misuse is visible in words. `--urgent` without `--quiet` is refused: light work never waits beyond its short bound, so there is nothing to order.
 
-Quiet calls queue in arrival order. The head is held once no work from outside its tree runs: no running call, no lease in `Starting` (which I16 bounds). A busy CPU is never a reason to wait: CPU, disk bandwidth and GPU time are shared by the OS without loss, so work that waits for them finishes no sooner (Edo, 3 Dec).
+How they interact. Quiet calls queue urgent first, then in the order they opened, and the head is held the moment nothing outside its tree runs. A head holds new light work back during one drain window, `LightWaitMax` from when it reached the head; if what runs has not drained by then, it stops holding light work back and keeps its place. A held quiet holds each new light call back at most `LightWaitMax` from that call's open; past it the call runs beside the hold, and the hold counts it (`disturbed by <n>` in `ls --all`, and `WARN=quiet disturbed by <n> calls` at its CLI's exit). A hold that reaches `QuietHoldMax` lapses: the call runs on as light work, the queue moves on, and its CLI prints `WARN=quiet lapsed after 30m0s: the run past it was not on a quiet machine` at exit. A quiet call's own wait is bounded only by its `--max` (exit 3, `waiting: quiet: …`); `--max` bounds the wait, never the command, so `--quiet` takes any `--max`.
+
+Each bound is a clock on one operation, like `ready_within` (§0): the deadlines are instants in the call record (`Opened`, `QuietWaiting.Head`, `QuietHeld.Since`), journaled, so a restart keeps them; `core.Deadline` names the next, and the daemon delivers a `Tick` then, as it delivers `Expired` at `--max`.
 
 Every run's CPU use is recorded, for the learning to come; nothing admits by it. While any call is open the sampler reads the machine's CPU and each running call's tree once a second (`CPU`, `CallCPU`, §6), off the loop. At a call's end the 90th percentile of its per-second use goes to `<root>/work.json` under its work key: the command's program, as `PATH` finds it, and its first argument. A launcher that forks its real worker keeps it in the call's tree by the call's mark, so the worker's use is counted, and a process's time includes what the children it reaped used, so a build's short compiler runs count too. `ls --all` shows the machine's last second.
 
-A call tree is a call plus every CLI invocation whose `TMPDIR` lies under `~/.lease/c/<call>/`: the mark that defines membership also defines the tree. A call opened inside a running call's tree is that call's work: it is admitted at once, whatever it asks (I15). So a bench that runs `lease get sandbox` inside its quiet command, and a running test that calls `lease get db` while a quiet waits, both finish. Outside load gates nothing, and is stamped on every result. A grant is journaled with its call, so a daemon restart grants nothing twice; the queue's arrival order is not, and a restart rebuilds it in call id order.
+A call tree is a call plus every CLI invocation whose `TMPDIR` lies under `~/.lease/c/<call>/`: the mark that defines membership also defines the tree. A call opened inside a running call's tree is that call's work: it is admitted at once, whatever it asks (I15). So a bench that runs `lease get sandbox` inside its quiet command, and a running test that calls `lease get db` while a quiet waits, both finish. Outside load gates nothing, and is stamped on every result. A grant is journaled with its call, so a daemon restart grants nothing twice, and a restart rebuilds the queue in its order from each call's `Urgent` and `Opened`.
 
 ---
 
@@ -750,7 +759,7 @@ Each file in `recipes/` parses with `tomllib`. Line counts are `wc -l`, then con
 | F6 VM and container leaks | Labelled objects, destroyed by label reread. Memory and disk return to macOS at removal | Hand-made containers |
 | F7 wrong Postgres version or setup | `major` required; package binaries; extensions checked; I9; exact `max_connections`; short sockets; migrations as a keyed template | CI's 16 against 17 until eve's CI moves |
 | F8 app stack identity and isolation | A state home per lease; holds for other owners; `--for root` | A `--for root` lease after its creator's worktree is removed |
-| F9 overload | One opt-in quiet grant, admission per call tree, each run's CPU recorded, `LOAD=` on every result | Outside load gates nothing |
+| F9 overload | One opt-in quiet grant for timings, bounded both ways (light waits at most 30 s, a hold lasts at most 30 min), admission per call tree, each run's CPU recorded, `LOAD=` on every result | Outside load gates nothing |
 | F10 disk leaks | Per-call and per-lease `TMPDIR` removed at end or shed; homes at delete; templates capped at three per family; `--platform` (33.8 against 5.3 GiB) | Tool caches and Playwright outputs (out of scope) |
 | F11 slow cold starts after cleanup | A shed keeps data until the delete confirm; eve's graceful `stop` keeps its resume marker, before a shed and before a restart; new databases are clones | A cold start after a real delete, by design, including a settled thread reopened after its leases were deleted (Edo's ruling) |
 | F12 cleanup of something in use | Holds keep a lease for every user; `stop` and `rm` refused while held; a `get` during teardown resumes; no input rerun under another user | Playwright's browser GC setting |
@@ -860,7 +869,7 @@ What else is unmeasured sits in its unit's check: fsync on OVH's NVMe (L2), temp
 | **A kill-only shed, or a restart that kills a launcher's processes** | eve then restarts clean and loses threads, sign-ins and blobs (E5) |
 | **`lease.toml` from a git ref, parsers for old majors** | Clean break (Edo's ruling) |
 | **A token or environment variable for client auth** | Peer credentials plus membership identify a caller exactly, with nothing to leak or forget |
-| **Any lifecycle timer: TTLs, heartbeats, idle detection, a VM grace** | A timer reaps paused agents and approximates what the owner's record states exactly. Bounds on one operation (`ready_within`, `stop_within`, `--max`) are not lifecycle timers, nor is the Mac daemon's 1 s floor, which launchd's throttle imposes (P5), nor the CPU sampler, which runs only while a call is open, since no OS event says what a call used |
+| **Any lifecycle timer: TTLs, heartbeats, idle detection, a VM grace** | A timer reaps paused agents and approximates what the owner's record states exactly. Bounds on one operation (`ready_within`, `stop_within`, `--max`, `LightWaitMax`, `QuietHoldMax`) are not lifecycle timers, nor is the Mac daemon's 1 s floor, which launchd's throttle imposes (P5), nor the CPU sampler, which runs only while a call is open, since no OS event says what a call used |
 | **Out-of-process providers; recipes as code; plug-ins that destroy** | The label check must sit where the deletion happens, and teardown must not need the plug-in that made a thing |
 | **Repo code at delete** | Up to 120 s, at whatever commit the checkout is now on |
 | **`lease run` inside lease's units** | The work that ran away (tests, `tsgo`) would leave T3's capped slice |
@@ -934,7 +943,7 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 **L1. Core reducer and deterministic simulation.** Needs nothing. Size: 1,700 (reducer 1,150; recipe parsing and plan freezing 550) plus 1,900 of DST.
 - Builds: the `core` package of §2 and §3, pure, with `go-sumtype` over every sealed interface, and the DST with fake platform, drivers, clients and owner sources.
 - Riskiest assumption: seven states, three grades and the epoch express every teardown race with no further state. Killed early by: the DST's schedules for a `get` at every teardown stage and an Ended misread that corrects itself, written before any other fault.
-- Check: 10,000 seeds green; a script that removes each guard of I1 to I17 in turn shows a seed failing for each; `core` imports no I/O package.
+- Check: 10,000 seeds green; a script that removes each guard of I1 to I19 in turn shows a seed failing for each; `core` imports no I/O package.
 
 **L2. Journal and executor.** Needs L1. Size: 700.
 - Builds: the redo log, `plan.json`, the executor with its fsync before a destructive effect or a new driver object, and L2's reconcile pass.

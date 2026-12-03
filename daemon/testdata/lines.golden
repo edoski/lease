@@ -261,8 +261,28 @@ exit 3
 
 ## waiting for quiet
 $ lease run --quiet --max 0.2 -- true
-lease: waiting: quiet; next: rerun the same command
+lease: waiting: quiet: 0 ahead, held by test:other for 0s; next: rerun with run_in_background and --max 3600
 exit 3
+
+## an urgent quiet waits
+$ lease run --quiet --urgent prod down --max 0.2 -- true
+lease: waiting: quiet: urgent, 0 ahead, held by test:other for 0s; next: rerun with run_in_background and --max 3600
+exit 3
+
+## --urgent refused
+$ lease run --urgent prod down -- true
+lease: refused: bad params: --urgent orders quiet runs; a plain run waits at most 30s, so it has nothing to order; next: lease run -- <cmd…>, or lease run --quiet --urgent "<why>" -- <cmd…> for a timing a production problem waits on
+exit 2
+$ lease run --quiet --urgent= -- true
+lease: refused: bad params: --urgent needs its reason, one line of 1 to 200 bytes; next: lease run --quiet --urgent "<the production problem or the user blocked now>" -- <cmd…>
+exit 2
+
+## a quiet run lapses, disturbed
+$ lease run --quiet -- /bin/sh -c while [ ! -e go ]; do sleep 0.05; done
+WARN=quiet lapsed after 30m0s: the run past it was not on a quiet machine
+WARN=quiet disturbed by 1 call: each waited 30s, then ran beside it
+lease: exit=0 <time> load=<load>
+exit 0
 
 ## stop and rm by another owner, held, deleting
 $ lease get dev
