@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/journal"
 )
 
 // Job is one effect handed to the machine; Seq numbers effects in the order
@@ -104,6 +105,11 @@ func (x *Executor) Recover(leases []core.Lease, calls []core.Call, scan Scan) er
 	if err != nil {
 		return err
 	}
+	for _, l := range r.Leases {
+		if err := x.upgradePlan(l.Key, scan); err != nil {
+			return err
+		}
+	}
 	st, effs := core.Recover(r.Leases, r.Calls, r.Observed)
 	x.st = st
 	for _, l := range r.Leases {
@@ -117,6 +123,22 @@ func (x *Executor) Recover(leases []core.Lease, calls []core.Call, scan Scan) er
 	x.execute(effs)
 	x.drain()
 	return x.err
+}
+
+// upgradePlan rewrites a lease's plan.json of an older major in this one,
+// as it reads, so the release that drops the older major's converter reads
+// it (docs/design.md §3, Storage). One that cannot be read or decoded is
+// left as it is: the start goes on, as it did before.
+func (x *Executor) upgradePlan(k core.Key, scan Scan) error {
+	b, ok, err := scan.ReadPlan(k)
+	if err != nil || !ok || journal.Current(b) {
+		return nil
+	}
+	l, err := journal.DecodeLease(b)
+	if err != nil {
+		return nil
+	}
+	return x.plans.WritePlan(&l)
 }
 
 // Deliver reduces one input and executes what it returns. An error means a

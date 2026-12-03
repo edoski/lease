@@ -606,6 +606,9 @@ func EncodeLease(l *core.Lease) []byte {
 	return append([]byte(header), encode(core.JournalLease{Lease: *l})...)
 }
 
+// Current: b, a plan.json, is in this release's major.
+func Current(b []byte) bool { return bytes.HasPrefix(b, []byte(header)) }
+
 // DecodeLease reads what EncodeLease wrote, through the reader of its
 // header's major. A plan.json with no header is lease-journal/1's, which
 // wrote the record alone.
@@ -635,9 +638,9 @@ func DecodeLease(b []byte) (core.Lease, error) {
 
 // decodeV1 reads a lease-journal/1 record. Its shape is v2's but for the
 // sentinels v2 gave variants of their own, which fromV1 converts. Open
-// rewrites a v1 log in v2 at start, and plan.json is rewritten as its
-// lease changes; drop this in the release after the one that ships v2
-// (docs/design.md §3, Storage).
+// rewrites a v1 log in v2 at start, and the executor's Recover each
+// lease's v1 plan.json; drop this in the release after the one that ships
+// v2 (docs/design.md §3, Storage).
 func decodeV1(b []byte) (core.Effect, error) {
 	e, err := decode(b)
 	if jl, ok := e.(core.JournalLease); ok && err == nil {
