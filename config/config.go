@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -104,7 +105,31 @@ func Load(root core.AbsPath) (*Config, error) {
 			return nil, fmt.Errorf("%s: [pg.bin] %s = %q is not absolute", Path(root), m, b)
 		}
 	}
+	if err := c.checkSizes(); err != nil {
+		return nil, fmt.Errorf("%s: %v", Path(root), err)
+	}
 	return c, nil
+}
+
+// MaxSliceWeight is systemd's largest CPUWeight; its smallest is 1.
+const MaxSliceWeight = 10000
+
+// checkSizes reads the sizes as the code that uses them does: [container]
+// memory as a container's memory (core.MiB), cpus from 1 to this machine's,
+// [linux] slice_weight in systemd's CPUWeight range. 0 and "" are unset.
+func (c *Config) checkSizes() error {
+	if m := c.Container.Memory; m != "" {
+		if _, err := core.MiB(m); err != nil {
+			return fmt.Errorf("[container] memory = %q: %v", m, err)
+		}
+	}
+	if n := c.Container.CPUs; n < 0 || n > runtime.NumCPU() {
+		return fmt.Errorf("[container] cpus = %d: want 1 to this machine's %d", n, runtime.NumCPU())
+	}
+	if w := c.Linux.SliceWeight; w < 0 || w > MaxSliceWeight {
+		return fmt.Errorf("[linux] slice_weight = %d: want 1 to %d", w, MaxSliceWeight)
+	}
+	return nil
 }
 
 // Skip is [members] skip as the platforms take it.

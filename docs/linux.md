@@ -28,7 +28,7 @@ The ListenerOf p50 is half of P1's 0.74–0.81 ms because the check stops at the
 - `linux.New(Config)` needs the daemon to run under the user manager (`lease.service`). It reads the manager's cgroup from its own, and it talks to the manager over `$XDG_RUNTIME_DIR/systemd/private`, as `systemctl --user` does. `IDOf` maps a key to its lease id. Fill it from the state, then from `plan.json`, so that `MemberOf` and `Leftovers` see a lease whose records are lost. A key with neither is a stray, and nothing touches it.
 - The lease binary must dispatch `lease shim` to `linux.Shim()` before anything else (`Config.Shim` defaults to `os.Executable()`).
 - `linux.Listener()` takes the activation socket. Call `platform.AcceptNow` once at activation, and exit if nothing is pending and nothing is supervised.
-- `linux.Units{Name, Socket, Exec}` writes `lease.socket` with `TriggerLimitIntervalSec=0` and `lease.service` with `StartLimitIntervalSec=0`. `lease.slice`'s `CPUWeight` (`[linux] slice_weight`) is not written yet.
+- `linux.Units{Name, Socket, Exec}` writes `lease.socket` with `TriggerLimitIntervalSec=0` and `lease.service` with `StartLimitIntervalSec=0`. `lease.slice`'s `CPUWeight` (`[linux] slice_weight`, which `config.Load` takes only in systemd's 1 to 10000) is not written yet.
 - The reconcile scan's platform part is `platform.Leftovers(p, dirs.Folders())`.
 - `Peer` reads a client by `SO_PEERPIDFD`, which needs Linux 6.5 (OVH runs 7.0); on an older kernel it fails with that reason.
 - `Kill(key, "", …)` stops the lease's slice, so only the delete may call it. A shed kills step by step and leaves the empty slice active, which costs nothing. The parent `lease.slice` stays active for good.

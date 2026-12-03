@@ -66,7 +66,6 @@ var (
 	portName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
 	envName  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	platform = regexp.MustCompile(`^linux/[a-z0-9]+(/[a-z0-9]+)?$`)
-	memory   = regexp.MustCompile(`^([0-9]+)([kKmMgGtT])$`)
 )
 
 var known = []string{"image", "build", "platform", "cmd", "env", "ports", "data", "cpus", "memory", "ready", "ready_within"}
@@ -198,7 +197,7 @@ func (k Kind) lower(ctx context.Context, raw []byte, m kind.Machine) (kind.Lower
 		}
 	}
 	if mem != "" {
-		mib, err := MiB(mem)
+		mib, err := core.MiB(mem)
 		if err != nil {
 			return kind.Lowered{}, badParams("memory %q: %v", mem, err)
 		}
@@ -259,27 +258,6 @@ func buildOf(b map[string]any, checkout core.AbsPath) (*Build, *core.Refusal) {
 		out.File = filepath.Clean(f)
 	}
 	return out, nil
-}
-
-// MiB reads a size in binary units (512M, 4G) as whole MiB.
-func MiB(s string) (int64, error) {
-	m := memory.FindStringSubmatch(s)
-	if m == nil {
-		return 0, errors.New("want a number and one of K, M, G, T")
-	}
-	n, err := strconv.ParseInt(m[1], 10, 64)
-	if err != nil || n == 0 {
-		return 0, errors.New("want a positive size")
-	}
-	shift := map[byte]uint{'k': 10, 'm': 20, 'g': 30, 't': 40}[strings.ToLower(m[2])[0]]
-	if n > (1<<62)>>shift {
-		return 0, errors.New("too large")
-	}
-	b := n << shift
-	if b%(1<<20) != 0 {
-		return 0, errors.New("not a whole number of MiB")
-	}
-	return b >> 20, nil
 }
 
 func whole(v any) (int64, error) {

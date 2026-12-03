@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/edoski/lease/core"
@@ -77,6 +79,33 @@ func TestNoOwnerNamesTheVariablesOwnerFromReads(t *testing.T) {
 		cfg.Owner.From = c.from
 		if got := cfg.NoOwner(); got != c.want {
 			t.Errorf("from = %q: %q, want %q", c.from, got, c.want)
+		}
+	}
+}
+
+// Sizes are checked as the code that uses them reads them: [container]
+// memory as the container drivers take a size, cpus at least 1 and at most
+// the machine's, [linux] slice_weight in systemd's CPUWeight range.
+func TestLoadChecksSizes(t *testing.T) {
+	root := core.AbsPath(t.TempDir())
+	for text, ok := range map[string]bool{
+		"[container]\ncpus = 2\nmemory = \"4G\"\n":                  true,
+		"[container]\nmemory = \"512M\"\n":                          true,
+		"[linux]\nslice_weight = 100\n":                             true,
+		"[linux]\nslice_weight = 10000\n":                           true,
+		"[container]\nmemory = \"lots\"\n":                          false,
+		"[container]\nmemory = \"1.5G\"\n":                          false,
+		"[container]\nmemory = \"100K\"\n":                          false,
+		"[container]\ncpus = -1\n":                                  false,
+		fmt.Sprintf("[container]\ncpus = %d\n", runtime.NumCPU()+1): false,
+		"[linux]\nslice_weight = -5\n":                              false,
+		"[linux]\nslice_weight = 10001\n":                           false,
+	} {
+		if err := os.WriteFile(Path(root), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(root); (err == nil) != ok {
+			t.Errorf("%q: %v, want ok %v", text, err, ok)
 		}
 	}
 }

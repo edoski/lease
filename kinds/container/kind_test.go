@@ -196,14 +196,6 @@ func TestLowerBuild(t *testing.T) {
 	}
 }
 
-func TestMiB(t *testing.T) {
-	for in, want := range map[string]int64{"512M": 512, "512m": 512, "4G": 4096, "1T": 1 << 20, "2048K": 2} {
-		if got, err := MiB(in); err != nil || got != want {
-			t.Errorf("MiB(%s) = %d %v, want %d", in, got, err, want)
-		}
-	}
-}
-
 func TestNames(t *testing.T) {
 	if k, step, ok := ParseName("lease-q8rt5-ctr"); !ok || k != "q8rt5" || step != "ctr" {
 		t.Fatal(k, step, ok)
