@@ -1,6 +1,7 @@
 package world
 
 import (
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -90,7 +91,7 @@ func Reconcile(leases []core.Lease, calls []core.Call, scan Scan) (Recovery, err
 			cids[id] = true
 		}
 	}
-	for _, k := range sortedKeys(left.Leases) {
+	for _, k := range slices.Sorted(maps.Keys(left.Leases)) {
 		if keys[k] {
 			continue
 		}
@@ -256,13 +257,4 @@ func callHandle(id core.CallID) (core.ProcHandle, bool) {
 		return core.ProcHandle{}, false
 	}
 	return core.ProcHandle{Pid: p, StartUs: s}, true
-}
-
-func sortedKeys[K ~string, V any](m map[K]V) []K {
-	ks := make([]K, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	slices.Sort(ks)
-	return ks
 }

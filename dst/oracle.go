@@ -2,6 +2,7 @@ package dst
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -479,7 +480,7 @@ func (o *oracle) unique() {
 			names[k] = l.ID
 		}
 	}
-	for _, id := range sortedKeys(callIDs(st)) {
+	for _, id := range slices.Sorted(maps.Keys(callIDs(st))) {
 		for _, p := range st.Calls[core.CallID(id)].Ports {
 			claim(p, id)
 		}
@@ -774,18 +775,18 @@ func (o *oracle) quiescent() {
 			return
 		}
 	}
-	for _, ref := range sortedKeys(s.w.objects) {
+	for _, ref := range slices.Sorted(maps.Keys(s.w.objects)) {
 		if !s.w.objects[ref].foreign {
 			s.violate("L1", "object %s left", ref)
 		}
 	}
-	for _, path := range sortedKeys(s.w.folders) {
+	for _, path := range slices.Sorted(maps.Keys(s.w.folders)) {
 		if !s.w.folders[path].foreign {
 			s.violate("L1", "folder %s left", path)
 			return
 		}
 	}
-	for _, k := range sortedKeys(s.w.plans) {
+	for _, k := range slices.Sorted(maps.Keys(s.w.plans)) {
 		s.violate("L1", "plan.json of %s left", k)
 		return
 	}

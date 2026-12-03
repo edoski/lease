@@ -2,6 +2,7 @@ package dst
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -273,7 +274,7 @@ type cli struct {
 	quiet bool
 }
 
-func (s *Sim) recipeNames() []string { return sortedKeys(s.file.Recipes) }
+func (s *Sim) recipeNames() []string { return slices.Sorted(maps.Keys(s.file.Recipes)) }
 
 func (s *Sim) pickOwner(active bool) (core.OwnerURI, bool) {
 	var cands []core.OwnerURI
@@ -550,7 +551,7 @@ func (s *Sim) fault() {
 			s.at(s.dur(10, 60000), false, func() { s.w.exit(f) })
 		}
 	case 3: // a data folder replaced by a link to a foreign folder
-		for _, path := range sortedKeys(s.w.folders) {
+		for _, path := range slices.Sorted(maps.Keys(s.w.folders)) {
 			if strings.HasSuffix(path, "/home") && s.rng.IntN(3) == 0 {
 				s.w.inode++
 				s.w.folders[path] = &wfolder{dev: 9, ino: s.w.inode, foreign: true}
@@ -558,7 +559,7 @@ func (s *Sim) fault() {
 			}
 		}
 	case 4: // a look-alike object, unlabelled, under a lease object's name
-		for _, ref := range sortedKeys(s.w.objects) {
+		for _, ref := range slices.Sorted(maps.Keys(s.w.objects)) {
 			if !s.w.objects[ref].foreign {
 				s.w.objects[ref] = &wobj{foreign: true, running: true}
 				break

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"regexp"
@@ -452,7 +453,7 @@ func parseTemplate(v any) (*template, error) {
 			if !ok {
 				return nil, fmt.Errorf("bad params: template env is not a table")
 			}
-			for _, name := range sortedKeys(env) {
+			for _, name := range slices.Sorted(maps.Keys(env)) {
 				s, ok := env[name].(string)
 				if !ok {
 					return nil, fmt.Errorf("bad params: template env %s is not a string", name)
@@ -532,13 +533,4 @@ func stringList(v any, what string) ([]string, error) {
 		out = append(out, s)
 	}
 	return out, nil
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	sort.Strings(ks)
-	return ks
 }

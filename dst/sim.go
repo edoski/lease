@@ -7,6 +7,7 @@ package dst
 import (
 	"container/heap"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -403,7 +404,7 @@ func (s *Sim) Recovered(r world.Recovery, effs []core.Effect) {
 		delete(s.o.deleting, id) // its commit never reached the disk, nor did anything after it
 	}
 	replayed := make([]core.Lease, 0, len(s.replayed))
-	for _, id := range sortedKeys(replayedIDs(s.replayed)) {
+	for _, id := range slices.Sorted(maps.Keys(replayedIDs(s.replayed))) {
 		replayed = append(replayed, s.replayed[core.LeaseID(id)])
 	}
 	s.o.restarted(replayed, r.Observed, effs)
@@ -468,7 +469,7 @@ func (s *Sim) crashMachine() {
 	for _, pid := range sortedPids(s.w.procs) {
 		s.w.exit(s.w.procs[pid])
 	}
-	for _, ref := range sortedKeys(s.w.objects) {
+	for _, ref := range slices.Sorted(maps.Keys(s.w.objects)) {
 		s.w.objects[ref].running = false
 	}
 }

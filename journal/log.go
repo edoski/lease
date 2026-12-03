@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"slices"
 
 	"github.com/edoski/lease/core"
@@ -157,22 +158,13 @@ func Replay(data []byte) (leases []core.Lease, calls []core.Call, valid int, err
 		}
 		valid += 8 + int(n)
 	}
-	for _, id := range sortedKeys(ls) {
+	for _, id := range slices.Sorted(maps.Keys(ls)) {
 		leases = append(leases, ls[id])
 	}
-	for _, id := range sortedKeys(cs) {
+	for _, id := range slices.Sorted(maps.Keys(cs)) {
 		calls = append(calls, cs[id])
 	}
 	return leases, calls, valid, nil
-}
-
-func sortedKeys[K ~string, V any](m map[K]V) []K {
-	ks := make([]K, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	slices.Sort(ks)
-	return ks
 }
 
 // Compact is a journal holding only the live records: what replaying it

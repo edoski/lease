@@ -2,6 +2,7 @@ package dst
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -258,7 +259,7 @@ func (w *World) rmdir(d core.DirMade, key core.Key) {
 func (w *World) sweep(key core.Key) {
 	delete(w.plans, string(key))
 	prefix := fmt.Sprintf("%s/%s/", root, key)
-	for _, path := range sortedKeys(w.folders) {
+	for _, path := range slices.Sorted(maps.Keys(w.folders)) {
 		if strings.HasPrefix(path+"/", prefix) || path+"/" == prefix {
 			delete(w.folders, path)
 		}
@@ -334,12 +335,12 @@ func (w *World) Leftovers() (world.Leftovers, error) {
 			out.Leases[k] = nil
 		}
 	}
-	for _, path := range sortedKeys(w.folders) {
+	for _, path := range slices.Sorted(maps.Keys(w.folders)) {
 		if rest, ok := strings.CutPrefix(path, string(root)+"/"); ok {
 			add(core.Key(strings.SplitN(rest, "/", 2)[0]), "")
 		}
 	}
-	for _, k := range sortedKeys(w.plans) {
+	for _, k := range slices.Sorted(maps.Keys(w.plans)) {
 		add(core.Key(k), "")
 	}
 	for _, pid := range sortedPids(w.procs) {
@@ -357,7 +358,7 @@ func (w *World) Leftovers() (world.Leftovers, error) {
 			add(core.Key(parts[0]), parts[2])
 		}
 	}
-	for _, ref := range sortedKeys(w.objects) {
+	for _, ref := range slices.Sorted(maps.Keys(w.objects)) {
 		o := w.objects[ref]
 		if o.foreign || !o.running {
 			continue
@@ -382,16 +383,7 @@ func sortedPids(m map[int]*wproc) []int {
 	return ks
 }
 
-func sortedKeys[V any](m map[string]V) []string {
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	slices.Sort(ks)
-	return ks
-}
-
-func sortedNames(m map[string]core.Added) []string { return sortedKeys(m) }
+func sortedNames(m map[string]core.Added) []string { return slices.Sorted(maps.Keys(m)) }
 
 func sortedLeases(st *core.State) []*core.Lease {
 	ids := make([]core.LeaseID, 0, len(st.Leases))

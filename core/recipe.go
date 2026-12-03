@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -153,7 +154,7 @@ func parseRecipe(name string, tr tomlRecipe) (Recipe, error) {
 		return r, err
 	}
 	r.Ports = ports
-	for _, alias := range sortedKeys(tr.Needs) {
+	for _, alias := range slices.Sorted(maps.Keys(tr.Needs)) {
 		t := tr.Needs[alias]
 		d := NeedDecl{Alias: alias, Params: map[string]any{}}
 		for k, v := range t {
@@ -172,7 +173,7 @@ func parseRecipe(name string, tr tomlRecipe) (Recipe, error) {
 		r.Needs = append(r.Needs, d)
 	}
 	r.Env = envOf(tr.Env)
-	for _, k := range sortedKeys(tr.Export) {
+	for _, k := range slices.Sorted(maps.Keys(tr.Export)) {
 		r.Export = append(r.Export, Export{Key: k, Value: Word(tr.Export[k])})
 	}
 	for _, ts := range tr.Step {
@@ -198,7 +199,7 @@ func parsePorts(v any) ([]Port, error) {
 			ports = append(ports, Port{Name: n})
 		}
 	case map[string]any:
-		for _, n := range sortedKeys(v) {
+		for _, n := range slices.Sorted(maps.Keys(v)) {
 			p := Port{Name: n}
 			t, ok := v[n].(map[string]any)
 			f, fixed := t["fixed"].(int64)
@@ -277,19 +278,10 @@ func parseStep(ts tomlStep) (StepDecl, error) {
 
 func envOf(m map[string]string) []EnvVar {
 	var out []EnvVar
-	for _, k := range sortedKeys(m) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
 		out = append(out, EnvVar{Key: k, Value: Word(m[k])})
 	}
 	return out
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	sort.Strings(ks)
-	return ks
 }
 
 // validName: a folder, port or step name that cannot leave the lease folder (I14).
@@ -366,7 +358,7 @@ func (fz *freezer) freeze() (FrozenPlan, string, error) {
 			return FrozenPlan{}, "", fmt.Errorf("bad params: %s takes no %s", r.Name, k)
 		}
 	}
-	for _, k := range sortedKeys(r.Params) {
+	for _, k := range slices.Sorted(maps.Keys(r.Params)) {
 		v, given := in.Params[k]
 		if !given {
 			if r.Params[k] == "required" {
@@ -380,7 +372,7 @@ func (fz *freezer) freeze() (FrozenPlan, string, error) {
 		return FrozenPlan{}, "", fmt.Errorf("bad params: %s passes no flags", r.Name)
 	}
 	ident := r.Name
-	for _, k := range sortedKeys(fz.params) {
+	for _, k := range slices.Sorted(maps.Keys(fz.params)) {
 		ident += " " + k + "=" + fz.params[k]
 	}
 	for _, a := range in.Args {

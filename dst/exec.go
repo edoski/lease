@@ -2,6 +2,8 @@ package dst
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -64,7 +66,7 @@ func (s *Sim) exec(it item) {
 			if ms := s.w.members(e.ID, ""); len(ms) > 0 {
 				s.violate("L1", "%s's folder and plan.json removed while pid %d of its step %s runs", e.ID, ms[0].pid, ms[0].step)
 			}
-			for _, ref := range sortedKeys(s.w.objects) {
+			for _, ref := range slices.Sorted(maps.Keys(s.w.objects)) {
 				o := s.w.objects[ref]
 				if !o.foreign && o.lease == e.ID && strings.HasPrefix(o.label, "lease.mark="+string(e.ID)+"/") {
 					delete(s.w.objects, ref)
