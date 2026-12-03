@@ -55,6 +55,7 @@ func (s *Sim) quiesce() {
 	s.misreadUntil, s.sourceDead = 0, false
 	s.w.toolGone = map[string]bool{}
 	s.w.killFails, s.w.killFailsUntil = 0, 0
+	s.w.engineFails, s.w.engineFailsUntil = 0, 0
 	s.drain()
 	for _, u := range s.ownerList() {
 		s.owners[u].active = false

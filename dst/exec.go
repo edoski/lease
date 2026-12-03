@@ -34,9 +34,11 @@ func (s *Sim) exec(it item) {
 					s.w.rmdir(d, e.Key)
 				}
 			case core.Object:
+				var objs []*wobj
 				if o := s.w.objects[objRef(e.Mark, e.Key)]; o != nil && core.Labelled(e.Mark, o.label) {
-					o.running = false
+					objs = append(objs, o)
 				}
+				err = s.w.tryEngine(objs, "stop", func(o *wobj) { o.running = false })
 			default:
 				err = s.w.tryKill(s.w.members(e.ID, e.Mark.Step), "stop")
 			}
@@ -52,8 +54,8 @@ func (s *Sim) exec(it item) {
 					s.w.rmdir(d, e.Key)
 				}
 			case core.Object:
-				if o, ok := e.Run.(core.ObjectUp); ok {
-					s.w.destroy(o.H, e.Mark)
+				if o, ok := e.Run.(core.ObjectUp); ok && s.w.objects[o.H.Ref] != nil {
+					err = s.w.tryEngine([]*wobj{s.w.objects[o.H.Ref]}, "destroy", func(*wobj) { s.w.destroy(o.H, e.Mark) })
 				}
 			default:
 				err = s.w.tryKill(s.w.members(e.ID, e.Mark.Step), "delete")
@@ -70,11 +72,20 @@ func (s *Sim) exec(it item) {
 			if ms := s.w.members(e.ID, ""); len(ms) > 0 {
 				s.violate("L1", "%s's folder and plan.json removed while pid %d of its step %s runs", e.ID, ms[0].pid, ms[0].step)
 			}
+			var refs []string
+			var objs []*wobj
 			for _, ref := range slices.Sorted(maps.Keys(s.w.objects)) {
 				o := s.w.objects[ref]
 				if !o.foreign && o.lease == e.ID && strings.HasPrefix(o.label, "lease.mark="+string(e.ID)+"/") {
-					delete(s.w.objects, ref)
+					refs, objs = append(refs, ref), append(objs, o)
 				}
+			}
+			if err := s.w.tryEngine(objs, "destroy", func(*wobj) {}); err != nil {
+				it.done(core.Deleted{ID: e.ID, Index: -1, Err: err}) // the folder and plan.json stay with the objects
+				return
+			}
+			for _, ref := range refs {
+				delete(s.w.objects, ref)
 			}
 			s.w.sweep(e.Key)
 			it.done(core.Deleted{ID: e.ID, Index: -1})

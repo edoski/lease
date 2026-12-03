@@ -59,6 +59,11 @@ type World struct {
 	// a kill fails: the next killFails ones, and every one before killFailsUntil
 	killFails      int
 	killFailsUntil core.Instant
+	// an object's stop or destroy fails, as an engine that is down or
+	// times out: the next engineFails ones, and every one before
+	// engineFailsUntil
+	engineFails      int
+	engineFailsUntil core.Instant
 }
 
 func newWorld(s *Sim) *World {
@@ -215,6 +220,21 @@ func (w *World) tryKill(ps []*wproc, why string) *core.Cause {
 		return &core.Cause{Kind: core.KindStopFailed, Line: fmt.Sprintf("%d processes survive KILL", len(ps))}
 	}
 	w.kill(ps, why)
+	return nil
+}
+
+// tryEngine is a driver's Stop or Destroy of objs where its failure reaches
+// the core: under the fault it leaves every object as it was and returns
+// the stop's failure; else it runs do on each.
+func (w *World) tryEngine(objs []*wobj, what string, do func(*wobj)) *core.Cause {
+	if len(objs) > 0 && (w.engineFails > 0 || w.sim.now < w.engineFailsUntil) {
+		w.engineFails = max(w.engineFails-1, 0)
+		w.sim.Stats.EngineFailed++
+		return &core.Cause{Kind: core.KindStopFailed, Line: fmt.Sprintf("the engine refused the %s of %d objects", what, len(objs))}
+	}
+	for _, o := range objs {
+		do(o)
+	}
 	return nil
 }
 

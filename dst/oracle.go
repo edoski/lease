@@ -228,8 +228,18 @@ func (o *oracle) stopsLeftNothing(in core.Input, effs []core.Effect) {
 		}
 	case core.Stopped:
 		if l := s.st.Leases[in.ID]; l != nil && in.Index >= 0 && in.Index < len(l.Runs) {
-			if _, proc := l.Plan.Steps[in.Index].(core.Proc); proc {
-				check(l, l.Plan.Steps[in.Index].StepName(), l.Runs[in.Index])
+			name := l.Plan.Steps[in.Index].StepName()
+			switch l.Plan.Steps[in.Index].(type) {
+			case core.Proc:
+				check(l, name, l.Runs[in.Index])
+			case core.Object:
+				// a stop the engine refused leaves the object running: the
+				// core must keep it as one that runs
+				o := s.w.objects[objRef(core.LeaseMark{ID: l.ID, Step: name}, l.Key)]
+				if up, ok := l.Runs[in.Index].(core.ObjectUp); ok && !up.Running && o != nil && o.running && !o.foreign {
+					s.violate("L1", "%s's object %s reads stopped, but it runs", l.ID, name)
+				}
+			default:
 			}
 		}
 	case core.AddedStopped:

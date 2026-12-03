@@ -527,7 +527,7 @@ func (s *Sim) client() {
 }
 
 func (s *Sim) fault() {
-	switch s.rng.IntN(12) {
+	switch s.rng.IntN(13) {
 	case 0: // a member dies
 		if l := s.pickLease(); l != nil {
 			if ms := s.w.members(l.ID, ""); len(ms) > 0 {
@@ -590,6 +590,12 @@ func (s *Sim) fault() {
 			s.w.killFails = 1 + s.rng.IntN(2)
 		} else {
 			s.w.killFailsUntil = s.now + s.dur(5000, 120000)
+		}
+	case 12: // the container engine refuses: once or twice, or for a while
+		if s.rng.IntN(2) == 0 {
+			s.w.engineFails = 1 + s.rng.IntN(2)
+		} else {
+			s.w.engineFailsUntil = s.now + s.dur(5000, 120000)
 		}
 	}
 }

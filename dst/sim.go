@@ -113,6 +113,7 @@ type Stats struct {
 	CallsFromMarks int // calls rebuilt from a mark with no record
 	Fsyncs         int
 	KillsFailed    int // stops and deletes whose kill failed, leaving the processes alive
+	EngineFailed   int // object stops and destroys the engine refused, leaving the objects
 }
 
 func (a *Stats) Add(b Stats) {
@@ -124,6 +125,7 @@ func (a *Stats) Add(b Stats) {
 	a.CallsFromMarks += b.CallsFromMarks
 	a.Fsyncs += b.Fsyncs
 	a.KillsFailed += b.KillsFailed
+	a.EngineFailed += b.EngineFailed
 }
 
 // Config shapes one run.

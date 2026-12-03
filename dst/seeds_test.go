@@ -69,8 +69,8 @@ func TestSeeds(t *testing.T) {
 		t.Fatalf("%v\nrerun: DST_SEED=%d go test ./dst -run TestSeeds", first, failed.Load())
 	}
 	t.Logf("%d seeds green from %d", n, from)
-	t.Logf("exercised: %d daemon crashes (%d inside the executor: mid-write, before an fsync or an effect), %d machine crashes, %d torn bytes dropped at replay, %d leases rebuilt from plan.json, %d calls rebuilt from marks, %d fsyncs, %d failed kills",
-		stats.Crashes, stats.CrashPoints, stats.MachineCrashes, stats.TornBytes, stats.Rebuilt, stats.CallsFromMarks, stats.Fsyncs, stats.KillsFailed)
+	t.Logf("exercised: %d daemon crashes (%d inside the executor: mid-write, before an fsync or an effect), %d machine crashes, %d torn bytes dropped at replay, %d leases rebuilt from plan.json, %d calls rebuilt from marks, %d fsyncs, %d failed kills, %d object stops the engine refused",
+		stats.Crashes, stats.CrashPoints, stats.MachineCrashes, stats.TornBytes, stats.Rebuilt, stats.CallsFromMarks, stats.Fsyncs, stats.KillsFailed, stats.EngineFailed)
 	if n < 1000 {
 		return
 	}
@@ -85,6 +85,7 @@ func TestSeeds(t *testing.T) {
 		"daemon crashes": stats.Crashes, "crashes inside the executor": stats.CrashPoints,
 		"machine crashes": stats.MachineCrashes, "torn bytes": stats.TornBytes,
 		"leases rebuilt from plan.json": stats.Rebuilt, "fsyncs": stats.Fsyncs, "failed kills": stats.KillsFailed,
+		"object stops the engine refused": stats.EngineFailed,
 	} {
 		if got == 0 {
 			t.Errorf("%d seeds exercised no %s", n, name)
