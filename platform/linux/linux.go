@@ -704,19 +704,22 @@ func (p *Linux) Watch(h core.ProcHandle) <-chan core.ExitInfo {
 		scope = p.sliceDir(k) + "/" + unit
 	}
 	before := oomKills(scope)
-	exited := func() { ch <- core.ExitInfo{Code: -1, OOM: scope != "" && oomKills(scope) > before}; close(ch) }
+	// exited reports the exit once the start time says the process is gone,
+	// rereading it while it still runs: a pidfd or poll error is no exit.
+	exited := func() {
+		for p.Same(h) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		ch <- core.ExitInfo{Code: -1, OOM: scope != "" && oomKills(scope) > before}
+		close(ch)
+	}
 	fd, err := unix.PidfdOpen(h.Pid, unix.PIDFD_NONBLOCK)
 	switch {
 	case errors.Is(err, unix.ESRCH):
 		exited()
 		return ch
 	case err != nil: // no pidfd to spare: watch by rereading the start time
-		go func() {
-			for p.Same(h) {
-				time.Sleep(50 * time.Millisecond)
-			}
-			exited()
-		}()
+		go exited()
 		return ch
 	}
 	if !p.Same(h) {
@@ -726,13 +729,13 @@ func (p *Linux) Watch(h core.ProcHandle) <-chan core.ExitInfo {
 	}
 	go func() {
 		f := os.NewFile(uintptr(fd), "pidfd")
-		defer f.Close()
 		if raw, err := f.SyscallConn(); err == nil {
 			raw.Read(func(fd uintptr) bool {
 				n, _ := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)
 				return n > 0
 			})
 		}
+		f.Close()
 		exited()
 	}()
 	return ch
