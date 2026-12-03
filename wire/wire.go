@@ -6,7 +6,6 @@ package wire
 
 import (
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"syscall"
@@ -114,7 +113,8 @@ func NewConn(c *net.UnixConn) *Conn { return &Conn{c: c} }
 
 func (c *Conn) Close() error { return c.c.Close() }
 
-// Read returns the next line's object decoded into v.
+// Read returns the next line's object decoded into v; io.EOF once the peer
+// closed, else the read's own error.
 func (c *Conn) Read(v any) error {
 	for {
 		if i := indexNL(c.buf); i >= 0 {
@@ -139,18 +139,13 @@ func (c *Conn) Read(v any) error {
 			}
 		}
 		c.buf = append(c.buf, b[:n]...)
-		if err != nil {
-			if n > 0 {
-				continue
-			}
-			if errors.Is(err, io.EOF) || n == 0 {
-				return io.EOF
-			}
+		switch {
+		case n > 0:
+			continue // a line may be whole; an error comes again at the next read
+		case err != nil:
 			return err
 		}
-		if n == 0 {
-			return io.EOF
-		}
+		return io.EOF // a read of nothing: the peer closed
 	}
 }
 
