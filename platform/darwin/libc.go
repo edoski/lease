@@ -24,6 +24,10 @@ var libc_proc_pidfdinfo_trampoline_addr uintptr
 
 //go:cgo_import_dynamic libc_proc_pidfdinfo proc_pidfdinfo "/usr/lib/libSystem.B.dylib"
 
+var libc_proc_pidpath_audittoken_trampoline_addr uintptr
+
+//go:cgo_import_dynamic libc_proc_pidpath_audittoken proc_pidpath_audittoken "/usr/lib/libSystem.B.dylib"
+
 var libc_semget_trampoline_addr uintptr
 
 //go:cgo_import_dynamic libc_semget semget "/usr/lib/libSystem.B.dylib"

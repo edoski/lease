@@ -12,6 +12,11 @@ TEXT libc_proc_pidfdinfo_trampoline<>(SB),NOSPLIT,$0-0
 GLOBL	·libc_proc_pidfdinfo_trampoline_addr(SB), RODATA, $8
 DATA	·libc_proc_pidfdinfo_trampoline_addr(SB)/8, $libc_proc_pidfdinfo_trampoline<>(SB)
 
+TEXT libc_proc_pidpath_audittoken_trampoline<>(SB),NOSPLIT,$0-0
+	JMP	libc_proc_pidpath_audittoken(SB)
+GLOBL	·libc_proc_pidpath_audittoken_trampoline_addr(SB), RODATA, $8
+DATA	·libc_proc_pidpath_audittoken_trampoline_addr(SB)/8, $libc_proc_pidpath_audittoken_trampoline<>(SB)
+
 TEXT libc_semget_trampoline<>(SB),NOSPLIT,$0-0
 	JMP	libc_semget(SB)
 GLOBL	·libc_semget_trampoline_addr(SB), RODATA, $8

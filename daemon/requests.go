@@ -20,18 +20,18 @@ import (
 const DefaultMax = 100 * time.Second
 
 // handle serves one request on the loop.
-func (d *Daemon) handle(c *wire.Conn, pid int, r *wire.Request, fds []int) {
+func (d *Daemon) handle(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds []int) {
 	switch r.Op {
 	case wire.OpGet:
-		d.get(c, pid, r)
+		d.get(c, peer, r)
 	case wire.OpStop, wire.OpRm:
 		d.stopOrRm(c, r)
 	case wire.OpOpen:
-		d.open(c, pid, r, fds)
+		d.open(c, peer, r, fds)
 	case wire.OpEnd:
-		d.end(c, pid, r)
+		d.end(c, peer, r)
 	case wire.OpAPI:
-		d.api(c, pid, r)
+		d.api(c, peer, r)
 	case wire.OpLs, wire.OpWhy, wire.OpLogs, wire.OpOwns, wire.OpState:
 		d.read(c, r)
 	case wire.OpDoctor:
@@ -45,13 +45,13 @@ func refuse(c *wire.Conn, r *wire.Request, rf *core.Refusal) {
 	c.Write(wire.Reply{ID: r.ID, Refusal: rf})
 }
 
-// callOf is the peer's call id: its own handle (§2).
-func callOf(pid int) (core.CallID, core.ProcHandle, bool) {
-	h, ok := machine.HandleOf(pid)
-	if !ok {
-		return "", h, false
+// callOf is the peer's call id: its own handle (§2); false when the
+// peer could not be read.
+func callOf(peer core.ProcHandle) (core.CallID, bool) {
+	if peer.Pid <= 0 {
+		return "", false
 	}
-	return core.CallID(fmt.Sprintf("%d@%d", h.Pid, h.StartUs)), h, true
+	return core.CallID(fmt.Sprintf("%d@%d", peer.Pid, peer.StartUs)), true
 }
 
 func (d *Daemon) newReq(c *wire.Conn, r *wire.Request) (core.ReqID, *pending) {
@@ -94,7 +94,7 @@ func leaseIn(st *core.State, target string, owner core.OwnerURI) *core.Lease {
 
 // ---------- get ----------
 
-func (d *Daemon) get(c *wire.Conn, pid int, r *wire.Request) {
+func (d *Daemon) get(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 	owner, err := core.ParseOwner(r.Owner)
 	if r.Owner == "" || err != nil {
 		refuse(c, r, &core.Refusal{Class: core.ClassRefused, Cause: d.cfg.NoOwner(), Next: "lease run <recipe> -- <cmd>"})
@@ -102,7 +102,7 @@ func (d *Daemon) get(c *wire.Conn, pid int, r *wire.Request) {
 	}
 	var call core.CallID
 	if r.InCall {
-		id, _, ok := callOf(pid)
+		id, ok := callOf(peer)
 		if !ok || d.exe.State().Calls[id] == nil {
 			refuse(c, r, core.Refuse(core.ClassRefused, "the call is not open"))
 			return
@@ -245,8 +245,8 @@ func (d *Daemon) stopOrRmAs(c *wire.Conn, r *wire.Request, l *core.Lease, caller
 
 // ---------- calls: open, end ----------
 
-func (d *Daemon) open(c *wire.Conn, pid int, r *wire.Request, fds []int) {
-	id, h, ok := callOf(pid)
+func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds []int) {
+	id, ok := callOf(peer)
 	if !ok {
 		closeFds(fds)
 		refuse(c, r, core.Refuse(core.ClassRefused, "cannot read the caller's process"))
@@ -256,7 +256,7 @@ func (d *Daemon) open(c *wire.Conn, pid int, r *wire.Request, fds []int) {
 	if err != nil {
 		owner = core.OwnerURI{}
 	}
-	call := core.Call{ID: id, CLI: h, Owner: owner, Admitted: core.CallID(r.Admitted)}
+	call := core.Call{ID: id, CLI: peer, Owner: owner, Admitted: core.CallID(r.Admitted)}
 	if r.Exec != "" {
 		l := d.leaseOf(r.Exec, owner)
 		if l == nil {
@@ -296,7 +296,7 @@ func (d *Daemon) open(c *wire.Conn, pid int, r *wire.Request, fds []int) {
 	}
 	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Quiet: r.Quiet})
 	if !known && d.exe.State().Calls[id] != nil {
-		d.watchCall(id, h)
+		d.watchCall(id, peer)
 	}
 }
 
@@ -308,8 +308,8 @@ func closeFds(fds []int) {
 
 // end: the peer's command is done. The call ends, its leftovers stop, and
 // the reply names them (§4.1).
-func (d *Daemon) end(c *wire.Conn, pid int, r *wire.Request) {
-	id, _, ok := callOf(pid)
+func (d *Daemon) end(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
+	id, ok := callOf(peer)
 	if !ok {
 		refuse(c, r, core.Refuse(core.ClassRefused, "cannot read the caller's process"))
 		return
@@ -431,8 +431,9 @@ func (d *Daemon) exportsOf(l *core.Lease) ([]core.EnvVar, error) {
 // clientMethods is what hello lists.
 var clientMethods = []string{"hello", "port", "spawn", "need", "release"}
 
-func (d *Daemon) api(c *wire.Conn, pid int, r *wire.Request) {
-	m, _, ok := d.p.MemberOf(pid)
+func (d *Daemon) api(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
+	m, h, ok := d.p.MemberOf(peer.Pid)
+	ok = ok && h.Same(peer) // the member at the peer's pid is the peer, not a process that reused it
 	if r.Method == "hello" {
 		d.hello(c, r, m, ok)
 		return

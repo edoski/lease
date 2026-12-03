@@ -437,7 +437,8 @@ func (p *linesPlatform) Load() core.LoadStamp { return core.LoadStamp{Load1Milli
 func (p *linesPlatform) Watch(core.ProcHandle) <-chan core.ExitInfo {
 	return make(chan core.ExitInfo)
 }
-func (p *linesPlatform) Same(core.ProcHandle) bool { return true }
+func (p *linesPlatform) Same(core.ProcHandle) bool                   { return true }
+func (p *linesPlatform) Peer(*net.UnixConn) (core.ProcHandle, error) { return up, nil }
 func (p *linesPlatform) MemberOf(int) (core.Mark, core.ProcHandle, bool) {
 	if p.h.member == nil {
 		return nil, core.ProcHandle{}, false

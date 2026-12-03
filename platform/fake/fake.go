@@ -7,6 +7,7 @@ package fake
 
 import (
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,6 +38,7 @@ type Platform struct {
 	programs map[core.AbsPath]func(*Proc)
 	failKill func(k core.Key, step string, call core.CallID) error
 	kills    []string
+	client   *Proc
 }
 
 // Proc is one fake process.
@@ -100,6 +102,21 @@ func (f *Platform) Start(env ...string) *Proc {
 	defer f.mu.Unlock()
 	return f.add(platform.SpawnSpec{Env: env})
 }
+
+// Client is the process every connection's Peer names: a live process no
+// spawn started and no mark names, the CLI of each request, made at the
+// first ask.
+func (f *Platform) Client() *Proc {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.client == nil {
+		f.client = f.add(platform.SpawnSpec{})
+	}
+	return f.client
+}
+
+// Peer is Client's handle, whatever the connection.
+func (f *Platform) Peer(*net.UnixConn) (core.ProcHandle, error) { return f.Client().H, nil }
 
 // Group is a process that no spawn started, live, with env, in leader's
 // process group: what a call's command started, say.

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/platform/fake"
 	"github.com/edoski/lease/wire"
 )
@@ -29,15 +28,10 @@ func (r *rig) groupOf() (leader, child *fake.Proc) {
 	return leader, r.p.Group(leader)
 }
 
-// openCall opens a call for the test's own process, as `lease run` does,
-// and returns its folder.
+// openCall opens a call for the fake's client, every request's peer, as
+// `lease run` does, and returns its folder.
 func (r *rig) openCall() string {
 	r.t.Helper()
-	me, ok := machine.HandleOf(os.Getpid())
-	if !ok {
-		r.t.Fatal("no handle of this process")
-	}
-	r.p.Outside(me) // the call's CLI, live until the test ends
 	tmp := r.ok(r.do(wire.Request{Op: wire.OpOpen, Owner: r.owner}), "open").Tmp
 	if tmp == "" {
 		r.t.Fatal("the open named no call folder")

@@ -564,8 +564,11 @@ func (d *Daemon) accept() {
 // ---------- connections ----------
 
 func (d *Daemon) serve(c *net.UnixConn) {
-	done := d.busy() // until the connection closes
-	pid, _ := peerPid(c)
+	done := d.busy()         // until the connection closes
+	peer, err := d.p.Peer(c) // zero when unreadable: no call, no member
+	if err != nil {
+		d.logf("%v", err)
+	}
 	conn := wire.NewConn(c)
 	go func() {
 		for {
@@ -578,7 +581,7 @@ func (d *Daemon) serve(c *net.UnixConn) {
 			if r.Op == wire.OpOpen && r.Exec != "" {
 				fds, _ = conn.TakeFds(3)
 			}
-			d.post(func() { d.handle(conn, pid, &r, fds) })
+			d.post(func() { d.handle(conn, peer, &r, fds) })
 		}
 		d.post(func() {
 			defer done()

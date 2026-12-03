@@ -5,6 +5,7 @@ package platform
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,7 +16,7 @@ import (
 )
 
 // Platform is §6's ten operations, plus KillCall, the kill by a call's mark
-// that §2.3's call cleanup needs. Membership follows §6's four rules in
+// that §2.3's call cleanup needs, and Peer, §5.4's reading of a client. Membership follows §6's four rules in
 // order: the daemon's own stamp, the cgroup (Linux), a readable TMPDIR, then
 // the closure over parents and process-group leaders for an unreadable
 // environment. A process whose executable, or an ancestor's, is in machine
@@ -44,6 +45,9 @@ type Platform interface {
 	// The channel carries that one ExitInfo and is never closed, so a second
 	// receive blocks instead of reading a zero ExitInfo, which is exit 0.
 	Watch(h core.ProcHandle) <-chan core.ExitInfo
+	// Peer is the process at the other end of a connection to the daemon,
+	// read by a handle that a reused pid cannot match (§5.4).
+	Peer(c *net.UnixConn) (core.ProcHandle, error)
 	// Same reports whether h is still this pid with this start time.
 	Same(h core.ProcHandle) bool
 	// ListenerOf finds which of among owns a socket listening on port; only
