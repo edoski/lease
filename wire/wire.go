@@ -6,6 +6,7 @@ package wire
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"strconv"
@@ -172,6 +173,8 @@ func (c *Conn) Read(v any) error {
 		switch {
 		case n > 0:
 			continue // a line may be whole; an error comes again at the next read
+		case errors.Is(err, io.EOF):
+			return io.EOF // Linux wraps the peer's close in an OpError ("read unix …: EOF"), macOS does not
 		case err != nil:
 			return err
 		}
