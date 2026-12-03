@@ -2,6 +2,7 @@ package machine
 
 import (
 	"context"
+	"errors"
 
 	"github.com/edoski/lease/core"
 )
@@ -24,6 +25,10 @@ func (s procStep) start(ctx context.Context, e core.StartStep) (core.StepRun, er
 	}
 	h, exit, err := m.spawn(e.Key, st.Name, launch{exe: st.Exe, argv: st.Argv, env: e.Env, cwd: string(e.Cwd)})
 	if err != nil {
+		var named *causeErr
+		if errors.As(err, &named) {
+			return nil, err // a program gone since the lease froze is a toolchain
+		}
 		return nil, failAs(core.KindExit, err)
 	}
 	if err := m.ready(ctx, e.Key, st.Name, st.Ready, e.ReadyPort, e.Env, exit); err != nil {
