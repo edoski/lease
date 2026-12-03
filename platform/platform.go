@@ -1,6 +1,10 @@
-// Package platform is the OS boundary of docs/design.md §6: ten operations,
-// one backend per OS (platform/linux, platform/darwin), and what both share.
-// The core never imports it; the daemon composes a backend with the executor.
+// Package platform is the OS boundary of docs/design.md §6: the Platform
+// interface, one backend per OS (platform/linux, platform/darwin) that reads
+// and acts on its OS, and the code that decides, which both backends and
+// platform/fake run: the membership rules (Resolver), the kill loop (Kill),
+// a call's kill targets (CallTargets), the step names a mark can carry
+// (CheckStep), the signal table and the exit code (ExitOf). The core never
+// imports it; the daemon composes a backend with the executor.
 package platform
 
 import (
@@ -15,13 +19,11 @@ import (
 	"github.com/edoski/lease/core"
 )
 
-// Platform is §6's ten operations, plus KillCall, the kill by a call's mark
-// that §2.3's call cleanup needs, Peer, §5.4's reading of a client, and
-// Procs, the process table `lease why` reads. Membership follows §6's four rules in
-// order: the daemon's own stamp, the cgroup (Linux), a readable TMPDIR, then
-// the closure over parents and process-group leaders for an unreadable
-// environment. A process whose executable, or an ancestor's, is in machine
-// config's [members] skip is no member.
+// Platform is §6's thirteen operations. Membership follows §6's four rules
+// in order (Resolver): the daemon's own stamp, the scope (Linux), a
+// readable TMPDIR, then the closure over parents and process-group leaders
+// for an unreadable environment. A process whose executable, or an
+// ancestor's, is in machine config's [members] skip is no member.
 type Platform interface {
 	// Spawn starts s in the step's unit, with TMPDIR set to the step's mark
 	// and the drop list removed before exec (StepEnv). A step CheckStep

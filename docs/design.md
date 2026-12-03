@@ -658,11 +658,14 @@ The `self` adapter is today's code moved as is in unit E2, which production need
 ```go
 type Platform interface {
 	Spawn(l Key, step string, s SpawnSpec) (ProcHandle, error)   // in the step's unit, TMPDIR set and [spawn] drop_env removed before exec; stdio may be passed fds
-	Members(l Key) ([]ProcHandle, error)                          // every live process of the lease
-	MemberOf(pid int) (Mark, ProcHandle, bool)                    // for why, owns, I8, call cleanup and client auth
+	Members(l Key) ([]Member, error)                              // every live process of the lease, with its step
+	MemberOf(pid int) (Mark, ProcHandle, bool)                    // for why, owns, I8 and client auth
 	Kill(l Key, step string, sig Signal, grace time.Duration) error // step "" = the whole lease
-	Watch(h ProcHandle) <-chan ExitInfo                           // exit, with OOM named where the OS can
+	KillCall(c CallID, groups []ProcHandle, sig Signal, grace time.Duration) ([]Member, error) // a call's marked processes and its recorded process groups (§2.3)
+	Watch(h ProcHandle) <-chan ExitInfo                           // one exit, with OOM named where the OS can; the channel is never closed
 	Same(h ProcHandle) bool                                       // still this pid with this start time
+	Peer(c *net.UnixConn) (ProcHandle, error)                     // the client, by a handle a reused pid cannot match (§5.4)
+	Procs() ([]Proc, error)                                       // this user's live processes, named: why of a pid or port no lease claims
 	ListenerOf(port uint16, among []ProcHandle) (pid int, ok bool) // only the given processes' own sockets
 	Clone(src, dst AbsPath) (CloneMode, error)                    // "cow" or "copy", always reported
 	Layout() Layout                                               // lease root, socket limit
@@ -670,23 +673,23 @@ type Platform interface {
 }
 ```
 
-Ten operations, one backend per OS. Everything else is the same code on both.
+Thirteen operations, one backend per OS. A backend reads and acts on its OS: it lists processes (macOS one `sysctl` table, Linux `/proc` one process at a time), signals, watches, clones. What decides is one code in package `platform`, untagged and table-tested, which both backends and the in-memory fake run: the membership rules (`Resolver`), the kill loop (`Kill`, with Linux's `cgroup.kill` as a hook), a call's kill targets (`CallTargets`), the step names a mark can carry (`CheckStep`), the signal table and the exit code (`ExitOf`). Outside the interface each backend also gives activation (`Listener`, the Mac's `Floor`), the unit installers, Linux's `lease shim`, and `HandleOf`, which the CLI uses to record its command's process group.
 
 **Membership.** A process belongs to lease L, step S, by the first of these that holds:
 
 1. The daemon spawned it for S: its `(pid, start time)` stamp matches.
 2. Linux only: its cgroup is under `lease-<key>.slice`, in S's scope.
 3. Its initial environment's `TMPDIR` is readable. Under `~/.lease/<key>/tmp/<S>/` it names S; elsewhere in the folder it names the lease, and the closure names the step; under `~/.lease/c/<call>/` it names that call; anything else names no lease. A readable `TMPDIR` always wins over rule 4.
-4. Its environment is unreadable, and its parent or its process-group leader is a member, each re-stamped. This closure covers what cannot be read: on macOS 27 a non-root read returns no environment for Apple binaries and Postgres backends.
+4. Its environment is unreadable, it is this user's (another user's process is none: no signal from lease reaches it), and its parent is an open call's CLI (it is the call's), or its parent or its live process-group leader is a member, each re-stamped. This closure covers what cannot be read: on macOS 27 a non-root read returns no environment for Apple binaries and Postgres backends.
 
-Every stamp a scan finds is remembered until that process exits, and journaled at `Ready` and at shed, so a process whose parent exits after a scan stays a member. An executable listed in machine config's `[members] skip` (by absolute path, such as `watchman`, `git fsmonitor--daemon`, `gpg-agent`) is no member, nor are its descendants, so a shed never stops a shared daemon a member happened to start; `lease why` shows `skipped`. A group or session alone is no mark: every eve service, and Playwright's browser, leads its own. Restarting step S stops S's members first, so a resume needs no generation counter.
+A stamp is remembered until its process exits, so a process whose parent exits after a scan stays a member. On macOS that is every member a scan finds, persisted in `<root>/stamps.json` so a restarted daemon adopts them; on Linux it is the spawn's and the closure's (rule 4), in memory, since a spawned process's scope still names it after a restart. Neither is journaled. An executable listed in machine config's `[members] skip` (by absolute path, such as `watchman`, `git fsmonitor--daemon`, `gpg-agent`) is no member, nor are its descendants, so a shed never stops a shared daemon a member happened to start; `lease why` shows `skipped`. A group or session alone is no mark: every eve service, and Playwright's browser, leads its own. Restarting step S stops S's members first, so a resume needs no generation counter.
 
 | Operation | macOS (LaunchAgent, launchd `Sockets`) | Linux (`lease.socket`, `lease.service`, linger) |
 |---|---|---|
 | Spawn | `fork`, `setsid`, `exec`, `TMPDIR` set; stamp from `proc_pidinfo` | `lease shim` blocks on a pipe, D-Bus `StartTransientUnit` makes `lease-<key>-<step>.scope` in `lease-<key>.slice` with `PIDs=[shim]`, then the shim `execve`s: in its scope before its first instruction |
 | Members | stamps, `TMPDIR` carriers (`KERN_PROCARGS2`), closure | the slice's `cgroup.procs`, `TMPDIR` carriers anywhere (`/proc/*/environ`), closure |
-| Kill | each member by verified stamp: `sig`, grace, `SIGKILL`, until none is left | `cgroup.kill` after `sig` and grace on the slice or scope (unprivileged, E2), then verified signals for carriers outside, such as a launcher's own `systemd-run` scopes. At delete, stop `lease-<key>.slice`, which otherwise stays active while empty (P5) |
-| Watch | `kqueue NOTE_EXIT`, rescan when the leader exits | pidfd; `cgroup.events`; `memory.events` `oom_kill` |
+| Kill | `platform.Kill`, both OSes: `sig` to each member by verified stamp, members born meanwhile included, grace, then `SIGKILL` until none is left, failing 5 s on | the same loop; before each round of `SIGKILL`, `cgroup.kill` on the slice or scope when it holds only members (unprivileged, E2), so carriers outside, such as a launcher's own `systemd-run` scopes, get verified signals only. At delete, stop `lease-<key>.slice`, which otherwise stays active while empty (P5) |
+| Watch | its own child by the reap; an adopted process by `kqueue NOTE_EXIT`, its start time polled when the kernel refuses the registration | its own child by the reap; an adopted process by pidfd, then its start time; `memory.events` `oom_kill` |
 | ListenerOf | each given process's fds (`PROC_PIDLISTFDS`), then `proc_pidfdinfo` on its sockets | each given process's socket inodes (`/proc/<pid>/fd`), matched against one `NETLINK_SOCK_DIAG` dump per family filtered to `TCP_LISTEN` (P1: `/proc/net/tcp` grows with the machine's rows and crossed 2 ms at about 5,000) |
 | Clone | `clonefile(2)`: `cow` | plain copy (ext4 has no reflink on OVH, measured) |
 
@@ -952,7 +955,7 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 - Builds: the eight verbs, `lease-client/1`, `lease setup` and `lease doctor`, with `lease-t3` attached in shadow mode: its answers are journaled, and grades ignore them.
 - Riskiest assumption: a ready `get` of eve's sandbox fits p50 ≤ 10 ms and p99 ≤ 20 ms. Killed early by: wiring the ready `get` end to end first and benching it before any other verb.
 - Check, the real-OS suite on both machines: the daemon `SIGKILL`ed at every fault point, during a `lease run` and an `exec` included, with leases and calls adopted and no command killed; a CLI killed mid-`exec` leaves no process of its call; a shed port refuses at once; eve's and gtm's recipes from `recipes/`, copied into scratch checkouts, start, shed and resume, and a degraded eve lease recovers by `stop` then `up` with its data; `[spawn] drop_env` holds; zero processes with nothing leased; the ready `get` bench.
-- Known gap from L3 (1 Dec): a call's leftovers can't be killed through §6's ten operations, since `Kill` takes a lease key while `core.StopCall` needs everything carrying the call's mark. L8 adds a `Kill` by mark (or an eleventh operation) on both platforms, in the shared conformance suite.
+- Known gap from L3 (1 Dec): a call's leftovers can't be killed through §6's ten operations, since `Kill` takes a lease key while `core.StopCall` needs everything carrying the call's mark. L8 adds a `Kill` by mark (or an eleventh operation) on both platforms, in the shared conformance suite. Built: `KillCall`, which also takes the call's recorded process groups.
 - Known gaps from L6 (1 Dec, `docs/container.md`): `Kind.Owner` lists through the engine's CLI, 60 to 103 ms on the Mac and 21 to 27 ms on Docker, over a ready `get`'s budget, so L8 answers I8 from a cache of its own objects' ports; the core's I8 check reads loopback ports only, so a container address after the Mac's fallback goes unchecked until `CheckListeners` carries addresses; `lease setup` installs Apple `container` and its kernel.
 - Client requirement (Edo, 30 Nov): Daedalus, the film pipeline in Amoreg-AI/amoreg-academy `studio/`, relies on `lease run --quiet` for its takes and timing runs. Check: a 4-minute quiet call that runs `academy up`, the eve sandbox, a Chrome and ffmpeg inside its tree finishes without waiting on itself (I15), while renders started as `lease run` without `--quiet` wait for it. A render started outside `lease` is outside load: it is stamped in `LOAD=`, never held off.
 
