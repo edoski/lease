@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/world"
@@ -56,6 +58,7 @@ func Run(t *testing.T, h Harness) {
 		{"Membership", s.membership},
 		{"HiddenEnv", s.hiddenEnv},
 		{"VerifiedKill", s.verifiedKill},
+		{"LateBorn", s.lateBorn},
 		{"KillCall", s.killCall},
 		{"ExitWatch", s.exitWatch},
 		{"PidReuse", s.pidReuse},
@@ -388,6 +391,27 @@ func (s *suite) verifiedKill(t *testing.T) {
 	}
 }
 
+// lateBorn: a member born during a stop's grace gets the stop signal, not
+// only the KILL at the grace's end. The first member starts a child when
+// TERM reaches it and records how that child ended; it ignores TERM
+// itself, so it is still there to record it until its KILL.
+func (s *suite) lateBorn(t *testing.T) {
+	p, _, k := s.setup(t)
+	dir := t.TempDir()
+	s.spawn(t, p, k, "late", nil, "term-spawns", filepath.Join(dir, "ready"), filepath.Join(dir, "child"))
+	waitFile(t, filepath.Join(dir, "ready"))
+	if err := p.Kill(k, "late", "TERM", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "child"))
+	if got := strings.TrimSpace(string(b)); err != nil || got != "TERM" {
+		t.Errorf("the member born during the grace ended %q (%v), want by TERM", got, err)
+	}
+	if ms, _ := p.Members(k); len(ms) != 0 {
+		t.Errorf("Members after the stop = %v", ms)
+	}
+}
+
 // killCall: KillCall takes every process carrying the call's mark, a
 // TERM-ignoring one after the grace and a child it started included, and
 // leaves another call's, a lease's member and a foreign process alone.
@@ -697,6 +721,22 @@ func Main() {
 		}
 		write(arg(0), strconv.Itoa(cmd.Process.Pid))
 		os.Exit(0)
+	case "term-spawns": // at TERM start a sleeping child, record how it ends, stay
+		term := make(chan os.Signal, 1)
+		signal.Notify(term, syscall.SIGTERM)
+		write(arg(0), "ready")
+		<-term
+		self, _ := os.Executable()
+		cmd := exec.Command(self, "conformance-helper", "sleep")
+		if cmd.Start() != nil {
+			os.Exit(1)
+		}
+		cmd.Wait()
+		ended := "exit"
+		if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			ended = strings.TrimPrefix(unix.SignalName(ws.Signal()), "SIG")
+		}
+		write(arg(1), ended)
 	case "spawn-argv": // start os.Args[4:] as a child without TMPDIR, report it, stay
 		cmd := exec.Command(os.Args[4], os.Args[5:]...)
 		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TMPDIR=") })

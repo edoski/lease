@@ -451,55 +451,51 @@ func (p *Linux) where(match func(platform.Tag) bool) ([]platform.Member, error) 
 
 // ---------- Kill ----------
 
-// targets is the members of the step ("" the whole lease), by pid.
-func (p *Linux) targets(k core.Key, step string) (map[int]core.ProcHandle, error) {
-	return p.byPid(func(t platform.Tag) bool { return t.Call == "" && t.Key == k && (step == "" || t.Step == step) })
-}
-
-func (p *Linux) byPid(match func(platform.Tag) bool) (map[int]core.ProcHandle, error) {
-	ms, err := p.where(match)
-	out := map[int]core.ProcHandle{}
-	for _, m := range ms {
-		out[m.H.Pid] = m.H
+// Kill stops the step's members ("" the whole lease) as platform.Kill runs
+// it, each signal by verified identity. Before each round of KILL it writes
+// cgroup.kill on the scope or slice when everything in it is a member; a
+// member outside it (a launcher's own systemd-run scope) gets KILL by its
+// pidfd only. Kill of the whole lease, which only a delete does, then stops
+// its slice: an empty slice stays active otherwise (P5).
+func (p *Linux) Kill(k core.Key, step string, sig core.Signal, grace time.Duration) error {
+	dir := p.sliceDir(k)
+	if step != "" {
+		dir += "/" + p.scopeName(k, step)
 	}
-	return out, err
+	_, err := platform.Kill{
+		What: fmt.Sprintf("%s/%s", k, step),
+		Targets: func() ([]platform.Member, error) {
+			return p.where(func(t platform.Tag) bool { return t.Call == "" && t.Key == k && (step == "" || t.Step == step) })
+		},
+		Same: p.Same, Send: p.signal,
+		BeforeKill: func(ms []platform.Member) {
+			procs := cgroupProcs(dir)
+			if len(procs) > 0 && !slices.ContainsFunc(procs, func(pid int) bool {
+				return !slices.ContainsFunc(ms, func(m platform.Member) bool { return m.H.Pid == pid })
+			}) {
+				os.WriteFile(dir+"/cgroup.kill", []byte("1"), 0)
+			}
+		},
+	}.Run(sig, grace)
+	if err != nil {
+		return err
+	}
+	if step == "" && len(cgroupProcs(dir)) == 0 {
+		return p.sd.stop(p.sliceName(k))
+	}
+	return nil
 }
 
-// KillCall stops everything carrying the call's mark: sig by verified
-// identity, up to grace, then SIGKILL until none is left. A call's command
-// runs in its caller's tree, under no cgroup of lease's, so every signal
-// goes by pidfd.
+// KillCall stops everything carrying the call's mark, as Kill a step's. A
+// call's command runs in its caller's tree, under no cgroup of lease's, so
+// every signal goes by pidfd.
 func (p *Linux) KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
-	s, err := platform.SignalOf(sig)
-	if err != nil {
-		return nil, err
-	}
-	of := func() (map[int]core.ProcHandle, error) {
-		return p.byPid(func(t platform.Tag) bool { return t.Call == c })
-	}
-	t, err := of()
-	if err != nil {
-		return nil, err
-	}
-	first := make([]core.ProcHandle, 0, len(t))
-	for _, h := range t {
-		first = append(first, h)
-		p.signal(h, s)
-	}
-	slices.SortFunc(first, func(a, b core.ProcHandle) int { return a.Pid - b.Pid })
-	p.awaitGone(t, grace)
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		if t, err = of(); err != nil || len(t) == 0 {
-			return first, err
-		}
-		if time.Now().After(deadline) {
-			return first, fmt.Errorf("kill call %s: %d processes survive SIGKILL", c, len(t))
-		}
-		for _, h := range t {
-			p.signal(h, syscall.SIGKILL)
-		}
-		p.awaitGone(t, 100*time.Millisecond)
-	}
+	found, err := platform.Kill{
+		What:    "call " + string(c),
+		Targets: func() ([]platform.Member, error) { return p.where(func(t platform.Tag) bool { return t.Call == c }) },
+		Same:    p.Same, Send: p.signal,
+	}.Run(sig, grace)
+	return platform.Handles(found), err
 }
 
 // HandleOf is pid's handle, its pid and start time since boot; false if it
@@ -510,54 +506,6 @@ func HandleOf(pid int) (core.ProcHandle, bool) {
 		return core.ProcHandle{}, false
 	}
 	return core.ProcHandle{Pid: pid, StartUs: st.startUs}, true
-}
-
-// Kill: sig to each member by verified identity, up to grace for them to
-// go, then cgroup.kill on the scope or slice when everything in it is a
-// member, and SIGKILL by verified identity for members outside it (a
-// launcher's own systemd-run scopes), until none is left. Kill of the whole
-// lease, which only a delete does, then stops its slice: an empty slice
-// stays active otherwise (P5).
-func (p *Linux) Kill(k core.Key, step string, sig core.Signal, grace time.Duration) error {
-	s, err := platform.SignalOf(sig)
-	if err != nil {
-		return err
-	}
-	dir := p.sliceDir(k)
-	if step != "" {
-		dir += "/" + p.scopeName(k, step)
-	}
-	t, err := p.targets(k, step)
-	if err != nil {
-		return err
-	}
-	for _, h := range t {
-		p.signal(h, s)
-	}
-	p.awaitGone(t, grace)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if t, err = p.targets(k, step); err != nil {
-			return err
-		}
-		if len(t) == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("kill %s/%s: %d processes survive SIGKILL", k, step, len(t))
-		}
-		if procs := cgroupProcs(dir); len(procs) > 0 && !slices.ContainsFunc(procs, func(pid int) bool { _, ok := t[pid]; return !ok }) {
-			os.WriteFile(dir+"/cgroup.kill", []byte("1"), 0)
-		}
-		for _, h := range t {
-			p.signal(h, syscall.SIGKILL)
-		}
-		p.awaitGone(t, 100*time.Millisecond)
-	}
-	if step == "" && len(cgroupProcs(dir)) == 0 {
-		return p.sd.stop(p.sliceName(k))
-	}
-	return nil
 }
 
 // signal sends s to h only if the pidfd it opens is still h.
@@ -571,23 +519,6 @@ func (p *Linux) signal(h core.ProcHandle, s syscall.Signal) {
 		return
 	}
 	unix.PidfdSendSignal(fd, s, nil, 0)
-}
-
-func (p *Linux) awaitGone(t map[int]core.ProcHandle, d time.Duration) {
-	deadline := time.Now().Add(d)
-	for {
-		alive := false
-		for _, h := range t {
-			if p.Same(h) {
-				alive = true
-				break
-			}
-		}
-		if !alive || time.Now().After(deadline) {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
 }
 
 // ---------- Watch ----------

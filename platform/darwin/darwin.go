@@ -237,68 +237,23 @@ func (d *Darwin) calls() []core.CallID {
 	return out
 }
 
-// Kill signals every member of the step ("" the whole lease) by verified
-// stamp, waits up to grace for them to exit, then KILLs until none is left.
-// While it waits it checks the known members every 5 ms, and rescans the
-// table when one exits or every 100 ms, so members born during the stop,
-// such as a launcher's late children, get the same treatment.
+// Kill stops every member of the step ("" the whole lease) by verified
+// stamp, as platform.Kill runs it.
 func (d *Darwin) Kill(k core.Key, step string, sig core.Signal, grace time.Duration) error {
-	_, err := d.kill(func() ([]platform.Member, error) { return d.of(k, step) }, fmt.Sprintf("%s/%s", k, step), sig, grace)
+	_, err := d.kill(fmt.Sprintf("%s/%s", k, step), func() ([]platform.Member, error) { return d.of(k, step) }).Run(sig, grace)
 	return err
 }
 
 // KillCall stops everything carrying the call's mark, as Kill stops a step's.
 func (d *Darwin) KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
-	return d.kill(func() ([]platform.Member, error) { return d.where(func(t platform.Tag) bool { return t.Call == c }) }, "call "+string(c), sig, grace)
+	found, err := d.kill("call "+string(c), func() ([]platform.Member, error) {
+		return d.where(func(t platform.Tag) bool { return t.Call == c })
+	}).Run(sig, grace)
+	return platform.Handles(found), err
 }
 
-// kill returns the members it found at its first scan.
-func (d *Darwin) kill(members func() ([]platform.Member, error), what string, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
-	s, err := platform.SignalOf(sig)
-	if err != nil {
-		return nil, err
-	}
-	var first []core.ProcHandle
-	deadline := time.Now().Add(grace)
-	sent := map[core.ProcHandle]bool{}
-	var killing, scanned time.Time
-	var ms []platform.Member
-	for {
-		now := time.Now()
-		gone := slices.ContainsFunc(ms, func(m platform.Member) bool { return !d.Same(m.H) })
-		if ms == nil || gone || now.Sub(scanned) >= 100*time.Millisecond || !killing.IsZero() {
-			var err error
-			if ms, err = members(); err != nil {
-				return first, err
-			}
-			if first == nil {
-				first = []core.ProcHandle{}
-				for _, m := range ms {
-					first = append(first, m.H)
-				}
-			}
-			if len(ms) == 0 {
-				return first, nil
-			}
-			scanned = now
-		}
-		if killing.IsZero() && !now.Before(deadline) {
-			killing = now
-		}
-		if !killing.IsZero() && now.Sub(killing) > 5*time.Second {
-			return first, fmt.Errorf("kill: %d members of %s still live 5s after KILL", len(ms), what)
-		}
-		for _, m := range ms {
-			switch {
-			case !killing.IsZero():
-				d.signal(m.H, unix.SIGKILL)
-			case !sent[m.H]:
-				d.signal(m.H, s)
-				sent[m.H] = true
-			}
-		}
-		time.Sleep(5 * time.Millisecond) // bounded by grace plus 5 s; no lifecycle timer
-	}
+func (d *Darwin) kill(what string, targets func() ([]platform.Member, error)) platform.Kill {
+	return platform.Kill{What: what, Targets: targets, Same: d.Same, Send: d.signal}
 }
 
 // signal sends sig to h only if h is still the same process (I3).
