@@ -20,8 +20,6 @@ const DefaultMax = 100 * time.Second
 // handle serves one request on the loop.
 func (d *Daemon) handle(c *wire.Conn, pid int, r *wire.Request, fds []int) {
 	switch r.Op {
-	case wire.OpPing:
-		c.Write(wire.Reply{ID: r.ID, Code: wire.ExitOK, Text: strconv.Itoa(os.Getpid())})
 	case wire.OpGet:
 		d.get(c, pid, r)
 	case wire.OpStop, wire.OpRm:
@@ -148,7 +146,7 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 		id, p := d.newReq(c, r)
 		p.reused = isReady(l)
 		d.arm(id, p, r.Max)
-		d.deliver(core.Use{Req: id, Now: now(), Caller: caller, Call: call, ID: l.ID, Inputs: d.inputsOf(l, r.Ctx)})
+		d.deliver(core.Use{Req: id, Now: now(), Caller: caller, Call: call, ID: l.ID, Inputs: d.inputsOf(l)})
 		return
 	}
 	if call != "" && !named {
@@ -432,7 +430,6 @@ func (d *Daemon) Reply(rep core.Reply) {
 			}
 			break
 		}
-		out.Call = string(p.call)
 		out.Tmp = string(core.CallTmpDir(d.root, p.call))
 		out.Load = loadText(d.p.Load())
 		if p.req.Exec != "" {

@@ -97,16 +97,10 @@ type pending struct {
 	hold   *core.Lease
 }
 
-// Options are the daemon's knobs besides machine config.
-type Options struct {
-	Listener *net.UnixListener // nil: the OS's activation socket
-	Stderr   io.Writer
-}
-
 // Main runs the daemon until it is idle, then returns nil; the process
 // should exit. An error means it could not start or a record could not be
 // written: exit non-zero, and the next activation replays the journal.
-func Main(opt Options) error {
+func Main() error {
 	launched := time.Now()
 	root, err := config.Root()
 	if err != nil {
@@ -124,7 +118,7 @@ func Main(opt Options) error {
 		return err
 	}
 	d := &Daemon{
-		root: root, cfg: cfg, self: self, launched: launched, errw: opt.Stderr,
+		root: root, cfg: cfg, self: self, launched: launched, errw: os.Stderr,
 		loop: make(chan func(), 4096),
 		pend: map[core.ReqID]*pending{}, calls: map[core.CallID]*callConn{},
 		ends: map[core.CallID][]*pending{}, stoppedOf: map[core.CallID][]string{},
@@ -133,14 +127,8 @@ func Main(opt Options) error {
 		ids: map[core.Key]core.LeaseID{}, objPorts: map[uint16]core.LeaseMark{},
 		inputs: newInputCache(), fault: newFaults(),
 	}
-	if d.errw == nil {
-		d.errw = os.Stderr
-	}
-	d.ln = opt.Listener
-	if d.ln == nil {
-		if d.ln, err = activation(); err != nil {
-			return err
-		}
+	if d.ln, err = activation(); err != nil {
+		return err
 	}
 	if d.p, err = newPlatform(root, cfg, d.idOf); err != nil {
 		return err

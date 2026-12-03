@@ -4,7 +4,6 @@ package daemon
 
 import (
 	"net"
-	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -61,5 +60,3 @@ func defaultPGBins() map[string]string {
 	}
 	return out
 }
-
-var _ = time.Second

@@ -32,7 +32,6 @@ import (
 type Config struct {
 	Root    core.AbsPath   // lease's root; default $HOME/.lease
 	Prefix  string         // unit names; default "lease": lease.slice, lease-<key>.slice
-	Shim    string         // runs Shim when argv[1] is "shim"; default this executable
 	DropEnv []string       // [spawn] drop_env
 	Skip    []core.AbsPath // [members] skip: no member, nor its descendants
 	// IDOf names the lease a key belongs to; MemberOf answers only for
@@ -43,6 +42,7 @@ type Config struct {
 // Linux is the backend. It is safe for concurrent use.
 type Linux struct {
 	cfg   Config
+	shim  string // this executable, which runs Shim when argv[1] is "shim"
 	sd    *manager
 	mgrCg string // the user manager's cgroup, e.g. /user.slice/user-1001.slice/user@1001.service
 	base  string // /sys/fs/cgroup + mgrCg + /<prefix>.slice
@@ -78,12 +78,9 @@ func New(cfg Config) (*Linux, error) {
 	if cfg.Prefix == "" {
 		cfg.Prefix = "lease"
 	}
-	if cfg.Shim == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return nil, err
-		}
-		cfg.Shim = exe
+	shim, err := os.Executable()
+	if err != nil {
+		return nil, err
 	}
 	for _, path := range cfg.Skip { // match the executable as /proc/<pid>/exe names it
 		if real, err := filepath.EvalSymlinks(string(path)); err == nil && real != string(path) {
@@ -102,7 +99,7 @@ func New(cfg Config) (*Linux, error) {
 		return nil, err
 	}
 	return &Linux{
-		cfg: cfg, sd: sd, mgrCg: mgr, base: "/sys/fs/cgroup" + mgr + "/" + cfg.Prefix + ".slice",
+		cfg: cfg, shim: shim, sd: sd, mgrCg: mgr, base: "/sys/fs/cgroup" + mgr + "/" + cfg.Prefix + ".slice",
 		stamps: map[int]stamp{}, exits: map[int]*exitBox{},
 	}, nil
 }
@@ -182,7 +179,7 @@ func (p *Linux) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.ProcH
 			files[i] = null
 		}
 	}
-	proc, err := os.StartProcess(p.cfg.Shim, []string{"lease", "shim"}, &os.ProcAttr{
+	proc, err := os.StartProcess(p.shim, []string{"lease", "shim"}, &os.ProcAttr{
 		Dir: string(s.Dir), Env: platform.StepEnv(s.Env, p.cfg.Root, k, step, p.cfg.DropEnv), Files: files,
 		Sys: &syscall.SysProcAttr{Setsid: true},
 	})

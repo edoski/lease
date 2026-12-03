@@ -160,7 +160,7 @@ func (d *Daemon) jobInputs(plan core.FrozenPlan) (map[string]core.Hash, error) {
 }
 
 // inputsOf is a use's inputs hashes: the lease's own checkout, read now.
-func (d *Daemon) inputsOf(l *core.Lease, _ *wire.Context) map[string]core.Hash {
+func (d *Daemon) inputsOf(l *core.Lease) map[string]core.Hash {
 	in, _ := d.jobInputs(l.Plan)
 	return in
 }

@@ -408,7 +408,7 @@ func (d *Daemon) hook(k core.Key, step string, h core.Hook, vars []core.EnvVar, 
 	if within <= 0 {
 		within = time.Duration(core.MaxStopWithin) * time.Second
 	}
-	ph, exit, err := d.spawn(k, step+".stop", core.AbsPath(argv[0]), h.Argv, vars, cwd, nil)
+	_, exit, err := d.spawn(k, step+".stop", core.AbsPath(argv[0]), h.Argv, vars, cwd, nil)
 	if err != nil {
 		d.logf("hook %s/%s: %v", k, step, err)
 		return nil // a hook that cannot start leaves nothing; the stop goes on
@@ -418,7 +418,6 @@ func (d *Daemon) hook(k core.Key, step string, h core.Hook, vars []core.EnvVar, 
 	case <-time.After(within): // the hook's bound
 		d.logf("hook %s/%s overran %s", k, step, within)
 	}
-	_ = ph
 	if err := d.p.Kill(k, step+".stop", "KILL", 0); err != nil { // what the hook left
 		return fmt.Errorf("stop hook: %w", err)
 	}

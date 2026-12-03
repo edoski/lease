@@ -24,7 +24,6 @@ const (
 	OpLogs   = "logs"   // a lease's step logs
 	OpOwns   = "owns"   // the kill guard's lookup: which leased pids belong to whom
 	OpAPI    = "api"    // lease-client/1, from a member of a lease
-	OpPing   = "ping"   // activation check
 	OpState  = "state"  // the daemon's own view, for the test suite
 	OpDoctor = "doctor" // what lease doctor needs from the daemon
 )
@@ -52,13 +51,12 @@ type Request struct {
 	Admitted string   `json:"admitted,omitempty"` // the call whose TMPDIR the caller carried
 
 	// ls, why, logs, owns
-	All  bool     `json:"all,omitempty"`
-	What string   `json:"what,omitempty"`
-	Step string   `json:"step,omitempty"`
-	Tail int      `json:"tail,omitempty"`
-	Grep string   `json:"grep,omitempty"`
-	Pids []int    `json:"pids,omitempty"`
-	Keys []string `json:"keys,omitempty"`
+	All  bool   `json:"all,omitempty"`
+	What string `json:"what,omitempty"`
+	Step string `json:"step,omitempty"`
+	Tail int    `json:"tail,omitempty"`
+	Grep string `json:"grep,omitempty"`
+	Pids []int  `json:"pids,omitempty"`
 
 	// api
 	Method string          `json:"method,omitempty"`
@@ -105,7 +103,6 @@ type Reply struct {
 	Ready   string          `json:"ready,omitempty"` // how the lease became ready
 	Load    string          `json:"load,omitempty"`  // <1-min load>/<cores>
 	Ports   []uint16        `json:"ports,omitempty"`
-	Call    string          `json:"call,omitempty"` // open: the call's id
 	Tmp     string          `json:"tmp,omitempty"`  // open: the call's TMPDIR
 	Exit    *int            `json:"exit,omitempty"` // exec: the command's exit code
 	Stopped []string        `json:"stopped,omitempty"`
@@ -124,8 +121,7 @@ type Conn struct {
 
 func NewConn(c *net.UnixConn) *Conn { return &Conn{c: c} }
 
-func (c *Conn) Close() error       { return c.c.Close() }
-func (c *Conn) Raw() *net.UnixConn { return c.c }
+func (c *Conn) Close() error { return c.c.Close() }
 
 // Read returns the next line's object decoded into v.
 func (c *Conn) Read(v any) error {

@@ -417,7 +417,7 @@ func pct(ms []float64, q float64) float64 {
 // listenerBench times ListenerOf over eve-shaped members (P1's shape).
 func (c *checker) listenerBench() {
 	p, err := linux.New(linux.Config{
-		Root: core.AbsPath(filepath.Join(c.dir, "root")), Prefix: prefix, Shim: c.bin,
+		Root: core.AbsPath(filepath.Join(c.dir, "root")), Prefix: prefix,
 		IDOf: func(k core.Key) (core.LeaseID, bool) { return core.LeaseID("l-" + string(k)), true },
 	})
 	if err != nil {

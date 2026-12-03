@@ -50,7 +50,6 @@ type File interface {
 type Log struct {
 	f       File
 	size    int64
-	syncs   uint64
 	dropped int64
 }
 
@@ -76,16 +75,12 @@ func (l *Log) Append(recs []core.Effect, sync bool) error {
 		}
 	}
 	if sync {
-		l.syncs++
 		if err := l.f.Sync(); err != nil {
 			return fmt.Errorf("journal: fsync: %w", err)
 		}
 	}
 	return nil
 }
-
-// Syncs counts the fsyncs this log has issued.
-func (l *Log) Syncs() uint64 { return l.syncs }
 
 // Dropped is how many bytes Open cut off after the last valid record.
 func (l *Log) Dropped() int64 { return l.dropped }

@@ -21,7 +21,7 @@ func TestDescriptorsTravelWithTheirRequest(t *testing.T) {
 	if err := ca.Write(Request{ID: 7, Op: OpOpen, Exec: "x-abcde", Argv: []string{"/bin/true"}}, int(w.Fd()), int(w.Fd()), int(w.Fd())); err != nil {
 		t.Fatal(err)
 	}
-	ca.Write(Request{ID: 8, Op: OpPing})
+	ca.Write(Request{ID: 8, Op: OpLs})
 	var got Request
 	if err := cb.Read(&got); err != nil || got.ID != 7 || got.Exec != "x-abcde" {
 		t.Fatalf("read %+v %v", got, err)

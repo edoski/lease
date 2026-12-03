@@ -430,8 +430,6 @@ func (d *Daemon) snapshot(st *core.State) snap {
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
-func dirExists(p string) bool { fi, err := os.Lstat(p); return err == nil && fi.IsDir() }
-
 func exec1(name string, args ...string) (string, error) {
 	out, err := exec.Command(name, args...).Output()
 	return string(out), err
