@@ -118,25 +118,12 @@ func (d *Daemon) logPath(k core.Key, step string) string {
 	return filepath.Join(d.leaseDir(k), ".logs", step+".log")
 }
 
-// env is a step's environment: PATH, then the login variables from the
-// daemon's own, then the step's, TMPDIR last (§5.2).
+// env is a step's environment as the core built it from nothing (§5.2): the
+// plan's PATH and the caller's login variables, the step's, TMPDIR last.
 func env(vars []core.EnvVar) []string {
-	out := []string{}
-	rest := vars
-	if len(vars) > 0 && vars[0].Key == "PATH" {
-		out = append(out, "PATH="+string(vars[0].Value))
-		rest = vars[1:]
-	}
-	for _, k := range []string{"HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ"} {
-		if slices.ContainsFunc(rest, func(v core.EnvVar) bool { return v.Key == k }) {
-			continue
-		}
-		if v, ok := os.LookupEnv(k); ok {
-			out = append(out, k+"="+v)
-		}
-	}
-	for _, v := range rest {
-		out = append(out, v.Key+"="+string(v.Value))
+	out := make([]string, len(vars))
+	for i, v := range vars {
+		out[i] = v.Key + "=" + string(v.Value)
 	}
 	return out
 }
