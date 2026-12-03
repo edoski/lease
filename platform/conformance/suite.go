@@ -603,7 +603,7 @@ func (s *suite) listenerOf(t *testing.T) {
 		ports[uint16(port)] = h.Pid
 		s.spawn(t, p, k, "web", nil, "sleep")
 	}
-	s.outside(t, s.h.Helper, nil, "listen", filepath.Join(dir, "foreign"))
+	fl := s.outside(t, s.h.Helper, nil, "listen", filepath.Join(dir, "foreign"))
 	foreign, _ := strconv.Atoi(waitFile(t, filepath.Join(dir, "foreign")))
 	ms, err := p.Members(k)
 	if err != nil {
@@ -634,7 +634,27 @@ func (s *suite) listenerOf(t *testing.T) {
 		mismatches++
 		t.Errorf("free port %d found on %d", free, pid)
 	}
+	// `lease why <port>` of a port no lease claims: over every process
+	procs, err := p.Procs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pid, ok := p.ListenerOf(uint16(foreign), procHandles(procs)); !ok || pid != fl.Process.Pid {
+		mismatches++
+		t.Errorf("the foreign port %d over every process: %d %v, want %d", foreign, pid, ok, fl.Process.Pid)
+	}
+	if i := slices.IndexFunc(procs, func(x platform.Proc) bool { return x.H.Pid == fl.Process.Pid }); i < 0 || procs[i].Name != filepath.Base(s.h.Helper) {
+		t.Errorf("Procs names pid %d %+v, want %s", fl.Process.Pid, procs[max(i, 0)], filepath.Base(s.h.Helper))
+	}
 	t.Logf("ListenerOf: %d ports, %d mismatches against the OS", len(ports)+2, mismatches)
+}
+
+func procHandles(ps []platform.Proc) []core.ProcHandle {
+	out := make([]core.ProcHandle, len(ps))
+	for i, x := range ps {
+		out[i] = x.H
+	}
+	return out
 }
 
 func freePort(t *testing.T) uint16 {

@@ -594,6 +594,26 @@ func (p *Linux) Watch(h core.ProcHandle) <-chan core.ExitInfo {
 	return ch
 }
 
+// Procs is every live process /proc shows; another user's reads with
+// what its owner lets this user read.
+func (p *Linux) Procs() ([]platform.Proc, error) {
+	scopes, err := p.scopes()
+	if err != nil {
+		return nil, err
+	}
+	pids, err := allPids()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]platform.Proc, 0, len(pids))
+	for _, pid := range pids {
+		if x, ok := p.proc(pid, scopes); ok && pid > 1 {
+			out = append(out, x)
+		}
+	}
+	return out, nil
+}
+
 // ---------- ListenerOf ----------
 
 // ListenerOf matches the sockets of the given processes, each still the

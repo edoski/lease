@@ -289,6 +289,9 @@ func (d *Darwin) Watch(h core.ProcHandle) <-chan core.ExitInfo {
 	return out
 }
 
+// Procs is the table one scan reads: this user's live processes.
+func (d *Darwin) Procs() ([]platform.Proc, error) { return d.tab.read() }
+
 // ListenerOf reads only the given processes' own sockets (P1: 0.12 ms p50
 // over 31 members), and answers only a process still the same.
 func (d *Darwin) ListenerOf(port uint16, among []core.ProcHandle) (int, bool) {

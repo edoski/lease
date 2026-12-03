@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -176,23 +175,23 @@ func (d View) Why(st *core.State, what string) string {
 			switch m := m.(type) {
 			case core.LeaseMark:
 				if l := st.Leases[m.ID]; l != nil {
-					return fmt.Sprintf("pid %d (%s) is step %s of %s\n%s", n, machine.ProcName(h.Pid), m.Step, m.ID, d.whyLease(st, l))
+					return fmt.Sprintf("pid %d (%s) is step %s of %s\n%s", n, d.name(h.Pid), m.Step, m.ID, d.whyLease(st, l))
 				}
 			case core.CallMark:
 				owner := "?"
 				if c := st.Calls[m.ID]; c != nil {
 					owner = c.Owner.String()
 				}
-				return fmt.Sprintf("pid %d (%s) runs in call %s of %s\n", n, machine.ProcName(h.Pid), m.ID, owner)
+				return fmt.Sprintf("pid %d (%s) runs in call %s of %s\n", n, d.name(h.Pid), m.ID, owner)
 			}
 		}
 		if n <= 65535 {
-			if pid, cmd := portListener(uint16(n)); pid > 0 {
+			if pid, cmd := d.portListener(uint16(n)); pid > 0 {
 				return fmt.Sprintf("not leased: port %d answers from pid %d (%s)\n", n, pid, cmd)
 			}
 		}
-		if _, err := os.FindProcess(n); err == nil && machine.ProcName(n) != "?" && machine.ProcName(n) != "" {
-			return fmt.Sprintf("not leased: pid %d (%s)\n", n, machine.ProcName(n))
+		if name := d.name(n); name != "?" {
+			return fmt.Sprintf("not leased: pid %d (%s)\n", n, name)
 		}
 		return fmt.Sprintf("not leased: nothing answers on %d\n", n)
 	}
@@ -414,14 +413,37 @@ func Size(dir string) int64 {
 	return n
 }
 
-// portListener is the OS's own answer for a port no lease claims.
-func portListener(port uint16) (int, string) {
-	out, err := exec.Command("lsof", "-nP", "-t", "-iTCP:"+strconv.Itoa(int(port)), "-sTCP:LISTEN").Output()
+// portListener is the process of this user's that listens on a port no
+// lease claims, and its name, over every live process.
+func (d View) portListener(port uint16) (int, string) {
+	procs, err := d.Platform.Procs()
 	if err != nil {
 		return 0, ""
 	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(strings.Split(string(out), "\n")[0]))
-	return pid, machine.ProcName(pid)
+	hs := make([]core.ProcHandle, len(procs))
+	for i, p := range procs {
+		hs[i] = p.H
+	}
+	pid, ok := d.Platform.ListenerOf(port, hs)
+	if !ok {
+		return 0, ""
+	}
+	return pid, nameIn(procs, pid)
+}
+
+// name is a live process's command name, "?" for none.
+func (d View) name(pid int) string {
+	procs, _ := d.Platform.Procs()
+	return nameIn(procs, pid)
+}
+
+func nameIn(procs []platform.Proc, pid int) string {
+	for _, p := range procs {
+		if p.H.Pid == pid && p.Name != "" {
+			return p.Name
+		}
+	}
+	return "?"
 }
 
 // Short is a commit's first seven characters.

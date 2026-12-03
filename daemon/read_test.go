@@ -46,7 +46,7 @@ func TestTheReadVerbsOnALiveLease(t *testing.T) {
 		"holders: none; want: run; idle 0s\n", "resolved: major=17\n",
 		fmt.Sprintf("  postgres     up, pid %d\n", pid), "  pg           port "+port+"\n", "folder: "+dir+"\n")
 	has("why <pid>", read(wire.Request{Op: wire.OpWhy, What: strconv.Itoa(pid)}),
-		fmt.Sprintf("pid %d (?) is step postgres of %s\nlease %s", pid, id, id))
+		fmt.Sprintf("pid %d (postgres) is step postgres of %s\nlease %s", pid, id, id))
 	has("why <port>", read(wire.Request{Op: wire.OpWhy, What: port}), fmt.Sprintf("port %s is claimed by %s\nlease %s", port, id, id))
 	has("why <path>", read(wire.Request{Op: wire.OpWhy, What: filepath.Join(dir, "data")}), filepath.Join(dir, "data")+" is in "+id+"'s folder\n")
 	if got := read(wire.Request{Op: wire.OpWhy, What: string(r.bin)}); got != "not leased: "+r.bin+"\n" {

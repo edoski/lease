@@ -84,8 +84,8 @@ func (f *Platform) Kills() []string {
 	return slices.Clone(f.kills)
 }
 
-// Procs is every process spawned or started so far, in pid order.
-func (f *Platform) Procs() []*Proc {
+// All is every process spawned or started so far, in pid order.
+func (f *Platform) All() []*Proc {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []*Proc
@@ -294,10 +294,9 @@ func (f *Platform) KillCall(c core.CallID, groups []core.ProcHandle, sig core.Si
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.kills = append(f.kills, "call "+string(c)+" "+string(sig)+" "+grace.String())
-	var procs []platform.Proc
+	procs := f.table()
 	marked := map[int]platform.Member{}
 	for _, p := range f.live() {
-		procs = append(procs, platform.Proc{H: p.H, Pgid: p.Pgid, Name: p.Name()})
 		if key, step, call, ok := p.mark(f); ok {
 			marked[p.H.Pid] = platform.Member{H: p.H, Name: p.Name(), Tag: platform.Tag{Key: key, Step: step, Call: call}}
 		}
@@ -312,6 +311,23 @@ func (f *Platform) KillCall(c core.CallID, groups []core.ProcHandle, sig core.Si
 		f.procs[m.H.Pid].end(core.ExitInfo{Code: 128 + int(s), Signal: sig})
 	}
 	return found, nil
+}
+
+// Procs is the fake's live processes.
+func (f *Platform) Procs() ([]platform.Proc, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.table(), nil
+}
+
+// table is the live processes as a platform reads them, with f.mu held.
+func (f *Platform) table() []platform.Proc {
+	var out []platform.Proc
+	for _, p := range f.live() {
+		tmp := p.Getenv("TMPDIR")
+		out = append(out, platform.Proc{H: p.H, Pgid: p.Pgid, Name: p.Name(), Exe: string(p.Spec.Exe), Env: true, Tmpdir: tmp})
+	}
+	return out
 }
 
 // Watch reports h's exit once; at once if h is no process of the fake's,

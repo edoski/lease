@@ -16,7 +16,8 @@ import (
 )
 
 // Platform is §6's ten operations, plus KillCall, the kill by a call's mark
-// that §2.3's call cleanup needs, and Peer, §5.4's reading of a client. Membership follows §6's four rules in
+// that §2.3's call cleanup needs, Peer, §5.4's reading of a client, and
+// Procs, the process table `lease why` reads. Membership follows §6's four rules in
 // order: the daemon's own stamp, the cgroup (Linux), a readable TMPDIR, then
 // the closure over parents and process-group leaders for an unreadable
 // environment. A process whose executable, or an ancestor's, is in machine
@@ -50,6 +51,9 @@ type Platform interface {
 	Peer(c *net.UnixConn) (core.ProcHandle, error)
 	// Same reports whether h is still this pid with this start time.
 	Same(h core.ProcHandle) bool
+	// Procs is every live process of this user, as the platform reads it:
+	// what `lease why` names for a pid or a port no lease claims.
+	Procs() ([]Proc, error)
 	// ListenerOf finds which of among owns a socket listening on port; only
 	// those processes' own sockets count.
 	ListenerOf(port uint16, among []core.ProcHandle) (pid int, ok bool)

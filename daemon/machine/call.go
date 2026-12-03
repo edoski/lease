@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -186,13 +185,4 @@ func (m *Machine) stepMembers(k core.Key, step string) []core.ProcHandle {
 		}
 	}
 	return out
-}
-
-// ProcName is a process's command name, for messages.
-func ProcName(pid int) string {
-	b, err := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return "?"
-	}
-	return filepath.Base(strings.TrimSpace(string(b)))
 }

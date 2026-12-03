@@ -223,7 +223,7 @@ func (r *rig) lease(id string) core.Lease {
 // procs is the live fake processes of a lease's step.
 func (r *rig) procs(key core.Key, step string) []*fake.Proc {
 	var out []*fake.Proc
-	for _, p := range r.p.Procs() {
+	for _, p := range r.p.All() {
 		if p.Alive() && p.Getenv("TMPDIR") == string(core.TmpDir(r.root, key, step)) {
 			out = append(out, p)
 		}
