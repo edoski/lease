@@ -77,7 +77,7 @@ type Daemon struct {
 	until     []*pending           // stop and rm, answered once done
 	owners    *owners
 	members   map[core.Key][]core.ProcHandle // the last scan's members, for I8
-	samp      sampler                        // heavy work's CPU (heavy.go)
+	samp      sampler                        // every call's CPU, recorded (sampler.go)
 	work      workBook                       // <root>/work.json, read at first need
 	exiting   bool
 

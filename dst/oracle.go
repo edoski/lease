@@ -555,26 +555,20 @@ func (o *oracle) quiet() {
 	}
 }
 
-// admission checks I17: a quiet held never runs beside heavy work from
-// outside its tree; calls are admitted in arrival order; each heavy call
-// admitted beside other heavy work fits what the machine had free; and the
-// queue's head waits only for a reason.
+// admission checks I17: a held quiet never runs beside a run from outside
+// its tree (an exec waits for its lease, not for quiet); quiet is held in
+// arrival order; and the queue's head waits only while work from outside
+// its tree runs.
 func (o *oracle) admission(in core.Input, before snap) {
 	s, st := o.s, o.s.st
-	var quiet, heavy []*core.Call
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
-		switch st.Calls[id].Admission.(type) {
-		case core.QuietHeld:
-			quiet = append(quiet, st.Calls[id])
-		case core.HeavyRunning:
-			heavy = append(heavy, st.Calls[id])
-		case core.Light, core.QuietWaiting, core.HeavyWaiting:
+		q := st.Calls[id]
+		if _, held := q.Admission.(core.QuietHeld); !held {
+			continue
 		}
-	}
-	for _, q := range quiet {
-		for _, h := range heavy {
-			if !core.InTree(st, h, q.ID) {
-				s.violate("I17", "quiet %s held while heavy %s runs outside its tree", q.ID, h.ID)
+		for _, c := range slices.Sorted(maps.Keys(st.Calls)) {
+			if o.runs(c) && o.outside(c, id) {
+				s.violate("I17", "quiet %s held while %s runs outside its tree", id, c)
 				return
 			}
 		}
@@ -584,7 +578,6 @@ func (o *oracle) admission(in core.Input, before snap) {
 	if op, ok := in.(core.Open); ok && !before.calls[op.Call.ID] {
 		order = append(slices.Clone(order), op.Call.ID)
 	}
-	var granted []core.CallID
 	waiting := core.CallID("")
 	for _, id := range order {
 		c := st.Calls[id]
@@ -592,64 +585,63 @@ func (o *oracle) admission(in core.Input, before snap) {
 			continue
 		}
 		switch c.Admission.(type) {
-		case core.QuietHeld, core.HeavyRunning:
+		case core.QuietHeld:
 			if waiting != "" {
-				s.violate("I17", "%s admitted ahead of %s, which queued before it", id, waiting)
+				s.violate("I17", "%s held ahead of %s, which queued before it", id, waiting)
 				return
 			}
-			granted = append(granted, id)
-		case core.QuietWaiting, core.HeavyWaiting:
+		case core.QuietWaiting:
 			if waiting == "" {
 				waiting = id
 			}
 		case core.Light:
 		}
 	}
-	avail, others := st.Capacity.IdleMilli, false
-	for _, h := range heavy {
-		if !slices.Contains(granted, h.ID) {
-			avail -= max(0, h.Admission.(core.HeavyRunning).Demand-st.Capacity.Using[h.ID])
-			others = true
-		}
-	}
-	for _, id := range granted {
-		h, ok := st.Calls[id].Admission.(core.HeavyRunning)
-		if !ok {
-			continue
-		}
-		if others && avail < h.Demand {
-			s.violate("I17", "heavy %s admitted for %d milli-cores with %d free", id, h.Demand, avail)
-			return
-		}
-		avail -= h.Demand
-		others = true
-	}
 	if len(st.Queue) == 0 {
 		return
 	}
 	head := st.Calls[st.Queue[0]]
-	switch a := head.Admission.(type) {
-	case core.HeavyWaiting:
-		switch {
-		case len(quiet) > 0:
-		case len(heavy) == 0:
-			s.violate("I17", "heavy %s waits at the head with nothing quiet or heavy running", head.ID)
-		case core.Available(st) >= a.Demand:
-			s.violate("I17", "heavy %s waits at the head for %d milli-cores with %d free", head.ID, a.Demand, core.Available(st))
-		}
-	case core.QuietWaiting:
-		if len(quiet)+len(heavy) == 0 && !o.anyWork(st) {
-			s.violate("I17", "quiet %s waits at the head with nothing running", head.ID)
-		}
-	case core.Light, core.QuietHeld, core.HeavyRunning:
-		s.violate("I17", "%s is queued, admitted or light", head.ID)
+	if _, waiting := head.Admission.(core.QuietWaiting); !waiting {
+		s.violate("I17", "%s is queued, held or light", head.ID)
+		return
+	}
+	if !o.outsideWork(st, head) {
+		s.violate("I17", "quiet %s waits at the head with nothing outside its tree running", head.ID)
 	}
 }
 
-// anyWork: a call runs or a lease starts.
-func (o *oracle) anyWork(st *core.State) bool {
+// runs: run c's open was answered and its CLI lives. A call the core
+// rebuilt at a restart reads as running until its CLI re-attaches; this is
+// what the CLI was told.
+func (o *oracle) runs(id core.CallID) bool {
+	c := o.s.calls[id]
+	return c != nil && c.in && c.proc.alive && o.s.st.Calls[id].Exec == ""
+}
+
+// outside: call c is from outside root's tree. A call whose parent ended
+// is that parent's work, stopping with its mark: never outside.
+func (o *oracle) outside(c, root core.CallID) bool {
+	st := o.s.st
+	for i := 0; i < 64; i++ {
+		if c == root {
+			return false
+		}
+		x := st.Calls[c]
+		if x == nil {
+			return false
+		}
+		if x.Admitted == "" {
+			return true
+		}
+		c = x.Admitted
+	}
+	return false
+}
+
+// outsideWork: a call runs, or a lease starts, from outside head's tree.
+func (o *oracle) outsideWork(st *core.State, head *core.Call) bool {
 	for _, c := range st.Calls {
-		if core.Running(st, c) {
+		if core.Running(st, c) && !core.InTree(st, c, head.ID) {
 			return true
 		}
 	}

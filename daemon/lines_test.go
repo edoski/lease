@@ -666,16 +666,6 @@ run = ["${frob}"]
 		},
 		run("run", "--quiet", "--max", "0.2", "--", "true"),
 	}},
-	{name: "waiting for heavy work", steps: []func(*lines){
-		func(h *lines) {
-			h.deliver(core.Open{Req: 0, Call: core.Call{ID: "1@1", Owner: mustOwner("test:other")}, Ask: core.HeavyWaiting{Work: "render", Demand: 8000}})
-			h.deliver(core.Capacity{Cores: 8, IdleMilli: 1000})
-		},
-		run("run", "--heavy", "--max", "0.2", "--", "true"),
-	}},
-	{name: "heavy and quiet, work without heavy", steps: []func(*lines){
-		run("run", "--heavy", "--quiet", "--", "true"), run("run", "--work", "render", "--", "true"),
-	}},
 	{name: "stop and rm by another owner, held, deleting", toml: devToml, steps: []func(*lines){
 		run("get", "dev"),
 		as("test:o2"), func(h *lines) { h.cli("stop", string(h.lease("dev"))) }, func(h *lines) { h.cli("get", string(h.lease("dev"))) },

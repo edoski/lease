@@ -559,18 +559,18 @@ type Call struct {
 	Stuck     *Cause `json:",omitempty"` // an ended call whose stop failed; the next start retries it
 }
 
-// Milli is CPU in thousandths of a core: 1000 is one core kept busy.
+// Milli is CPU in thousandths of a core: 1000 is one core kept busy. The
+// daemon records each call's use in it (§4.4); nothing in the core reads it.
 type Milli int
 
 //go-sumtype:decl Admission
 
 // Admission is a call's class and where it stands in admission (§4.4).
-// Light work never waits on the machine; quiet work runs alone; heavy work
-// runs as much at once as the machine has room for.
+// Light work never waits on the machine; quiet work runs alone.
 type Admission interface{ admission() }
 
-// Light: neither --quiet nor --heavy, or a call inside a running call's
-// tree, whose admission covers it (I15).
+// Light: no --quiet, or a call inside a running call's tree, whose
+// admission covers it (I15).
 type Light struct{}
 
 // QuietWaiting and QuietHeld: --quiet, queued, then holding the one
@@ -578,42 +578,17 @@ type Light struct{}
 type QuietWaiting struct{}
 type QuietHeld struct{ Since Instant }
 
-// HeavyWaiting and HeavyRunning: --heavy, queued, then running. Work names
-// what the call runs; Demand is the CPU the daemon expects it to use, from
-// what it learned of Work, or the machine's every core when it knows none.
-type HeavyWaiting struct {
-	Work   string
-	Demand Milli
-}
-type HeavyRunning struct {
-	Since  Instant
-	Work   string
-	Demand Milli
-}
-
 func (Light) admission()        {}
 func (QuietWaiting) admission() {}
 func (QuietHeld) admission()    {}
-func (HeavyWaiting) admission() {}
-func (HeavyRunning) admission() {}
 
 //go-sumtype:decl Ask
 
-// Ask is what an Open asks for: Light, QuietWaiting or HeavyWaiting.
+// Ask is what an Open asks for: Light or QuietWaiting.
 type Ask interface{ ask() }
 
 func (Light) ask()        {}
 func (QuietWaiting) ask() {}
-func (HeavyWaiting) ask() {}
-
-// Capacity is the machine's CPU as the daemon last sampled it, over the
-// last interval: its cores, the CPU nobody used, and what each running
-// heavy call's tree used (§4.4).
-type Capacity struct {
-	Cores     int
-	IdleMilli Milli
-	Using     map[CallID]Milli
-}
 
 // Claim: exactly one of Lease or Call is set.
 type Claim struct {
@@ -639,8 +614,7 @@ type State struct {
 	Batch   uint64 // the last owner batch sent (§5.3)
 
 	// Not journaled: they die with the daemon's connections and sources.
-	Queue      []CallID // quiet and heavy calls waiting for admission, in arrival order
-	Capacity   Capacity // the last sample (Capacity); zero until one arrives
+	Queue      []CallID // quiet calls waiting for admission, in arrival order
 	Waits      map[LeaseID][]Wait
 	CallWaits  map[CallID]ReqID    // an open waiting for quiet or its exec lease
 	ending     map[CallID]Call     // an ended call's record while its StopCall runs or after it failed (Stuck)

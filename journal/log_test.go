@@ -27,7 +27,7 @@ var variants = map[reflect.Type][]any{
 	reflect.TypeFor[core.Probe]():      {core.ProbeNone{}, core.ProbeTCP{}, core.ProbeHTTP{}, core.ProbeCmd{}},
 	reflect.TypeFor[core.NeedTarget](): {core.NeedRecipe{}, core.NeedKind{}},
 	reflect.TypeFor[core.StepRun]():    {core.NotYet{}, core.DirMade{}, core.PortClaimed{}, core.ProcUp{}, core.ProcDown{}, core.JobDone{}, core.ObjectUp{}, core.NeedHeld{}, core.Cloned{}},
-	reflect.TypeFor[core.Admission]():  {core.Light{}, core.QuietWaiting{}, core.QuietHeld{}, core.HeavyWaiting{}, core.HeavyRunning{}},
+	reflect.TypeFor[core.Admission]():  {core.Light{}, core.QuietWaiting{}, core.QuietHeld{}},
 }
 
 // rounds is the most variants any sealed interface has: a lone interface

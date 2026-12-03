@@ -298,10 +298,6 @@ func admissionOut(a core.Admission) union {
 		return tag("waiting", a)
 	case core.QuietHeld:
 		return tag("held", a)
-	case core.HeavyWaiting:
-		return tag("heavy-waiting", a)
-	case core.HeavyRunning:
-		return tag("heavy-running", a)
 	}
 	return union{}
 }
@@ -584,10 +580,6 @@ func admissionIn(u union) (core.Admission, error) {
 		return as[core.QuietWaiting](u)
 	case "held":
 		return as[core.QuietHeld](u)
-	case "heavy-waiting":
-		return as[core.HeavyWaiting](u)
-	case "heavy-running":
-		return as[core.HeavyRunning](u)
 	}
 	return nil, unknown("admission", u)
 }

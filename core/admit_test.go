@@ -54,61 +54,37 @@ func (a *admission) is(want map[CallID]string) {
 	}
 }
 
-func heavy(d Milli) HeavyWaiting { return HeavyWaiting{Work: "render", Demand: d} }
-
-// Heavy work runs as much at once as the machine's free CPU takes; the
-// first always runs, whatever the outside load.
-func TestHeavyRunsWhatFits(t *testing.T) {
+// Light work runs at once, as much of it as is asked: nothing it waits on
+// but quiet (§4.4).
+func TestLightWorkRunsAtOnce(t *testing.T) {
 	a := newAdmission(t)
-	a.deliver(Capacity{Cores: 12, IdleMilli: 12000})
-	a.open("1@1", "", heavy(3000))
-	a.open("2@1", "", heavy(3000))
-	a.open("3@1", "", heavy(3000))
-	a.open("4@1", "", heavy(4000)) // 3000 left
-	a.open("5@1", "", heavy(1000)) // fits, but never overtakes 4@1
-	a.is(map[CallID]string{"1@1": "HeavyRunning", "2@1": "HeavyRunning", "3@1": "HeavyRunning", "4@1": "HeavyWaiting", "5@1": "HeavyWaiting"})
-
-	// the three ramped to 2000 each: what they did not yet use stays theirs
-	a.deliver(Capacity{Cores: 12, IdleMilli: 6000, Using: map[CallID]Milli{"1@1": 2000, "2@1": 2000, "3@1": 2000}})
-	a.is(map[CallID]string{"4@1": "HeavyWaiting"}) // 6000 - 3×1000 = 3000 free
-	a.deliver(Capacity{Cores: 12, IdleMilli: 7500, Using: map[CallID]Milli{"1@1": 3000, "2@1": 2500, "3@1": 3000}})
-	a.is(map[CallID]string{"4@1": "HeavyRunning", "5@1": "HeavyRunning"}) // 7000 free: 4000, then 1000
-
-	a.deliver(End{Call: "1@1"})
-	a.is(map[CallID]string{"1@1": "gone"})
-	if len(a.s.Queue) != 0 {
-		t.Fatalf("queue %v", a.s.Queue)
+	for _, id := range []CallID{"1@1", "2@1", "3@1", "4@1"} {
+		a.open(id, "", Light{})
+	}
+	a.is(map[CallID]string{"1@1": "Light", "2@1": "Light", "3@1": "Light", "4@1": "Light"})
+	for _, id := range []CallID{"1@1", "2@1", "3@1", "4@1"} {
+		if !a.ans[id] {
+			t.Fatalf("%s waits with no quiet around", id)
+		}
 	}
 }
 
-func TestHeavyFirstRunsUnderOutsideLoad(t *testing.T) {
+// Quiet waits for running work to drain, and light work waits while a
+// quiet is queued or held.
+func TestQuietDrainsRunningWork(t *testing.T) {
 	a := newAdmission(t)
-	a.deliver(Capacity{Cores: 12, IdleMilli: 200})
-	a.open("1@1", "", heavy(12000))
-	a.open("2@1", "", heavy(500))
-	a.is(map[CallID]string{"1@1": "HeavyRunning", "2@1": "HeavyWaiting"})
-	a.deliver(End{Call: "1@1"})
-	a.is(map[CallID]string{"2@1": "HeavyRunning"})
-}
-
-// Quiet waits for heavy work to drain, heavy work queued after it waits
-// for it, and light work waits while a quiet is queued or held.
-func TestQuietDrainsHeavy(t *testing.T) {
-	a := newAdmission(t)
-	a.deliver(Capacity{Cores: 12, IdleMilli: 12000})
-	a.open("1@1", "", heavy(2000))
+	a.open("1@1", "", Light{})
 	a.open("2@1", "", QuietWaiting{})
-	a.open("3@1", "", heavy(1000))
-	a.open("4@1", "", Light{})
-	a.is(map[CallID]string{"1@1": "HeavyRunning", "2@1": "QuietWaiting", "3@1": "HeavyWaiting", "4@1": "Light"})
-	if a.ans["4@1"] {
+	a.open("3@1", "", Light{})
+	a.is(map[CallID]string{"1@1": "Light", "2@1": "QuietWaiting", "3@1": "Light"})
+	if a.ans["3@1"] {
 		t.Fatal("light work ran past a queued quiet")
 	}
 	a.deliver(End{Call: "1@1"})
-	a.is(map[CallID]string{"2@1": "QuietHeld", "3@1": "HeavyWaiting"})
+	a.is(map[CallID]string{"2@1": "QuietHeld", "3@1": "Light"})
 	a.deliver(End{Call: "2@1"})
-	a.is(map[CallID]string{"3@1": "HeavyRunning", "4@1": "Light"})
-	if !a.ans["4@1"] {
+	a.is(map[CallID]string{"3@1": "Light"})
+	if !a.ans["3@1"] {
 		t.Fatal("light work still waits with no quiet")
 	}
 }
@@ -117,33 +93,29 @@ func TestQuietDrainsHeavy(t *testing.T) {
 // on nothing, whatever it asks (I15).
 func TestTreeWorkNeverWaits(t *testing.T) {
 	a := newAdmission(t)
-	a.deliver(Capacity{Cores: 12, IdleMilli: 0})
-	a.open("1@1", "", heavy(12000))
+	a.open("1@1", "", QuietWaiting{})
 	a.open("2@1", "", QuietWaiting{})
-	a.open("3@1", "1@1", heavy(12000))
-	a.open("4@1", "1@1", QuietWaiting{})
-	a.open("5@1", "4@1", Light{})
-	a.is(map[CallID]string{"2@1": "QuietWaiting", "3@1": "Light", "4@1": "Light", "5@1": "Light"})
-	for _, id := range []CallID{"3@1", "4@1", "5@1"} {
+	a.open("3@1", "1@1", QuietWaiting{})
+	a.open("4@1", "3@1", Light{})
+	a.is(map[CallID]string{"1@1": "QuietHeld", "2@1": "QuietWaiting", "3@1": "Light", "4@1": "Light"})
+	for _, id := range []CallID{"3@1", "4@1"} {
 		if !a.ans[id] {
 			t.Fatalf("%s waits inside a running tree", id)
 		}
 	}
 }
 
-func TestHeavyWaitingLine(t *testing.T) {
+func TestQuietWaitingLine(t *testing.T) {
 	a := newAdmission(t)
-	a.deliver(Capacity{Cores: 12, IdleMilli: 2500})
-	a.open("1@1", "", heavy(4000))
-	a.open("2@1", "", heavy(4000))
-	a.open("3@1", "", heavy(4000))
+	a.open("1@1", "", Light{})
+	a.open("2@1", "", QuietWaiting{})
 	var line string
-	for _, e := range drive(t, a.s, Expired{Req: 3}) {
+	for _, e := range drive(t, a.s, Expired{Req: 2}) {
 		if r, ok := e.(Reply); ok && r.Refusal != nil {
 			line = r.Refusal.Line()
 		}
 	}
-	want := "lease: waiting: heavy: 1 ahead, 9.5/12 cores busy; next: rerun with run_in_background and --max 3600"
+	want := "lease: waiting: quiet; next: rerun the same command"
 	if line != want {
 		t.Fatalf("got  %s\nwant %s", line, want)
 	}

@@ -126,14 +126,12 @@ func sortedEnding(s *State) []CallID {
 	return ids
 }
 
-// queue queues a quiet or heavy call for admission. A call inside a running
-// call's tree is that call's work, already admitted: it waits on nothing
-// (I15), whatever it asks.
+// queue queues a quiet call for admission. A call inside a running call's
+// tree is that call's work, already admitted: it waits on nothing (I15),
+// whatever it asks.
 func (r *red) queue(c *Call, a Ask) {
 	switch a := a.(type) {
 	case QuietWaiting:
-		c.Admission = a
-	case HeavyWaiting:
 		c.Admission = a
 	case Light, nil:
 		return
@@ -145,17 +143,17 @@ func (r *red) queue(c *Call, a Ask) {
 	r.s.Queue = append(r.s.Queue, c.ID)
 }
 
-// admit walks the queue in arrival order and admits each call the machine
-// has room for, stopping at the first that must wait: nothing overtakes
-// (§4.4). Then it answers every call it lets in.
+// admit holds the queue's head once no work from outside its tree runs,
+// in arrival order: nothing overtakes (§4.4). Then it answers every call it
+// lets in.
 func (r *red) admit() {
 	s := r.s
-	avail := r.available()
 	for len(s.Queue) > 0 {
 		c := s.Calls[s.Queue[0]]
-		if !r.grant(c, &avail) {
+		if r.outsideWork(c) { // guard:I17
 			break
 		}
+		c.Admission = QuietHeld{Since: s.now}
 		s.Queue = s.Queue[1:]
 		r.calls = append(r.calls, JournalCall{Call: c.Clone()})
 	}
@@ -170,8 +168,8 @@ func (r *red) admit() {
 			continue // an exec answers when its command starts
 		}
 		switch c.Admission.(type) {
-		case QuietHeld, HeavyRunning:
-		case QuietWaiting, HeavyWaiting:
+		case QuietHeld:
+		case QuietWaiting:
 			continue
 		case Light:
 			if !r.lightAdmitted(c) {
@@ -184,67 +182,9 @@ func (r *red) admit() {
 	}
 }
 
-// grant admits the queue's head c if it may run now, out of avail.
-// Quiet runs once no work from outside its tree runs. Heavy work runs while
-// no quiet is held, if it is the only heavy work or the machine has its
-// demand free.
-func (r *red) grant(c *Call, avail *Milli) bool {
-	switch a := c.Admission.(type) {
-	case QuietWaiting:
-		if r.outsideWork(c) {
-			return false
-		}
-		c.Admission = QuietHeld{Since: r.s.now}
-		return true
-	case HeavyWaiting:
-		if r.quietHeld() {
-			return false
-		}
-		fits := false
-		if !r.heavyRunning() { // guard:I17
-			fits = true // the first always runs: outside load never starves the queue
-		}
-		if *avail >= a.Demand { // guard:I17
-			fits = true
-		}
-		if !fits {
-			return false
-		}
-		*avail -= a.Demand
-		c.Admission = HeavyRunning{Since: r.s.now, Work: a.Work, Demand: a.Demand}
-		return true
-	case Light, QuietHeld, HeavyRunning:
-	}
-	return false // only waiting calls queue
-}
-
-// Available is the CPU free for heavy work: the idle CPU of the last
-// sample, less what each running heavy call is expected to use and did not
-// yet (§4.4).
-func Available(s *State) Milli {
-	avail := s.Capacity.IdleMilli
-	for _, id := range sortedCalls(s) {
-		if h, ok := s.Calls[id].Admission.(HeavyRunning); ok {
-			avail -= max(0, h.Demand-s.Capacity.Using[id])
-		}
-	}
-	return avail
-}
-
-func (r *red) available() Milli { return Available(r.s) }
-
 func (r *red) quietHeld() bool {
 	for _, c := range r.s.Calls {
 		if _, held := c.Admission.(QuietHeld); held {
-			return true
-		}
-	}
-	return false
-}
-
-func (r *red) heavyRunning() bool {
-	for _, c := range r.s.Calls {
-		if _, running := c.Admission.(HeavyRunning); running {
 			return true
 		}
 	}
@@ -271,12 +211,12 @@ func (r *red) lightAdmitted(c *Call) bool {
 // Running: the call was let in and its command may run.
 func Running(s *State, c *Call) bool {
 	switch c.Admission.(type) {
-	case QuietHeld, HeavyRunning:
+	case QuietHeld:
 		return true
 	case Light:
 		_, waiting := s.CallWaits[c.ID]
 		return !waiting
-	case QuietWaiting, HeavyWaiting:
+	case QuietWaiting:
 	}
 	return false
 }

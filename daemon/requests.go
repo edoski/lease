@@ -291,20 +291,8 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	}
 	call := core.Call{ID: id, CLI: peer, Owner: owner, Admitted: core.CallID(r.Admitted)}
 	var ask core.Ask = core.Light{}
-	switch {
-	case r.Quiet && r.Heavy:
-		closeFds(fds)
-		refuse(c, r, core.Refuse(core.ClassRefused, "bad params: --heavy and --quiet exclude each other"))
-		return
-	case r.Quiet:
+	if r.Quiet {
 		ask = core.QuietWaiting{}
-	case r.Heavy:
-		if r.Work == "" || len(r.Work) > 512 {
-			closeFds(fds)
-			refuse(c, r, core.Refuse(core.ClassRefused, "bad params: --heavy needs a work name of 1 to 512 bytes"))
-			return
-		}
-		ask = core.HeavyWaiting{Work: r.Work, Demand: d.demand(r.Work)}
 	}
 	if r.Exec != "" {
 		l := d.leaseOf(r.Exec, owner)
@@ -343,6 +331,7 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	if len(r.Ports) > 0 {
 		d.probeBusy(len(r.Ports) + 8)
 	}
+	d.recordAs(id, r.Work)
 	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Ask: ask})
 	if !known && d.exe.State().Calls[id] != nil {
 		d.watchCall(id, peer)
@@ -634,12 +623,12 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 		refuse(c, r, rf)
 		return
 	}
-	st := view.CopyState(d.exe.State())
+	st, cpu := view.CopyState(d.exe.State()), d.samp.last
 	d.offLoop(func() func() { // the idle exit waits for the reply
 		var out wire.Reply
 		switch r.Op {
 		case wire.OpLs:
-			out.Text = d.view.Ls(st, r.All, owner)
+			out.Text = d.view.Ls(st, r.All, owner, cpu)
 		case wire.OpWhy:
 			out.Text = d.view.Why(st, r.What)
 		case wire.OpLogs:

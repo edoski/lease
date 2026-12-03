@@ -302,25 +302,10 @@ func (r *red) expire(req ReqID) {
 	for c, q := range s.CallWaits {
 		if q == req {
 			delete(s.CallWaits, c)
-			if _, heavy := s.Calls[c].Admission.(HeavyWaiting); heavy {
-				r.refuseWith(req, heavyWaiting(s, c))
-				return
-			}
 			r.refuse(req, "", ClassWaiting, "quiet")
 			return
 		}
 	}
-}
-
-// heavyWaiting is a heavy call's line at --max: how many calls wait ahead
-// of it, and how busy the machine was at the last sample.
-func heavyWaiting(s *State, c CallID) *Refusal {
-	cause := fmt.Sprintf("heavy: %d ahead", slices.Index(s.Queue, c))
-	if cp := s.Capacity; cp.Cores > 0 {
-		used := Milli(cp.Cores*1000) - cp.IdleMilli
-		cause += fmt.Sprintf(", %.1f/%d cores busy", float64(used)/1000, cp.Cores)
-	}
-	return &Refusal{Class: ClassWaiting, Cause: cause, Next: "rerun with run_in_background and --max 3600"}
 }
 
 func sortedWaitIDs(s *State) []LeaseID {

@@ -125,20 +125,13 @@ func run(args []string) int {
 	var targets, ports []string
 	params := map[string]string{}
 	var passed []string
-	quiet, heavy, work := false, false, ""
+	quiet := false
 	max := 0.0
 	for i := 0; i < len(pre); i++ {
 		a := pre[i]
 		switch {
 		case a == "--quiet":
 			quiet = true
-		case a == "--heavy":
-			heavy = true
-		case a == "--work" && i+1 < len(pre):
-			i++
-			work = pre[i]
-		case strings.HasPrefix(a, "--work="):
-			work = strings.TrimPrefix(a, "--work=")
 		case a == "--ports" && i+1 < len(pre):
 			i++
 			ports = append(ports, strings.Split(pre[i], ",")...)
@@ -167,19 +160,11 @@ func run(args []string) int {
 			refused("bad params: unexpected word "+a, "")
 		}
 	}
-	switch {
-	case heavy && quiet:
-		refused("bad params: --heavy and --quiet exclude each other", "lease run --heavy -- <cmd…>, or lease run --quiet -- <cmd…> for timings")
-	case work != "" && !heavy:
-		refused("bad params: --work names heavy work", "lease run --heavy --work "+work+" -- <cmd…>")
-	case heavy && work == "":
-		work = workOf(cmd)
-	}
 	c := newClient()
 	owner := c.owner()
 	start := time.Now()
 	var load0 *core.LoadStamp
-	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Heavy: heavy, Work: work, Max: max, Admitted: admitted(c.root)}
+	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Work: workOf(cmd), Max: max, Admitted: admitted(c.root)}
 	reattach := func() error {
 		rep := c.do(open, nil, nil)
 		if rep.Refusal != nil {
@@ -242,8 +227,8 @@ func loadAvg(l *core.LoadStamp) string {
 	return l.Avg()
 }
 
-// workOf names heavy work given no --work: the command's program, as PATH
-// finds it, and its first argument.
+// workOf is the key a run's CPU use is recorded by (§4.4): the command's
+// program, as PATH finds it, and its first argument.
 func workOf(cmd []string) string {
 	prog := cmd[0]
 	if p, err := exec.LookPath(prog); err == nil {

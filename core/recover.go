@@ -25,9 +25,9 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 	}
 	for _, id := range sortedCalls(s) {
 		switch s.Calls[id].Admission.(type) {
-		case QuietWaiting, HeavyWaiting:
+		case QuietWaiting:
 			s.Queue = append(s.Queue, id) // arrival order is not journaled
-		case Light, QuietHeld, HeavyRunning:
+		case Light, QuietHeld:
 		}
 	}
 	for i := range leases {

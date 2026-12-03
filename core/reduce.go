@@ -57,8 +57,6 @@ func (r *red) apply(in Input) {
 		r.end(in.Call)
 	case Hint:
 		r.outside()
-	case Capacity:
-		s.Capacity = in
 	case Busy:
 		for _, p := range in.Ports {
 			s.busy[p] = true

@@ -50,8 +50,6 @@ func CopyState(s *core.State) *core.State {
 		out.Ports[p] = c
 	}
 	out.Queue = slices.Clone(s.Queue)
-	out.Capacity = s.Capacity
-	out.Capacity.Using = maps.Clone(s.Capacity.Using)
 	return out
 }
 
@@ -80,9 +78,16 @@ func sorted(st *core.State) []*core.Lease {
 	return ls
 }
 
+// CPU is the machine's CPU over the sampler's last interval, recorded
+// while any call is open (§4.4); zero when none is.
+type CPU struct {
+	Cores int
+	Busy  core.Milli
+}
+
 // Ls: id name state idle exports-head owner age; --all adds every lease,
-// its owner's why, holders, quiet, load and folder size (§4.1).
-func (d View) Ls(st *core.State, all bool, owner core.OwnerURI) string {
+// its owner's why, holders, quiet, the CPU, load and folder size (§4.1).
+func (d View) Ls(st *core.State, all bool, owner core.OwnerURI, cpu CPU) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%-24s %-16s %-9s %-5s %-40s %s\n", "ID", "NAME", "STATE", "IDLE", "EXPORTS", "OWNER")
 	for _, l := range sorted(st) {
@@ -108,45 +113,28 @@ func (d View) Ls(st *core.State, all bool, owner core.OwnerURI) string {
 	}
 	if all {
 		b.WriteString(d.admission(st))
+		if cpu.Cores > 0 {
+			fmt.Fprintf(&b, "cpu: %s/%d cores busy\n", cores(cpu.Busy), cpu.Cores)
+		}
 		fmt.Fprintf(&b, "load: %s\n", d.Platform.Load())
 	}
 	return b.String()
 }
 
-// admission is one line per quiet or heavy call, running first, then the
-// queue in its order, and the machine's last sample while heavy work runs
-// or waits (§4.4).
+// admission is one line per quiet call, held first, then the queue in its
+// order (§4.4).
 func (d View) admission(st *core.State) string {
 	var b strings.Builder
-	heavy := false
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
 		c := st.Calls[id]
-		switch a := c.Admission.(type) {
-		case core.QuietHeld:
+		if a, ok := c.Admission.(core.QuietHeld); ok {
 			fmt.Fprintf(&b, "quiet: %s held %s by %s\n", id, d.ago(a.Since), c.Owner)
-		case core.HeavyRunning:
-			heavy = true
-			fmt.Fprintf(&b, "heavy: %s running %s, work %s, expects %s cores, uses %s, by %s\n",
-				id, d.ago(a.Since), a.Work, cores(a.Demand), cores(st.Capacity.Using[id]), c.Owner)
-		case core.Light, core.QuietWaiting, core.HeavyWaiting:
 		}
 	}
 	for i, id := range st.Queue {
-		c := st.Calls[id]
-		if c == nil {
-			continue
-		}
-		switch a := c.Admission.(type) {
-		case core.QuietWaiting:
+		if c := st.Calls[id]; c != nil {
 			fmt.Fprintf(&b, "quiet: %s waiting, %d ahead, by %s\n", id, i, c.Owner)
-		case core.HeavyWaiting:
-			heavy = true
-			fmt.Fprintf(&b, "heavy: %s waiting, %d ahead, work %s, expects %s cores, by %s\n", id, i, a.Work, cores(a.Demand), c.Owner)
-		case core.Light, core.QuietHeld, core.HeavyRunning:
 		}
-	}
-	if cp := st.Capacity; heavy && cp.Cores > 0 {
-		fmt.Fprintf(&b, "cpu: %s/%d cores busy, %s free for heavy work\n", cores(core.Milli(cp.Cores*1000)-cp.IdleMilli), cp.Cores, cores(max(0, core.Available(st))))
 	}
 	return b.String()
 }

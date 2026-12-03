@@ -10,7 +10,7 @@ The one idea: **`lease` grants, it does not wrap.** A lease is a folder, some po
 
 **eve has two officially supported paths; gtm has one.** On agent machines eve's dev sandbox takes every resource from `lease`. Production, the cloud fixer and lease-less laptops run eve's own mechanism, which moves as is behind one seam in eve and stays documented and tested, with the parity and fixer gates on every change to it (§5.4, §9). Neither production nor the fixer runs `lease`. gtm's sandbox is agent-only, so its own mechanism is deleted and gtm is a pure client. Agents use eight verbs (§4); the sandboxes use the client API (§5.4).
 
-The lifecycle is on demand, with no lifecycle timer. Nothing runs before something asks. Everything stops when no owner or holder needs it: leased processes, containers, the Mac's container services and builder, Postgres clusters, and the daemon itself. Every stop is triggered by an event. The only clocks bound one operation: a step's `ready_within`, a hook's `stop_within`, a command's `--max`. One OS floor sits beside them: on the Mac the daemon lives at least 1 s after its launch, because launchd delays the relaunch of a job that exits sooner (P5). One sampler runs while heavy work runs or waits, and only then: no OS event says that CPU came free, so it reads the machine's CPU once a second for heavy admission (§4.4), and stops with the heavy work.
+The lifecycle is on demand, with no lifecycle timer. Nothing runs before something asks. Everything stops when no owner or holder needs it: leased processes, containers, the Mac's container services and builder, Postgres clusters, and the daemon itself. Every stop is triggered by an event. The only clocks bound one operation: a step's `ready_within`, a hook's `stop_within`, a command's `--max`. One OS floor sits beside them: on the Mac the daemon lives at least 1 s after its launch, because launchd delays the relaunch of a job that exits sooner (P5). One sampler runs while any call is open, and only then: no OS event says what a call used, so it reads the machine's CPU and each running call's once a second and records them (§4.4). Nothing admits by its readings.
 
 The example recipes are real files in `recipes/`. Each parses with Python's `tomllib` (measured).
 
@@ -25,7 +25,7 @@ The example recipes are real files in `recipes/`. Each parses with Python's `tom
 | One shared Docker VM on the Mac (Colima), stopped after a grace | Apple `container` on the Mac, one small VM per container; native Docker on Linux | 18 MiB idle against 1,145 MiB, memory and disk back at removal, 0.28 s start (measured) |
 | Postgres from Docker images where no native toolchain fits | Packaged Postgres with pgvector only; one cluster per lease from a content-keyed template cluster | Edo's ruling; eve's tests drop and create fixed-name databases and roles |
 | An inherited `LEASE_MARK` variable | A `TMPDIR` path under the lease's folder, plus a closure over parents and process groups | `LEASE_MARK` reached 0 of 35 eve processes; `TMPDIR` plus closure 46 of 46 (E1) |
-| Start, heavy and quiet slots, memory-demand stops, default caps | One opt-in quiet grant; opt-in heavy work admitted by the machine's measured free CPU and each work's learned use; a load stamp; no memory logic | No measured benefit from start slots; Edo's rule on memory. Heavy admission came later (Edo, 3 Dec): renders that did not need the machine to themselves queued one at a time behind `--quiet`, 11 waiting behind one |
+| Start, heavy and quiet slots, memory-demand stops, default caps | One opt-in quiet grant; each run's CPU use recorded by command; a load stamp; no memory logic | No measured benefit from start slots; Edo's rule on memory. A CPU-fit queue for heavy work was built and removed on 3 Dec: CPU is shared without loss, so a busy CPU is never a reason to wait (Edo, 3 Dec). Its sampler and record stay for the learning to come |
 | A Node daemon, a Swift helper, always running | One static Go binary, socket-activated, exiting when it supervises nothing | Edo's decision (Go); zero processes when nothing is leased |
 | Delete runs the repo's teardown | Delete never runs repo code; a recipe's bounded graceful stop runs before every shed and restart | eve's resume marker needs its own `stop` (E5) |
 | An owner's `ended` deletes at once | Shed first; delete only on a second fresh `ended` in a later batch; a T3 thread ends when settled | One wrong answer from a plug-in must not wipe data |
@@ -255,11 +255,7 @@ type Call struct {
 	Uses     []LeaseID  // each held by HeldByCall{ID}
 	Ports    []uint16
 	Admission Admission // Light | QuietWaiting | QuietHeld{Since}
-	                    // | HeavyWaiting{Work; Demand Milli} | HeavyRunning{Since; Work; Demand Milli}
 }
-
-type Milli    int                                              // thousandths of a core
-type Capacity struct{ Cores int; IdleMilli Milli; Using map[CallID]Milli } // the sampler's last reading
 
 type State struct {
 	Leases    map[LeaseID]*Lease
@@ -267,8 +263,7 @@ type State struct {
 	Answers   map[OwnerURI]Answer
 	Ports     map[uint16]Claim      // lease or call
 	Templates map[Hash]TplState     // Building{By LeaseID} | Stored{Family; At}
-	Queue     []CallID              // quiet and heavy calls waiting, in arrival order; not journaled
-	Capacity  Capacity              // not journaled
+	Queue     []CallID              // quiet calls waiting, in arrival order; not journaled
 	Batch     uint64                // the last owner batch sent (§5.3)
 }
 ```
@@ -348,7 +343,7 @@ The CLI finds the caller's owner from machine config: `[owner] from = ["$LEASE_O
 
 ## 3. Invariants
 
-The deterministic simulation (DST) drives the real reducer with a seeded schedule against a fake platform, fake drivers, fake clients and fake owner sources. Its faults: a daemon crash between any two effects, including during a live `lease run` or `exec`; a CLI killed mid-call; an idle exit with leases shed; pid reuse; a process escaping its unit; stale and reordered answers; sources that die or answer Unknown; an Ended misread that corrects itself; foreign listeners on leased ports, URLs and container addresses; half-done effects; a kill that fails, once or for a while, leaving its processes alive; a container engine that refuses an object's stop or destroy, once or for a while, leaving the object; look-alike objects without the label; a client acting on another lease; an input change under another holder; a start that never readies; a `get` at every teardown stage; and quiet and heavy calls, nested and not, under fuzzed CPU samples. It checks I1 to I17 after every step, and L1 and L2 once a run goes quiet.
+The deterministic simulation (DST) drives the real reducer with a seeded schedule against a fake platform, fake drivers, fake clients and fake owner sources. Its faults: a daemon crash between any two effects, including during a live `lease run` or `exec`; a CLI killed mid-call; an idle exit with leases shed; pid reuse; a process escaping its unit; stale and reordered answers; sources that die or answer Unknown; an Ended misread that corrects itself; foreign listeners on leased ports, URLs and container addresses; half-done effects; a kill that fails, once or for a while, leaving its processes alive; a container engine that refuses an object's stop or destroy, once or for a while, leaving the object; look-alike objects without the label; a client acting on another lease; an input change under another holder; a start that never readies; a `get` at every teardown stage; and quiet and light calls, nested and not. It checks I1 to I17 after every step, and L1 and L2 once a run goes quiet.
 
 | # | Invariant | How the design holds it |
 |---|---|---|
@@ -368,7 +363,7 @@ The deterministic simulation (DST) drives the real reducer with a seeded schedul
 | I14 | **The core deletes only what it made.** Tool caches, image caches and runtime seed stores are never touched. | No API takes an arbitrary path or id; a recipe cannot name a `Dir` outside its lease folder. |
 | I15 | **No self-deadlock on admission.** Work started inside a running call's tree never waits on admission, whatever it asks. | Admission is per call tree (§4.4): such a call is admitted at once as its tree's work. |
 | I16 | **Bounded starts.** No lease stays `Starting` past the `ReadyWithin` of its current step. | Expiry gives `Failed{not-ready}`, which ends its share of quiet, frees template waiters (the next one builds) and lets the daemon idle. |
-| I17 | **Admission in order, quiet alone, heavy as it fits.** A held quiet never runs beside heavy work from outside its tree; calls are admitted in arrival order; a heavy call admitted beside other heavy work fits the CPU free at its grant; a heavy call at the queue's head waits only for a held quiet, or for running heavy work it does not fit beside. | One walk of the queue in the reducer (§4.4); the DST fuzzes the sampler's readings. |
+| I17 | **Quiet alone, in order.** A held quiet never runs beside a run from outside its tree; quiet is held in arrival order; the queue's head waits only while work from outside its tree runs. | One walk of the queue in the reducer (§4.4). |
 
 Each invariant has a DST seed that fails when its guard is removed. Liveness, checked once a run goes quiet, and at each stop's, delete's and failed start's completion (nothing the core records as stopped, removed or never started still runs): **L1**, if every reference of a lease is Ended, the lease ends with no marked process, object, port, folder or SysV id; the daemon re-asks owners in batches (§5.3), so this holds while the daemon runs, not only at activation. **L2**, after a crash or idle exit, one reconcile pass at the next start makes journal and world agree: a marked thing of a live lease or call is adopted, one of a deleting lease destroyed, one of a call whose CLI is gone stopped, and one with no record is matched to its folder's `plan.json` and destroyed only after the two-step rule says its owner ended.
 
@@ -392,13 +387,13 @@ Lease's own flags come before the target. After it, `k=v` words are parameters a
 
 | Command | What it does | Blocks |
 |---|---|---|
-| `lease run [<lease-id\|recipe>,…] [--ports NAME,…] [--quiet \| --heavy [--work NAME]] [--max S] -- <cmd…>` | Runs `cmd` as the CLI's child, in the caller's tree, with the leases' exports, its own `TMPDIR` under `~/.lease/c/<call>/` and `NAME=<port>` per requested port. A recipe makes a lease owned by `call:<id>`, so two runs never share one, unless `name=N` names the caller's own lease to use or make. A lease id is held for the call. At exit, stops what still carries the call's mark and removes its folder. Prints `lease: exit=0 48s load=9.8→11.0/12` on stderr | until `cmd` ends |
+| `lease run [<lease-id\|recipe>,…] [--ports NAME,…] [--quiet] [--max S] -- <cmd…>` | Runs `cmd` as the CLI's child, in the caller's tree, with the leases' exports, its own `TMPDIR` under `~/.lease/c/<call>/` and `NAME=<port>` per requested port. A recipe makes a lease owned by `call:<id>`, so two runs never share one, unless `name=N` names the caller's own lease to use or make. A lease id is held for the call. At exit, stops what still carries the call's mark and removes its folder. Prints `lease: exit=0 48s load=9.8→11.0/12` on stderr | until `cmd` ends |
 | `lease get [--for parent\|root] [--max S] <recipe\|kind> [name=N] [k=v…] [--flag…]` | Makes or resumes the caller's lease named N (default: the recipe's name) and waits until ready. Same owner and name returns the same lease; other parameters are a `conflict`. `--for` makes the caller's parent or root owner the owner; the caller holds it only for its call, so the owner can stop and remove it | until ready or `--max` (100 s); the start continues, bounded by `ready_within` |
 | `lease get <lease-id>` | Holds another owner's lease, resuming it if shed. A holder may `get`, `run` and `exec`, never `stop` or `rm` | the same |
 | `lease exec <lease> -- <cmd…>` | Runs `cmd` inside the lease's unit, env and mark, as step `exec-<call>`, with the CLI's stdin, stdout and stderr passed to the daemon by `SCM_RIGHTS`. The command's tree lives as long as the CLI: when the CLI exits or is killed, the daemon stops it. What must outlive the call is started through the client API's `spawn`. For a runtime's own verbs, such as `pnpm -s sandbox scenario …` | until `cmd` ends |
 | `lease stop <lease>` | Sheds now; a later use resumes it. Owner or ancestors only; refused while another owner holds it | until done |
 | `lease rm <lease>` | Deletes now, on the same terms. Prints `REMOVED=<id> FREED=<bytes>` | until done |
-| `lease ls [--all]` | `id name state idle exports-head owner age`; `idle` is the time since last use. `--all` adds every lease, its owner's `why`, holders, folder size, every quiet and heavy call running or waiting (heavy with its work and expected cores), the CPU busy and free, and load | no |
+| `lease ls [--all]` | `id name state idle exports-head owner age`; `idle` is the time since last use. `--all` adds every lease, its owner's `why`, holders, folder size, every quiet call held or waiting, the CPU busy over the sampler's last second, and load | no |
 | `lease why <lease\|pid\|port\|path>` | Owner, holders, state, resolved versions, digest and tools, last five journal lines; for a thing no lease owns, `not leased` plus the listener's pid and command, or `skipped` for a shared daemon (§6) | no |
 | `lease logs <lease> [step] [--tail N] [--grep RE]` | Log lines of the lease's steps | no |
 
@@ -423,7 +418,6 @@ lease: stop-failed: app-q2w3e: web kill k2345/web: 1 processes survive SIGKILL; 
 lease: foreign: WEB=http://127.0.0.1:21412 of app-q2w3e answers from pid 4411 (node, cwd ~/dev/x); next: lease why 21412
 lease: waiting: sandbox-k1z9p is shedding (graceful stop, 41s); it resumes after; next: rerun the same command
 lease: waiting: quiet held by t3:thread/3c2d… ("Bench") for 4m12s; next: rerun with run_in_background and --max 3600
-lease: waiting: heavy: 2 ahead, 11.4/12 cores busy; next: rerun with run_in_background and --max 3600
 lease: contract: lease.toml says lease = 2, this lease reads 1; next: upgrade lease
 lease: stopped 1 leftover process (node, pid 51234) that the call started; to keep one, use lease get or the client API's spawn
 WARN=sandbox-k1z9p runs ~/.t3/worktrees/eve/t3-ab12 at a1b2c3d; you are at d4e5f6a
@@ -451,25 +445,18 @@ Targets are against Go's measured 3.6 ms start and 6 µs socket round trip. Toke
 
 A builder session (one database, one app stack, three test runs, one log read) costs about 1,400 tokens in and 250 out (inferred), against 3,000 to 10,000 tokens of hand-run setup (v1's estimate). Teardown costs zero calls.
 
-### 4.4 Admission: light, heavy and quiet work, per call tree
+### 4.4 Admission: light and quiet work, per call tree
 
-A `lease run` is one of three classes, by what its result depends on.
+A `lease run` is one of two classes, by what its result depends on.
 
 - **Light** (no flag): never waits on the machine. It waits only while a quiet is queued or held, so quiet's drain finishes.
-- **Heavy** (`--heavy`): CPU-heavy work whose result does not depend on timing, such as renders, encodes and batch builds. As many run at once as the machine has room for.
 - **Quiet** (`--quiet`): work whose result depends on an otherwise idle machine, such as timings, benchmarks and frame-paced recordings. It runs alone.
 
-Quiet and heavy calls queue in arrival order, and the reducer walks the queue from its head, admitting each call that may run and stopping at the first that may not, so nothing overtakes. A quiet call is held once no work from outside its tree runs: no running call of any class, no lease in `Starting` (which I16 bounds). Heavy calls queued after it wait for it, as light work does, and it waits for the heavy work before it to drain. A heavy call runs while no quiet is held if it is the only heavy work, so outside load never starves the queue, or if the CPU free covers its demand:
+Quiet calls queue in arrival order. The head is held once no work from outside its tree runs: no running call, no lease in `Starting` (which I16 bounds). A busy CPU is never a reason to wait: CPU, disk bandwidth and GPU time are shared by the OS without loss, so work that waits for them finishes no sooner (Edo, 3 Dec).
 
-```
-free = idle CPU of the last sample − Σ over running heavy calls of max(0, demand − its tree's use in that sample)
-```
+Every run's CPU use is recorded, for the learning to come; nothing admits by it. While any call is open the sampler reads the machine's CPU and each running call's tree once a second (`CPU`, `CallCPU`, §6), off the loop. At a call's end the 90th percentile of its per-second use goes to `<root>/work.json` under its work key: the command's program, as `PATH` finds it, and its first argument. A launcher that forks its real worker keeps it in the call's tree by the call's mark, so the worker's use is counted, and a process's time includes what the children it reaped used, so a build's short compiler runs count too. `ls --all` shows the machine's last second.
 
-Each grant subtracts its demand from `free`; the subtraction keeps back what admitted work has not yet ramped up to. A demand is in thousandths of a core. The daemon decides it at `open` from what it learned of the call's work (`--work NAME`, or the command's program, as `PATH` finds it, and its first argument): the 90th percentile of the last run's per-second use, kept in `<root>/work.json`. Work it never saw asks for the machine's every core, so it first runs with the machine to itself and is learned from then on. The count of heavy calls at once therefore comes from the machine and the work, never from a number someone picked. CPU only: no memory logic.
-
-The sampler runs only while a heavy call runs or waits: once a second it reads the machine's CPU and each running heavy tree's (`CPU`, `CallCPU`, §6) and delivers them as one `Capacity` input; a heavy call's end, a quiet's end and each `Capacity` re-run the walk. A launcher that forks its real worker keeps it in the call's tree by the call's mark, so the worker's use is counted, and a process's time includes what the children it reaped used, so a build's short compiler runs count too.
-
-A call tree is a call plus every CLI invocation whose `TMPDIR` lies under `~/.lease/c/<call>/`: the mark that defines membership also defines the tree. A call opened inside a running call's tree is that call's work: it is admitted at once, whatever it asks (I15). So a bench that runs `lease get sandbox` inside its quiet command, a render pipeline whose heavy call runs a nested `lease run --heavy` encode, and a running test that calls `lease get db` while a quiet waits all finish. Outside load gates nothing but heavy work's fit, and is stamped on every result. A grant is journaled with its call, so a daemon restart grants nothing twice; the queue's arrival order is not, and a restart rebuilds it in call id order.
+A call tree is a call plus every CLI invocation whose `TMPDIR` lies under `~/.lease/c/<call>/`: the mark that defines membership also defines the tree. A call opened inside a running call's tree is that call's work: it is admitted at once, whatever it asks (I15). So a bench that runs `lease get sandbox` inside its quiet command, and a running test that calls `lease get db` while a quiet waits, both finish. Outside load gates nothing, and is stamped on every result. A grant is journaled with its call, so a daemon restart grants nothing twice; the queue's arrival order is not, and a restart rebuilds it in call id order.
 
 ---
 
@@ -695,7 +682,7 @@ type Platform interface {
 	Clone(src, dst AbsPath) (CloneMode, error)                    // "cow" or "copy", always reported
 	Layout() Layout                                               // lease root, socket limit
 	Load() LoadStamp                                              // 1-min load and logical cores
-	CPU() (CPUTimes, error)                                       // busy and idle ticks since boot, all cores: heavy admission (§4.4)
+	CPU() (CPUTimes, error)                                       // busy and idle ticks since boot, all cores: recorded (§4.4)
 	CallCPU(calls []CallID) (map[CallID]time.Duration, error)     // each call's marked processes' CPU time, with their reaped children's
 }
 ```
@@ -763,7 +750,7 @@ Each file in `recipes/` parses with `tomllib`. Line counts are `wc -l`, then con
 | F6 VM and container leaks | Labelled objects, destroyed by label reread. Memory and disk return to macOS at removal | Hand-made containers |
 | F7 wrong Postgres version or setup | `major` required; package binaries; extensions checked; I9; exact `max_connections`; short sockets; migrations as a keyed template | CI's 16 against 17 until eve's CI moves |
 | F8 app stack identity and isolation | A state home per lease; holds for other owners; `--for root` | A `--for root` lease after its creator's worktree is removed |
-| F9 overload | One opt-in quiet grant, heavy work admitted by measured free CPU, admission per call tree, `LOAD=` on every result | Outside load gates only heavy work's fit, never the first heavy call |
+| F9 overload | One opt-in quiet grant, admission per call tree, each run's CPU recorded, `LOAD=` on every result | Outside load gates nothing |
 | F10 disk leaks | Per-call and per-lease `TMPDIR` removed at end or shed; homes at delete; templates capped at three per family; `--platform` (33.8 against 5.3 GiB) | Tool caches and Playwright outputs (out of scope) |
 | F11 slow cold starts after cleanup | A shed keeps data until the delete confirm; eve's graceful `stop` keeps its resume marker, before a shed and before a restart; new databases are clones | A cold start after a real delete, by design, including a settled thread reopened after its leases were deleted (Edo's ruling) |
 | F12 cleanup of something in use | Holds keep a lease for every user; `stop` and `rm` refused while held; a `get` during teardown resumes; no input rerun under another user | Playwright's browser GC setting |
@@ -873,11 +860,11 @@ What else is unmeasured sits in its unit's check: fsync on OVH's NVMe (L2), temp
 | **A kill-only shed, or a restart that kills a launcher's processes** | eve then restarts clean and loses threads, sign-ins and blobs (E5) |
 | **`lease.toml` from a git ref, parsers for old majors** | Clean break (Edo's ruling) |
 | **A token or environment variable for client auth** | Peer credentials plus membership identify a caller exactly, with nothing to leak or forget |
-| **Any lifecycle timer: TTLs, heartbeats, idle detection, a VM grace** | A timer reaps paused agents and approximates what the owner's record states exactly. Bounds on one operation (`ready_within`, `stop_within`, `--max`) are not lifecycle timers, nor is the Mac daemon's 1 s floor, which launchd's throttle imposes (P5), nor heavy admission's sampler, which reads CPU only while heavy work runs or waits, since no OS event says CPU came free |
+| **Any lifecycle timer: TTLs, heartbeats, idle detection, a VM grace** | A timer reaps paused agents and approximates what the owner's record states exactly. Bounds on one operation (`ready_within`, `stop_within`, `--max`) are not lifecycle timers, nor is the Mac daemon's 1 s floor, which launchd's throttle imposes (P5), nor the CPU sampler, which runs only while a call is open, since no OS event says what a call used |
 | **Out-of-process providers; recipes as code; plug-ins that destroy** | The label check must sit where the deletion happens, and teardown must not need the plug-in that made a thing |
 | **Repo code at delete** | Up to 120 s, at whatever commit the checkout is now on |
 | **`lease run` inside lease's units** | The work that ran away (tests, `tsgo`) would leave T3's capped slice |
-| **Memory caps, memory-demand stops, start and heavy queues, load gating** | Edo's rule; no measured benefit; a text cap once cost a 46-minute wait (A) |
+| **Memory caps, memory-demand stops, start and heavy queues, CPU or load gating** | Edo's rule; no measured benefit; a text cap once cost a 46-minute wait (A) |
 | **A `*.localhost` router; a Docker socket proxy** | I8 checks URLs at every `get`; the leaks in evidence are of containers `lease` labels itself |
 | **Copy-on-write checkout clones; disk reclaim; cache stores** | No reflink on OVH; zero host `ENOSPC` (A); templates are the only store |
 | **A VM per lease, a fork verb, memory suspend, wake-on-request** | No failure in evidence needs them; a suspend that keeps memory frees nothing, and wake-on-request needs a linger timer |
