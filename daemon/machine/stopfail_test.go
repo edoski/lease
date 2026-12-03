@@ -120,3 +120,55 @@ func TestARestartWhoseKillFailsStartsNothing(t *testing.T) {
 		t.Fatalf("added start = %#v, want AddedFailed{stop-failed}", in)
 	}
 }
+
+// callKillFails is a platform whose call kills fail and whose membership
+// read fails, as a refused signal or a failed process scan does; it counts
+// the exec step's kills.
+type callKillFails struct {
+	platform.Platform
+	kills int
+}
+
+func (*callKillFails) KillCall(core.CallID, []core.ProcHandle, core.Signal, time.Duration) ([]platform.Member, error) {
+	return nil, errors.New("1 process survives KILL")
+}
+
+func (*callKillFails) Members(core.Key) ([]platform.Member, error) {
+	return nil, errors.New("the process table could not be read")
+}
+
+func (k *callKillFails) Kill(core.Key, string, core.Signal, time.Duration) error {
+	k.kills++
+	return errors.New("the process table could not be read")
+}
+
+// A call's stop whose kill fails keeps the folders that record its process
+// groups: the core keeps the call stuck and retries, and the retry must
+// find the groups again, since they catch what no mark names (on macOS a
+// process whose environment is hidden). And the exec step's kill runs even
+// when its membership read fails.
+func TestAFailedCallStopKeepsItsGroups(t *testing.T) {
+	root := t.TempDir()
+	p := &callKillFails{}
+	m := New(Deps{Root: core.AbsPath(root), Platform: p})
+	e := core.StopCall{Call: "c1234567", Exec: "dev-k2345", Key: "k2345"}
+	dirs := []string{string(core.CallTmpDir(core.AbsPath(root), e.Call)), string(core.TmpDir(core.AbsPath(root), e.Key, core.ExecStep(e.Call)))}
+	for i, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writePgid(dir, core.ProcHandle{Pid: 4000 + i, StartUs: 1})
+	}
+	in, _ := m.StopCall(e)
+	if in.(core.CallStopped).Err == nil {
+		t.Fatal("a call stop whose kill failed reported no failure")
+	}
+	for _, dir := range dirs {
+		if _, ok := readPgid(dir); !ok {
+			t.Errorf("%s: the group record went with its kill failed", dir)
+		}
+	}
+	if p.kills != 1 {
+		t.Errorf("the exec step was killed %d times with its membership unread, want 1", p.kills)
+	}
+}

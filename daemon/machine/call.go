@@ -138,7 +138,9 @@ func readExit(path string) (int, bool) {
 
 // stopCall stops everything carrying the call's mark and its exec step, and
 // removes the call's folder. It returns what it stopped, for the CLI's line,
-// and an error when something carrying the mark may survive.
+// and an error when something carrying the mark may survive. A stop that
+// fails keeps the folders: their .pgid files name the groups the retry
+// must kill again, which catch what no mark names.
 func (m *Machine) stopCall(e core.StopCall) ([]string, error) {
 	step := core.ExecStep(e.Call)
 	dirs := []core.AbsPath{core.CallTmpDir(m.root, e.Call)}
@@ -157,11 +159,14 @@ func (m *Machine) stopCall(e core.StopCall) ([]string, error) {
 		stopped = append(stopped, fmt.Sprintf("%s, pid %d", x.Name, x.H.Pid))
 	}
 	if e.Exec != "" {
-		if left := m.stepMembers(e.Key, step); len(left) > 0 {
-			if err := m.p.Kill(e.Key, step, "TERM", Grace); err != nil {
-				kerr = errors.Join(kerr, err)
-			}
+		if err := m.p.Kill(e.Key, step, "TERM", Grace); err != nil {
+			kerr = errors.Join(kerr, err)
 		}
+	}
+	if kerr != nil {
+		return stopped, kerr
+	}
+	if e.Exec != "" {
 		os.RemoveAll(string(core.TmpDir(m.root, e.Key, step)))
 		os.Remove(m.logPath(e.Key, step))
 	}
@@ -169,7 +174,7 @@ func (m *Machine) stopCall(e core.StopCall) ([]string, error) {
 	if fi, err := os.Lstat(dir); err == nil && fi.IsDir() {
 		os.RemoveAll(dir)
 	}
-	return stopped, kerr
+	return stopped, nil
 }
 
 // stepMembers is the live members of one step of a lease.
