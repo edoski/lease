@@ -1,4 +1,4 @@
-package daemon
+package machine
 
 import (
 	"testing"
@@ -24,15 +24,15 @@ func (g *graces) Kill(_ core.Key, step string, sig core.Signal, grace time.Durat
 // Postgres, and waits no 60 s before its KILL.
 func TestAProcWaitsTheGraceItsStepCarries(t *testing.T) {
 	g := &graces{}
-	d := withKinds(build(Deps{Root: core.AbsPath(t.TempDir()), Platform: g}), registry(t))
+	m := New(Deps{Root: core.AbsPath(t.TempDir()), Platform: g})
 	web := core.Proc{Name: "web", StopSignal: "INT"}
 	pm := core.Proc{Name: "pm", StopSignal: "INT", StopGrace: 60}
 	mark := core.LeaseMark{ID: "dev-k2345", Step: "web"}
-	d.stopStep(core.StopStep{ID: mark.ID, Key: "k2345", Step: web, Mark: mark})
-	d.deleteStep(core.DeleteStep{ID: mark.ID, Key: "k2345", Step: web, Mark: mark})
-	d.stopAdded(core.StopAdded{ID: mark.ID, Key: "k2345", Name: "web", Proc: web})
-	d.stopStep(core.StopStep{ID: mark.ID, Key: "k2345", Step: pm, Mark: mark})
-	d.deleteStep(core.DeleteStep{ID: mark.ID, Key: "k2345", Step: pm, Mark: mark})
+	m.Stop(core.StopStep{ID: mark.ID, Key: "k2345", Step: web, Mark: mark})
+	m.Delete(core.DeleteStep{ID: mark.ID, Key: "k2345", Step: web, Mark: mark})
+	m.StopAdded(core.StopAdded{ID: mark.ID, Key: "k2345", Name: "web", Proc: web})
+	m.Stop(core.StopStep{ID: mark.ID, Key: "k2345", Step: pm, Mark: mark})
+	m.Delete(core.DeleteStep{ID: mark.ID, Key: "k2345", Step: pm, Mark: mark})
 	want := []string{"web INT 10s", "web INT 10s", "web INT 10s", "pm INT 1m0s", "pm INT 1m0s"}
 	if len(g.got) != len(want) {
 		t.Fatalf("kills = %q, want %q", g.got, want)

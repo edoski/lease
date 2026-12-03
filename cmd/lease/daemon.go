@@ -6,6 +6,7 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/daemon"
+	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/journal"
 	"github.com/edoski/lease/world"
 )
@@ -36,7 +37,7 @@ func runDaemon() error {
 	if err != nil {
 		return err
 	}
-	ids := daemon.NewIDs(root)
+	ids := machine.NewIDs(root)
 	p, err := newPlatform(root, cfg, ids.Of)
 	if err != nil {
 		return err

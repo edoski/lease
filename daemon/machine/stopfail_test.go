@@ -1,10 +1,11 @@
-package daemon
+package machine
 
 import (
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,12 +43,6 @@ func registry(t *testing.T, ks ...kind.Kind) *kind.Registry {
 	return r
 }
 
-// withKinds gives d the kinds of r.
-func withKinds(d *Daemon, r *kind.Registry) *Daemon {
-	d.kinds = r
-	return d
-}
-
 // killsAll is a platform whose kills succeed; nothing else of it is called.
 type killsAll struct{ platform.Platform }
 
@@ -58,14 +53,14 @@ func (killsAll) Kill(core.Key, string, core.Signal, time.Duration) error { retur
 // with plan.json, stays for the retry.
 func TestAFailedObjectStopIsAFailedStop(t *testing.T) {
 	root := t.TempDir()
-	d := withKinds(build(Deps{Root: core.AbsPath(root), Platform: killsAll{}}), registry(t, stuckKind{}))
+	m := New(Deps{Root: core.AbsPath(root), Platform: killsAll{}, Kinds: registry(t, stuckKind{})})
 	mark := core.LeaseMark{ID: "dev-k2345", Step: "ctr"}
 	obj := core.Object{Name: "ctr", Driver: "fake"}
-	if err := d.stopStep(core.StopStep{ID: mark.ID, Key: "k2345", Step: obj, Mark: mark}); !errors.Is(err, errEngine) {
-		t.Fatalf("stopStep = %v, want the engine's error", err)
+	if in := m.Stop(core.StopStep{ID: mark.ID, Key: "k2345", Step: obj, Mark: mark}); !engineRefused(in.(core.Stopped).Err) {
+		t.Fatalf("stop = %#v, want the engine's error as a failed stop", in)
 	}
-	if err := d.deleteStep(core.DeleteStep{ID: mark.ID, Key: "k2345", Step: obj, Mark: mark}); !errors.Is(err, errEngine) {
-		t.Fatalf("deleteStep = %v, want the engine's error", err)
+	if in := m.Delete(core.DeleteStep{ID: mark.ID, Key: "k2345", Step: obj, Mark: mark}); !engineRefused(in.(core.Deleted).Err) {
+		t.Fatalf("delete = %#v, want the engine's error as a failed stop", in)
 	}
 	plan := filepath.Join(root, "k2345", "plan.json")
 	if err := os.MkdirAll(filepath.Dir(plan), 0o700); err != nil {
@@ -74,12 +69,17 @@ func TestAFailedObjectStopIsAFailedStop(t *testing.T) {
 	if err := os.WriteFile(plan, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.removeLease(core.RemoveLease{ID: mark.ID, Key: "k2345"}); !errors.Is(err, errEngine) {
-		t.Fatalf("removeLease = %v, want the engine's error", err)
+	if in := m.Remove(core.RemoveLease{ID: mark.ID, Key: "k2345"}); !engineRefused(in.(core.Deleted).Err) {
+		t.Fatalf("remove = %#v, want the engine's error as a failed stop", in)
 	}
 	if _, err := os.Stat(plan); err != nil {
 		t.Fatalf("plan.json went with an object still there: %v", err)
 	}
+}
+
+// engineRefused: c is a failed stop whose line is the engine's error.
+func engineRefused(c *core.Cause) bool {
+	return c != nil && c.Kind == core.KindStopFailed && strings.Contains(c.Line, errEngine.Error())
 }
 
 // killFails is a platform whose kills fail, as a refused signal or
@@ -103,19 +103,19 @@ func (k killFails) Spawn(core.Key, string, platform.SpawnSpec) (core.ProcHandle,
 // step as one that may still run.
 func TestARestartWhoseKillFailsStartsNothing(t *testing.T) {
 	root := t.TempDir()
-	d := build(Deps{Root: core.AbsPath(root), Platform: killFails{t: t}})
+	m := New(Deps{Root: core.AbsPath(root), Platform: killFails{t: t}})
 	exe := core.AbsPath("/bin/sleep")
 	web := core.Proc{Name: "web", Exe: exe, Argv: []core.Word{"sleep", "60"}, Ready: core.ProbeNone{}}
-	in := d.startStep(core.StartStep{ID: "dev-k2345", Key: "k2345", Index: 1, Step: web, Cwd: core.AbsPath(root), Within: 5, Restart: true})
+	in := m.Start(core.StartStep{ID: "dev-k2345", Key: "k2345", Index: 1, Step: web, Cwd: core.AbsPath(root), Within: 5, Restart: true})
 	if f, ok := in.(core.StartFailed); !ok || f.Cause.Kind != core.KindStopFailed {
 		t.Fatalf("proc restart = %#v, want StartFailed{stop-failed}", in)
 	}
 	up := core.Job{Name: "up", Exe: exe, Argv: []core.Word{"sleep", "0"}, Ready: core.ProbeNone{}}
-	in = d.startStep(core.StartStep{ID: "dev-k2345", Key: "k2345", Index: 2, Step: up, Cwd: core.AbsPath(root), Within: 5, Restart: true})
+	in = m.Start(core.StartStep{ID: "dev-k2345", Key: "k2345", Index: 2, Step: up, Cwd: core.AbsPath(root), Within: 5, Restart: true})
 	if f, ok := in.(core.StartFailed); !ok || f.Cause.Kind != core.KindStopFailed {
 		t.Fatalf("job restart = %#v, want StartFailed{stop-failed}", in)
 	}
-	in = d.startAdded(core.StartAdded{ID: "dev-k2345", Key: "k2345", Name: "svc", Proc: web})
+	in = m.StartAdded(core.StartAdded{ID: "dev-k2345", Key: "k2345", Name: "svc", Proc: web})
 	if f, ok := in.(core.AddedFailed); !ok || f.Cause.Kind != core.KindStopFailed {
 		t.Fatalf("added start = %#v, want AddedFailed{stop-failed}", in)
 	}

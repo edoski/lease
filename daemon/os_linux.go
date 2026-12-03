@@ -6,13 +6,7 @@ import (
 	"net"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/platform/linux"
 )
-
-// HandleOf is pid's handle, for a call's id.
-func HandleOf(pid int) (core.ProcHandle, bool) { return linux.HandleOf(pid) }
 
 // peerPid is the connected client's pid (SO_PEERCRED).
 func peerPid(c *net.UnixConn) (int, error) {

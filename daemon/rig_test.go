@@ -15,6 +15,7 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/journal"
 	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/platform/fake"
@@ -32,7 +33,7 @@ type rig struct {
 	root   core.AbsPath
 	bin    string
 	p      *fake.Platform
-	ids    *IDs
+	ids    *machine.IDs
 	d      *Daemon
 	raw    *net.UnixConn
 	c      *wire.Conn
@@ -57,7 +58,7 @@ func newRig(t *testing.T) *rig {
 		root = core.AbsPath(dir)
 	}
 	r := &rig{t: t, root: root, bin: t.TempDir(), owner: "test:o1", served: make(chan error, 1), log: &syncBuffer{}}
-	r.ids = NewIDs(root)
+	r.ids = machine.NewIDs(root)
 	r.p = fake.New(root, r.ids.Of)
 	for _, prog := range []string{"postgres", "pg_isready", "web"} {
 		if err := os.WriteFile(filepath.Join(r.bin, prog), []byte("#!/bin/sh\n"), 0o755); err != nil {

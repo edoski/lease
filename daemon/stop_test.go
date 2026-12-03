@@ -9,6 +9,8 @@ import (
 	"github.com/edoski/lease/wire"
 )
 
+var errEngine = errors.New("engine refused")
+
 // A stop that fails, an object the engine does not stop or a postmaster
 // that survives its kill, answers at once with the stop-failed line, exit
 // 4, and ls prints it under the lease (§2.2, docs/cli.md); once the engine

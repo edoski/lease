@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"net"
-	"net/netip"
 	"slices"
 	"strconv"
 	"time"
@@ -14,9 +13,7 @@ import (
 // each port, read from the members' own sockets. It first asks the members
 // the last scan found, each verified still the same process, and rescans
 // only when none of them holds the port. A port no member holds is matched
-// against the daemon's own objects' published ports, cached when a start
-// or stop returns, since the engine's own listing costs 21 to 103 ms
-// (docs/container.md).
+// against the machine's own objects' published ports (Machine.ObjectAt).
 func (d *Daemon) check(e core.CheckListeners) core.Input {
 	st := d.exe.State()
 	out := core.Checked{ID: e.ID, Now: d.now(), Load: d.p.Load()}
@@ -45,10 +42,7 @@ func (d *Daemon) check(e core.CheckListeners) core.Input {
 			}
 		}
 		if !lst.Found {
-			d.mu.Lock()
-			m, ok := d.objPorts[port]
-			d.mu.Unlock()
-			if ok {
+			if m, ok := d.m.ObjectAt(port); ok {
 				lst.Found, lst.Owner = true, m
 			}
 		}
@@ -85,30 +79,6 @@ func (d *Daemon) rescan(ls []*core.Lease) {
 	for _, l := range ls {
 		if hs, err := d.p.Members(l.Key); err == nil {
 			d.members[l.Key] = hs
-		}
-	}
-}
-
-// cacheObject records an object's published loopback ports as its own.
-func (d *Daemon) cacheObject(m core.LeaseMark, up core.ObjectUp) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for k, v := range up.Out {
-		if len(k) < 5 || k[:5] != "addr." {
-			continue
-		}
-		if ap, err := netip.ParseAddrPort(v); err == nil && ap.Addr().IsLoopback() {
-			d.objPorts[ap.Port()] = m
-		}
-	}
-}
-
-func (d *Daemon) uncacheObject(mark core.LeaseMark) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for p, m := range d.objPorts {
-		if m == mark {
-			delete(d.objPorts, p)
 		}
 	}
 }

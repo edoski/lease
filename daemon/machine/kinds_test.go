@@ -1,4 +1,4 @@
-package daemon
+package machine
 
 import (
 	"testing"
@@ -39,9 +39,10 @@ func (spawns) Kill(core.Key, string, core.Signal, time.Duration) error { return 
 // nothing, and a kind's proc of any name records what its kind makes.
 func TestAtReadyIsTheStepsKinds(t *testing.T) {
 	rec := &recorder{}
-	d := withKinds(build(Deps{Root: core.AbsPath(t.TempDir()), Platform: spawns{}}), registry(t, rec))
+	root := core.AbsPath(t.TempDir())
+	m := New(Deps{Root: root, Platform: spawns{}, Kinds: registry(t, rec)})
 	start := func(p core.Proc) []core.SysVID {
-		in := d.startStep(core.StartStep{ID: "dev-k2345", Key: "k2345", Step: p, Cwd: d.root, Within: 5})
+		in := m.Start(core.StartStep{ID: "dev-k2345", Key: "k2345", Step: p, Cwd: root, Within: 5})
 		up, ok := in.(core.Started)
 		if !ok {
 			t.Fatalf("start %s = %#v", p.Name, in)
@@ -57,8 +58,8 @@ func TestAtReadyIsTheStepsKinds(t *testing.T) {
 		t.Fatalf("the kind's proc recorded %v, want its one id", ids)
 	}
 	db := core.Proc{Name: "db", Kind: "rec"}
-	if err := d.deleteStep(core.DeleteStep{ID: "dev-k2345", Key: "k2345", Step: db, Run: core.ProcUp{H: core.ProcHandle{Pid: 42}, SysV: ids}}); err != nil {
-		t.Fatal(err)
+	if in := m.Delete(core.DeleteStep{ID: "dev-k2345", Key: "k2345", Step: db, Run: core.ProcUp{H: core.ProcHandle{Pid: 42}, SysV: ids}}); in.(core.Deleted).Err != nil {
+		t.Fatal(in.(core.Deleted).Err.Line)
 	}
 	if len(rec.reclaimed) != 1 {
 		t.Fatalf("reclaimed %v, want the recorded id", rec.reclaimed)

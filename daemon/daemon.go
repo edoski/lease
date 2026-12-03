@@ -6,20 +6,18 @@
 package daemon
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/daemon/plan"
-	"github.com/edoski/lease/journal"
 	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/wire"
@@ -34,7 +32,7 @@ type Deps struct {
 	Config   *config.Config
 	Self     string            // the lease binary: an exec's command runs under its exec-wrap
 	Platform platform.Platform // built over IDs.Of
-	IDs      *IDs
+	IDs      *machine.IDs
 	Kinds    []kind.Kind // built over Platform
 	Journal  world.Journal
 	Leases   []core.Lease // what the journal replayed
@@ -52,6 +50,7 @@ type Daemon struct {
 	cfg      *config.Config
 	p        platform.Platform
 	kinds    *kind.Registry
+	m        *machine.Machine
 	exe      *world.Executor
 	self     string
 	clock    func() time.Time
@@ -60,7 +59,7 @@ type Daemon struct {
 	ln       *net.UnixListener
 	errw     io.Writer
 	fault    func(point string)
-	ids      *IDs
+	ids      *machine.IDs
 
 	loop chan func()
 
@@ -81,9 +80,6 @@ type Daemon struct {
 	// read off the loop too, each guarding itself
 	plan   *plan.Planner
 	inputs *plan.Inputs
-
-	mu       sync.Mutex // guards objPorts, read by the I8 check
-	objPorts map[uint16]core.LeaseMark
 }
 
 // callConn is what the daemon holds for an open call's CLI: where to send
@@ -129,7 +125,7 @@ func build(deps Deps) *Daemon {
 		ends: map[core.CallID][]*pending{}, stoppedOf: map[core.CallID][]string{},
 		execRoots: map[core.CallID][]core.ProcHandle{},
 		members:   map[core.Key][]core.ProcHandle{}, stopping: map[core.CallID]bool{},
-		objPorts: map[uint16]core.LeaseMark{}, inputs: plan.NewInputs(),
+		inputs: plan.NewInputs(),
 	}
 	if d.clock == nil {
 		d.clock = time.Now
@@ -141,7 +137,7 @@ func build(deps Deps) *Daemon {
 		d.fault = func(string) {}
 	}
 	if d.ids == nil {
-		d.ids = NewIDs(d.root)
+		d.ids = machine.NewIDs(d.root)
 	}
 	if d.cfg == nil {
 		d.cfg = &config.Config{}
@@ -163,13 +159,22 @@ func New(deps Deps) (*Daemon, error) {
 		return nil, err
 	}
 	d.plan = plan.New(d.root, d.kinds, d.p.Layout(), d.inputs)
+	d.m = machine.New(machine.Deps{
+		Root: d.root, Platform: d.p, Kinds: d.kinds, IDs: d.ids, Self: d.self, Inputs: d.inputs.Hash, Now: d.clock, Log: d.logf,
+		Events: machine.Events{
+			Exited:     func(x core.Exited) { d.post(func() { d.deliver(x) }) },
+			ExecRoots:  func(c core.CallID, roots []core.ProcHandle) { d.post(func() { d.execRoots[c] = roots }) },
+			ExecExited: func(c core.CallID, h core.ProcHandle, code int) { d.post(func() { d.execExited(c, h, code) }) },
+			ExecDone:   func(c core.CallID, code int) { d.post(func() { d.execDone(c, code) }) },
+		},
+	})
 	d.exe = world.New(faultLog{log: deps.Journal, at: d.fault}, world.Dirs{Root: d.root}, d, world.Observer{Executed: d.Executed, Recovered: d.Recovered})
 	for _, l := range deps.Leases {
-		d.ids.set(l.Key, l.ID)
+		d.ids.Set(l.Key, l.ID)
 	}
 	d.owners = startOwners(d)
 	t0 := time.Now()
-	if err := d.exe.Recover(deps.Leases, deps.Calls, &scanner{d: d}); err != nil {
+	if err := d.exe.Recover(deps.Leases, deps.Calls, d.m); err != nil {
 		d.owners.close()
 		return nil, err
 	}
@@ -221,6 +226,9 @@ func Logf(w io.Writer) func(format string, a ...any) {
 
 func (d *Daemon) logf(format string, a ...any) { Logf(d.errw)(format, a...) }
 
+// leaseDir is a lease's folder.
+func (d *Daemon) leaseDir(k core.Key) string { return machine.LeaseDir(d.root, k) }
+
 // now is the core's instant on the daemon's clock.
 func (d *Daemon) now() core.Instant { return core.Instant(d.clock().UnixMicro()) }
 
@@ -233,103 +241,28 @@ func (d *Daemon) deliver(in core.Input) {
 	d.afterReduce()
 }
 
-// ---------- ids, for the platform ----------
-
-// IDs names a lease key's lease, for the platform's membership, which reads
-// it from any goroutine: from the state, then from plan.json, so that a
-// lease whose records are lost is still seen (docs/linux.md).
-type IDs struct {
-	root core.AbsPath
-	mu   sync.Mutex
-	ids  map[core.Key]core.LeaseID
-}
-
-// NewIDs is the ids of the leases under root.
-func NewIDs(root core.AbsPath) *IDs { return &IDs{root: root, ids: map[core.Key]core.LeaseID{}} }
-
-func (x *IDs) set(k core.Key, id core.LeaseID) {
-	x.mu.Lock()
-	x.ids[k] = id
-	x.mu.Unlock()
-}
-
-func (x *IDs) drop(k core.Key) {
-	x.mu.Lock()
-	delete(x.ids, k)
-	x.mu.Unlock()
-}
-
-// Of names k's lease.
-func (x *IDs) Of(k core.Key) (core.LeaseID, bool) {
-	x.mu.Lock()
-	id, ok := x.ids[k]
-	x.mu.Unlock()
-	if ok {
-		return id, true
-	}
-	b, ok, err := world.Dirs{Root: x.root}.ReadPlan(k)
-	if err != nil || !ok {
-		return "", false
-	}
-	l, err := journal.DecodeLease(b)
-	if err != nil || l.Key != k {
-		return "", false
-	}
-	x.set(k, l.ID)
-	return l.ID, true
-}
-
 // ---------- recovery ----------
-
-// scanner is the reconcile pass's view of the machine (docs/world.md).
-type scanner struct{ d *Daemon }
-
-func (s *scanner) Same(h core.ProcHandle) bool { return s.d.p.Same(h) }
-func (s *scanner) ReadPlan(k core.Key) ([]byte, bool, error) {
-	return world.Dirs{Root: s.d.root}.ReadPlan(k)
-}
-func (s *scanner) Leftovers() (world.Leftovers, error) {
-	folders, err := world.Dirs{Root: s.d.root}.Folders()
-	if err != nil {
-		return folders, err
-	}
-	for k := range folders.Leases {
-		s.d.ids.Of(k)
-	}
-	left, err := platform.Leftovers(s.d.p, folders)
-	if err != nil {
-		return left, err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	for _, o := range s.d.kinds.EveryObjects() {
-		if left, err = o.Leftovers(ctx, left); err != nil {
-			return left, err
-		}
-	}
-	return left, nil
-}
 
 // afterRecover watches what the recovered state says runs: every proc up,
 // every call's CLI, and caches the objects' ports for I8.
 func (d *Daemon) afterRecover() {
 	st := d.exe.State()
 	for _, l := range st.Leases {
-		d.ids.set(l.Key, l.ID)
+		d.ids.Set(l.Key, l.ID)
 		for i, run := range l.Runs {
 			switch run := run.(type) {
 			case core.ProcUp:
-				d.watchProc(l.ID, l.Plan.Steps[i].StepName(), run.H, d.p.Watch(run.H))
+				d.m.Watch(l.ID, l.Plan.Steps[i].StepName(), run.H)
 			case core.ObjectUp:
 				if run.Running {
-					d.cacheObject(core.LeaseMark{ID: l.ID, Step: l.Plan.Steps[i].StepName()}, run)
+					d.m.CacheObject(core.LeaseMark{ID: l.ID, Step: l.Plan.Steps[i].StepName()}, run)
 				}
 			default:
 			}
 		}
 		for name, a := range l.Added {
 			if up, ok := a.Run.(core.ProcUp); ok {
-				d.watchProc(l.ID, name, up.H, d.p.Watch(up.H))
+				d.m.Watch(l.ID, name, up.H)
 			}
 		}
 	}
@@ -353,6 +286,70 @@ func (d *Daemon) watchCall(id core.CallID, h core.ProcHandle) {
 }
 
 // ---------- the executor's world.Machine and world.Observer ----------
+
+// Run is the executor's world.Machine: each effect runs on the machine, or
+// the planner, off the loop, and posts its one completion back to it.
+func (d *Daemon) Run(j world.Job, done func(core.Input)) {
+	d.fault("effect")
+	// complete runs the effect off the loop and answers its completion on it
+	complete := func(run func() core.Input) {
+		d.offLoop(func() func() {
+			in := run()
+			return func() {
+				d.fault("done")
+				done(in)
+				d.afterReduce()
+			}
+		})
+	}
+	switch e := j.Effect.(type) {
+	case core.StartStep:
+		d.ids.Set(e.Key, e.ID)
+		complete(func() core.Input { return d.m.Start(e) })
+	case core.StopStep:
+		complete(func() core.Input { return d.m.Stop(e) })
+	case core.DeleteStep:
+		complete(func() core.Input { return d.m.Delete(e) })
+	case core.RemoveLease:
+		complete(func() core.Input { return d.m.Remove(e) })
+	case core.Lower:
+		complete(func() core.Input {
+			in := d.plan.Lower(e)
+			if lw, ok := in.(core.Lowered); ok && lw.Err == nil {
+				n := portSteps(lw.Plan) + 8
+				d.post(func() { d.probeBusy(n) })
+			}
+			return in
+		})
+	case core.CheckListeners:
+		// answered inline, on the loop: it is the ready get's own path, and
+		// a post from the loop to its own bounded queue could block it
+		d.fault("done")
+		done(d.check(e))
+	case core.StartAdded:
+		d.ids.Set(e.Key, e.ID)
+		complete(func() core.Input { return d.m.StartAdded(e) })
+	case core.StopAdded:
+		complete(func() core.Input { return d.m.StopAdded(e) })
+	case core.StartExec:
+		d.ids.Set(e.Key, e.ID)
+		var x machine.Exec
+		if cc := d.calls[e.Call]; cc != nil {
+			x = machine.Exec{Argv: cc.argv, Cwd: cc.cwd, Exports: cc.exports, Fds: cc.fds}
+			cc.fds = nil // the start owns them now, taken on the loop
+		}
+		complete(func() core.Input { return d.m.StartExec(e, x) })
+	case core.StopCall:
+		d.stopping[e.Call] = true
+		complete(func() core.Input {
+			in, stopped := d.m.StopCall(e)
+			d.post(func() { d.stoppedOf[e.Call] = stopped })
+			return in
+		})
+	case core.JournalLease, core.JournalCall, core.Tombstone, core.AskOwners, core.Reply:
+		panic(fmt.Sprintf("daemon: the executor ran %T as an effect", e)) // the executor writes, replies and asks these itself
+	}
+}
 
 func (d *Daemon) Recovered(r world.Recovery, effs []core.Effect) {
 	if len(r.Strays) > 0 {

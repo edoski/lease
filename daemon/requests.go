@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/daemon/plan"
 	"github.com/edoski/lease/wire"
 )
@@ -45,7 +46,7 @@ func refuse(c *wire.Conn, r *wire.Request, rf *core.Refusal) {
 
 // callOf is the peer's call id: its own handle (§2).
 func callOf(pid int) (core.CallID, core.ProcHandle, bool) {
-	h, ok := HandleOf(pid)
+	h, ok := machine.HandleOf(pid)
 	if !ok {
 		return "", h, false
 	}
@@ -425,7 +426,7 @@ func (d *Daemon) failLog(rep core.Reply) []string {
 		if len(f.Tail) > 0 {
 			return f.Tail
 		}
-		return d.tail(l.Key, f.Step)
+		return machine.Tail(d.root, l.Key, f.Step)
 	}
 	return nil
 }

@@ -10,8 +10,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/wire"
 )
+
+// group is a process group as a call's CLI records it: its id and its
+// leader's start time.
+type group struct {
+	id    int
+	start int64
+}
+
+// record writes g in a call's folder as the CLI does (cmd/lease's
+// writePgid): "<id> <start>" in .pgid.
+func (g group) record(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, ".pgid"), []byte(fmt.Sprintf("%d %d", g.id, g.start)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // groupOf starts a real sleep in a process group of its own, as a call's
 // command runs, reaped as soon as it exits; the test's end kills it.
@@ -25,7 +42,7 @@ func groupOf(t *testing.T) (*exec.Cmd, <-chan struct{}, group) {
 	exited := make(chan struct{})
 	go func() { cmd.Wait(); close(exited) }()
 	t.Cleanup(func() { cmd.Process.Kill(); <-exited })
-	h, ok := HandleOf(cmd.Process.Pid)
+	h, ok := machine.HandleOf(cmd.Process.Pid)
 	if !ok {
 		t.Fatalf("no handle of pid %d", cmd.Process.Pid)
 	}
@@ -36,7 +53,7 @@ func groupOf(t *testing.T) (*exec.Cmd, <-chan struct{}, group) {
 // and returns its folder.
 func (r *rig) openCall() string {
 	r.t.Helper()
-	me, ok := HandleOf(os.Getpid())
+	me, ok := machine.HandleOf(os.Getpid())
 	if !ok {
 		r.t.Fatal("no handle of this process")
 	}
@@ -49,14 +66,14 @@ func (r *rig) openCall() string {
 }
 
 // A call's end stops its command's process group, recorded in the call's
-// folder with its leader's start time (daemon/group.go): the group's live
+// folder with its leader's start time (daemon/machine/group.go): the group's live
 // members are named in the end's reply, then the group is signalled until
 // it is gone. A process carrying the call's mark is killed by it too.
 func TestACallsEndKillsItsRecordedGroup(t *testing.T) {
 	r := newRig(t)
 	tmp := r.openCall()
 	cmd, exited, g := groupOf(t)
-	writePgid(tmp, g)
+	g.record(t, tmp)
 	marked := r.p.Start("TMPDIR=" + tmp)
 	rep := r.ok(r.do(wire.Request{Op: wire.OpEnd, Owner: r.owner}), "end")
 	select {
@@ -86,7 +103,7 @@ func TestACallsEndSparesAGroupThatIsNotTheRecordedOne(t *testing.T) {
 	tmp := r.openCall()
 	_, exited, g := groupOf(t)
 	g.start++ // the pid's process is not the one the call recorded
-	writePgid(tmp, g)
+	g.record(t, tmp)
 	rep := r.ok(r.do(wire.Request{Op: wire.OpEnd, Owner: r.owner}), "end")
 	select {
 	case <-exited:
@@ -96,7 +113,7 @@ func TestACallsEndSparesAGroupThatIsNotTheRecordedOne(t *testing.T) {
 	if len(rep.Stopped) > 0 {
 		t.Errorf("stopped = %q, want nothing", rep.Stopped)
 	}
-	if _, err := os.Stat(filepath.Join(tmp, pgidFile)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(tmp, ".pgid")); !os.IsNotExist(err) {
 		t.Errorf("the call's folder outlived its end: %v", err)
 	}
 	r.close()

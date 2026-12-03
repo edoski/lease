@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/edoski/lease/core"
@@ -82,14 +83,15 @@ func TestAStopRemovesNoFolderOutsideTheLease(t *testing.T) {
 	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	dev, ino, err := devIno(outside)
+	fi, err := os.Lstat(outside)
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := core.DirMade{Path: core.AbsPath(outside), Dev: dev, Ino: ino}
-	err = r.d.stopStep(core.StopStep{ID: l.ID, Key: l.Key, Step: core.Dir{Name: "scratch", Class: core.Scratch}, Run: run})
-	if _, serr := os.Stat(keep); serr != nil {
-		violates(t, "I14", "a stop removed %s, outside the lease folder (%v)", outside, err)
+	st := fi.Sys().(*syscall.Stat_t)
+	run := core.DirMade{Path: core.AbsPath(outside), Dev: uint64(st.Dev), Ino: uint64(st.Ino)}
+	in := r.d.m.Stop(core.StopStep{ID: l.ID, Key: l.Key, Step: core.Dir{Name: "scratch", Class: core.Scratch}, Run: run})
+	if _, err := os.Stat(keep); err != nil {
+		violates(t, "I14", "a stop removed %s, outside the lease folder (%#v)", outside, in)
 	}
 	r.ok(r.verb(wire.OpRm, id), "rm")
 	r.close()

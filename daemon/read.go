@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/wire"
 )
 
@@ -193,14 +194,14 @@ func (d *Daemon) why(st *core.State, what string) string {
 			switch m := m.(type) {
 			case core.LeaseMark:
 				if l := st.Leases[m.ID]; l != nil {
-					return fmt.Sprintf("pid %d (%s) is step %s of %s\n%s", n, procName(h.Pid), m.Step, m.ID, d.whyLease(st, l))
+					return fmt.Sprintf("pid %d (%s) is step %s of %s\n%s", n, machine.ProcName(h.Pid), m.Step, m.ID, d.whyLease(st, l))
 				}
 			case core.CallMark:
 				owner := "?"
 				if c := st.Calls[m.ID]; c != nil {
 					owner = c.Owner.String()
 				}
-				return fmt.Sprintf("pid %d (%s) runs in call %s of %s\n", n, procName(h.Pid), m.ID, owner)
+				return fmt.Sprintf("pid %d (%s) runs in call %s of %s\n", n, machine.ProcName(h.Pid), m.ID, owner)
 			}
 		}
 		if n <= 65535 {
@@ -208,8 +209,8 @@ func (d *Daemon) why(st *core.State, what string) string {
 				return fmt.Sprintf("not leased: port %d answers from pid %d (%s)\n", n, pid, cmd)
 			}
 		}
-		if _, err := os.FindProcess(n); err == nil && procName(n) != "?" && procName(n) != "" {
-			return fmt.Sprintf("not leased: pid %d (%s)\n", n, procName(n))
+		if _, err := os.FindProcess(n); err == nil && machine.ProcName(n) != "?" && machine.ProcName(n) != "" {
+			return fmt.Sprintf("not leased: pid %d (%s)\n", n, machine.ProcName(n))
 		}
 		return fmt.Sprintf("not leased: nothing answers on %d\n", n)
 	}
@@ -291,7 +292,7 @@ func runText(r core.StepRun) string {
 	case core.ProcUp:
 		return fmt.Sprintf("up, pid %d", r.H.Pid)
 	case core.ProcDown:
-		return fmt.Sprintf("down, exit %d%s", r.Exit.Code, sigText(r.Exit.Signal))
+		return fmt.Sprintf("down, exit %d%s", r.Exit.Code, machine.SigText(r.Exit.Signal))
 	case core.JobDone:
 		if r.Live {
 			return "done"
@@ -320,7 +321,7 @@ func (d *Daemon) logs(st *core.State, r *wire.Request) (string, *core.Refusal) {
 	if tail <= 0 {
 		tail = 40
 	}
-	dir := filepath.Join(d.leaseDir(l.Key), ".logs")
+	dir := machine.LogDir(d.root, l.Key)
 	var names []string
 	if r.Step != "" {
 		names = []string{r.Step}
@@ -334,7 +335,7 @@ func (d *Daemon) logs(st *core.State, r *wire.Request) (string, *core.Refusal) {
 	}
 	var b strings.Builder
 	for _, n := range names {
-		lines := lastLines(filepath.Join(dir, n+".log"), tail, r.Grep)
+		lines := machine.LastLines(filepath.Join(dir, n+".log"), tail, r.Grep)
 		if len(names) > 1 {
 			fmt.Fprintf(&b, "== %s\n", n)
 		}
@@ -451,5 +452,5 @@ func portListener(port uint16) (int, string) {
 		return 0, ""
 	}
 	pid, _ := strconv.Atoi(strings.TrimSpace(strings.Split(out, "\n")[0]))
-	return pid, procName(pid)
+	return pid, machine.ProcName(pid)
 }

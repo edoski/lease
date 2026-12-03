@@ -6,13 +6,7 @@ import (
 	"net"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/platform/darwin"
 )
-
-// HandleOf is pid's handle, for a call's id.
-func HandleOf(pid int) (core.ProcHandle, bool) { return darwin.HandleOf(pid) }
 
 // peerPid is the connected client's pid (LOCAL_PEERPID).
 func peerPid(c *net.UnixConn) (int, error) {

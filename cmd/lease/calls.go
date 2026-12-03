@@ -15,7 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/daemon"
+	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/wire"
 )
@@ -264,7 +264,7 @@ func runChild(argv []string, env []string, tmp string) int {
 		return 126
 	}
 	if setpgid {
-		if h, ok := daemon.HandleOf(cmd.Process.Pid); ok {
+		if h, ok := machine.HandleOf(cmd.Process.Pid); ok {
 			writePgid(tmp, h.Pid, h.StartUs)
 		}
 	}
