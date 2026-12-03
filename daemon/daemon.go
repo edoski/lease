@@ -18,6 +18,7 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/plan"
 	"github.com/edoski/lease/journal"
 	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/platform"
@@ -78,9 +79,8 @@ type Daemon struct {
 	exiting   bool
 
 	// read off the loop too, each guarding itself
-	inputs  *inputCache
-	recipes *recipeCache
-	repos   sync.Map // a checkout -> its repository's id (repoID)
+	plan   *plan.Planner
+	inputs *plan.Inputs
 
 	mu       sync.Mutex // guards objPorts, read by the I8 check
 	objPorts map[uint16]core.LeaseMark
@@ -127,9 +127,9 @@ func build(deps Deps) *Daemon {
 		loop: make(chan func(), 4096),
 		pend: map[core.ReqID]*pending{}, calls: map[core.CallID]*callConn{},
 		ends: map[core.CallID][]*pending{}, stoppedOf: map[core.CallID][]string{},
-		execRoots: map[core.CallID][]core.ProcHandle{}, recipes: &recipeCache{files: map[core.Hash]*core.RecipeFile{}},
-		members: map[core.Key][]core.ProcHandle{}, stopping: map[core.CallID]bool{},
-		objPorts: map[uint16]core.LeaseMark{}, inputs: newInputCache(),
+		execRoots: map[core.CallID][]core.ProcHandle{},
+		members:   map[core.Key][]core.ProcHandle{}, stopping: map[core.CallID]bool{},
+		objPorts: map[uint16]core.LeaseMark{}, inputs: plan.NewInputs(),
 	}
 	if d.clock == nil {
 		d.clock = time.Now
@@ -162,6 +162,7 @@ func New(deps Deps) (*Daemon, error) {
 	if d.kinds, err = kind.New(deps.Kinds...); err != nil {
 		return nil, err
 	}
+	d.plan = plan.New(d.root, d.kinds, d.p.Layout(), d.inputs)
 	d.exe = world.New(faultLog{log: deps.Journal, at: d.fault}, world.Dirs{Root: d.root}, d, world.Observer{Executed: d.Executed, Recovered: d.Recovered})
 	for _, l := range deps.Leases {
 		d.ids.set(l.Key, l.ID)

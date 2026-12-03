@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/plan"
 	"github.com/edoski/lease/wire"
 )
 
@@ -60,17 +61,21 @@ func (d *Daemon) newReq(c *wire.Conn, r *wire.Request) (core.ReqID, *pending) {
 
 // arm bounds a request by its --max: past it the core answers "waiting".
 func (d *Daemon) arm(id core.ReqID, p *pending, max float64) {
-	dur := DefaultMax
-	if max > 0 {
-		dur = time.Duration(max * float64(time.Second))
-	}
-	p.timer = time.AfterFunc(dur, func() {
+	p.timer = time.AfterFunc(maxOf(max), func() {
 		d.post(func() {
 			if d.pend[id] == p {
 				d.deliver(core.Expired{Req: id})
 			}
 		})
 	})
+}
+
+// maxOf is a request's --max, DefaultMax when it names none.
+func maxOf(m float64) time.Duration {
+	if m <= 0 {
+		return DefaultMax
+	}
+	return time.Duration(m * float64(time.Second))
 }
 
 // leaseOf resolves a target to a live lease: its id, or the owner's name.
@@ -133,32 +138,32 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 	if l := d.exe.State().Leases[core.LeaseID(r.Target)]; l != nil && !named && len(params) == 0 {
 		id, p := d.newReq(c, r)
 		d.arm(id, p, r.Max)
-		d.deliver(core.Use{Req: id, Now: d.now(), Caller: caller, Call: call, ID: l.ID, Inputs: d.inputsOf(l)})
+		d.deliver(core.Use{Req: id, Now: d.now(), Caller: caller, Call: call, ID: l.ID, Inputs: d.plan.InputsOf(l)})
 		return
 	}
 	if call != "" && !named {
 		owner, caller = core.CallOwner(call), core.CallOwner(call) // a run's own lease lives for the call
 	}
 	d.offLoop(func() func() {
-		pl, rf := d.planFor(r, name, params)
+		pl, rf := d.plan.For(r, name, params, maxOf(r.Max))
 		return func() {
 			if rf != nil {
 				refuse(c, r, rf)
 				return
 			}
-			if pl.name == "" {
-				pl.name = name
+			if pl.Name == "" {
+				pl.Name = name
 			}
 			id, p := d.newReq(c, r)
 			if r.Ctx != nil {
 				p.head = r.Ctx.Head
 			}
 			d.arm(id, p, r.Max)
-			if l := core.ByName(d.exe.State(), owner, pl.name); l == nil || !isReady(l) || l.Ident != pl.ident {
-				d.probeBusy(portSteps(pl.plan) + 8) // a get that may claim ports; a reuse claims none
+			if l := core.ByName(d.exe.State(), owner, pl.Name); l == nil || !isReady(l) || l.Ident != pl.Ident {
+				d.probeBusy(portSteps(pl.Plan) + 8) // a get that may claim ports; a reuse claims none
 			}
-			d.deliver(core.Get{Req: id, Now: d.now(), Owner: owner, Caller: caller, Call: call, Name: pl.name,
-				Ident: pl.ident, Plan: pl.plan, Asked: pl.asked, Key: newKey(d.root), Inputs: pl.inputs})
+			d.deliver(core.Get{Req: id, Now: d.now(), Owner: owner, Caller: caller, Call: call, Name: pl.Name,
+				Ident: pl.Ident, Plan: pl.Plan, Asked: pl.Asked, Key: plan.NewKey(d.root), Inputs: pl.Inputs})
 		}
 	})
 }

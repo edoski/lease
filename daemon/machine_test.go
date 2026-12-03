@@ -18,3 +18,31 @@ func TestEnvIsThePlansOnly(t *testing.T) {
 		t.Fatalf("env = %q, want %q", got, want)
 	}
 }
+
+func TestFlattenGivesEveryScalarItsPath(t *testing.T) {
+	out, err := flatten([]byte(`{"status":"started","webUrl":"http://127.0.0.1:5","ports":{"door":21000},"services":[{"name":"web"}],"ok":true,"none":null}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"status": "started", "webUrl": "http://127.0.0.1:5", "ports.door": "21000", "services.0.name": "web", "ok": "true"}
+	if len(out) != len(want) {
+		t.Errorf("flatten = %v", out)
+	}
+	for k, v := range want {
+		if out[k] != v {
+			t.Errorf("%s = %q, want %q", k, out[k], v)
+		}
+	}
+	if _, err := flatten([]byte("not json")); err == nil {
+		t.Error("flatten took no JSON")
+	}
+}
+
+func TestLastJSONReadsAPrettyDocumentOrTheLastLine(t *testing.T) {
+	if got := lastJSON([]byte("{\n  \"a\": 1\n}\n")); string(got) != "{\n  \"a\": 1\n}" {
+		t.Errorf("pretty = %q", got)
+	}
+	if got := lastJSON([]byte("starting…\n{\"a\":1}\n")); string(got) != `{"a":1}` {
+		t.Errorf("last line = %q", got)
+	}
+}

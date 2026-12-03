@@ -61,7 +61,7 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 		})
 	case core.Lower:
 		complete(func() core.Input {
-			in := d.lower(e)
+			in := d.plan.Lower(e)
 			if lw, ok := in.(core.Lowered); ok && lw.Err == nil {
 				n := portSteps(lw.Plan) + 8
 				d.post(func() { d.probeBusy(n) })
@@ -465,7 +465,7 @@ func (d *Daemon) startJob(ctx context.Context, e core.StartStep, st core.Job) co
 		}
 		return core.StartFailed{ID: e.ID, Index: e.Index, Cause: c, Tail: d.tail(e.Key, st.Name)}
 	}
-	hash, err := d.inputs.hash(string(e.Checkout), st.Inputs)
+	hash, err := d.inputs.Hash(string(e.Checkout), st.Inputs)
 	if err != nil {
 		return fail(e, core.KindJob, err)
 	}

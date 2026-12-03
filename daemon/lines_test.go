@@ -17,6 +17,7 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/plan"
 	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/kinds/container"
 	"github.com/edoski/lease/kinds/pg"
@@ -157,8 +158,8 @@ func newLines(t *testing.T, bin string, c lineCase) *lines {
 	}
 	d := build(Deps{Root: core.AbsPath(h.root), Config: cfg, Platform: &linesPlatform{h: h}})
 	d.launched = time.Now().Add(time.Hour)
-	d.kinds = h.kinds(container.Kind{Driver: noImage{}, NoEngine: true})
 	h.d = d
+	h.setKinds(container.Kind{Driver: noImage{}, NoEngine: true})
 	d.owners = startOwners(d)
 	d.exe = world.New(memLog{}, noPlans{}, &linesMachine{h: h}, world.Observer{Executed: func(in core.Input, effs []core.Effect) {
 		for _, e := range effs {
@@ -402,7 +403,7 @@ func (h *lines) works(e core.Effect) core.Input {
 	case core.RemoveLease:
 		return core.Deleted{ID: e.ID, Index: -1}
 	case core.Lower:
-		return h.d.lower(e)
+		return h.d.plan.Lower(e)
 	case core.CheckListeners:
 		out := core.Checked{ID: e.ID, Load: core.LoadStamp{Load1Milli: 1000, Cores: 8}}
 		for _, p := range e.Ports {
@@ -499,17 +500,19 @@ func memberOf(name string) func(h *lines) {
 }
 
 func withContainers(h *lines) {
-	h.onLoop(func() { h.d.kinds = h.kinds(container.Kind{Driver: noImage{}, Platform: "linux/arm64"}) })
+	h.onLoop(func() { h.setKinds(container.Kind{Driver: noImage{}, Platform: "linux/arm64"}) })
 }
 
-// kinds is the daemon's kinds: pg with one toolchain, and ctr.
-func (h *lines) kinds(ctr container.Kind) *kind.Registry {
+// setKinds gives the daemon and its planner their kinds: pg with one
+// toolchain, and ctr.
+func (h *lines) setKinds(ctr container.Kind) {
 	tcs := map[string]pg.Toolchain{"17": {Major: "17", Bin: "/pg/17/bin", Version: "17.5", Ext: map[string]string{"vector": "0.8.0"}}}
 	r, err := kind.New(&pg.Kind{Toolchains: tcs}, ctr)
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	return r
+	h.d.kinds = r
+	h.d.plan = plan.New(h.d.root, r, h.d.p.Layout(), h.d.inputs)
 }
 
 func head(sha string) func(h *lines) {
@@ -719,7 +722,7 @@ run = ["${frob}"]
 		script(func(h *lines, e core.Effect) (core.Input, bool) {
 			if l, ok := e.(core.Lower); ok {
 				h.write(filepath.Join(h.co, "lease.toml"), devToml+"# changed\n")
-				return h.d.lower(l), true
+				return h.d.plan.Lower(l), true
 			}
 			return nil, false
 		}),
@@ -727,7 +730,7 @@ run = ["${frob}"]
 		script(func(h *lines, e core.Effect) (core.Input, bool) {
 			if l, ok := e.(core.Lower); ok {
 				os.Remove(filepath.Join(h.co, "lease.toml"))
-				return h.d.lower(l), true
+				return h.d.plan.Lower(l), true
 			}
 			return nil, false
 		}),
@@ -738,7 +741,7 @@ run = ["${frob}"]
 		script(func(h *lines, e core.Effect) (core.Input, bool) {
 			if l, ok := e.(core.Lower); ok {
 				os.Remove(filepath.Join(h.co, "lease.toml"))
-				return h.d.lower(l), true
+				return h.d.plan.Lower(l), true
 			}
 			return nil, false
 		}),
