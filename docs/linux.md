@@ -31,7 +31,7 @@ The ListenerOf p50 is half of P1's 0.74–0.81 ms because the check stops at the
 - `linux.Units{Name, Socket, Exec}` writes `lease.socket` with `TriggerLimitIntervalSec=0` and `lease.service` with `StartLimitIntervalSec=0`. `lease.slice`'s `CPUWeight` (`[linux] slice_weight`) is not written yet.
 - The reconcile scan's platform part is `platform.Leftovers(p, dirs.Folders())`.
 - `Kill(key, "", …)` stops the lease's slice, so only the delete may call it. A shed kills step by step and leaves the empty slice active, which costs nothing. The parent `lease.slice` stays active for good.
-- `Watch` reports the real exit code of a process this daemon spawned, even when the Watch comes after the exit. A process adopted after a restart reports code -1, because only a parent can read an exit status. OOM is read from the scope's `memory.events` (`oom_kill`, which counts machine-wide OOM kills too).
+- `Watch` reports the real exit code of a process this daemon spawned, even when the Watch comes after the exit; one a signal killed reads 128 + the signal's number, with its name, as on macOS and in a shell. A process adopted after a restart reports code -1, because only a parent can read an exit status. OOM is read from the scope's `memory.events` (`oom_kill`, which counts machine-wide OOM kills too).
 
 ## For the kinds (L5, L6)
 

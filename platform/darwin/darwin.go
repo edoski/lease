@@ -146,7 +146,8 @@ func (d *Darwin) reap(pr *os.Process, c *child) {
 			switch {
 			case ws.Exited():
 				info.Code = ws.ExitStatus()
-			case ws.Signaled():
+			case ws.Signaled(): // the shell's rule, as on Linux
+				info.Code = 128 + int(ws.Signal())
 				info.Signal = platform.SignalName(ws.Signal())
 			}
 		}

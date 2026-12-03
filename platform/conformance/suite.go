@@ -393,8 +393,8 @@ func (s *suite) exitWatch(t *testing.T) {
 	if err := p.Kill(k, "web", "KILL", 0); err != nil {
 		t.Fatal(err)
 	}
-	if e := recv(t, ch); e.Signal != "KILL" {
-		t.Errorf("SIGKILL watched as %+v", e)
+	if e := recv(t, ch); e.Signal != "KILL" || e.Code != 128+9 { // the shell's rule, which agents read in "exited N"
+		t.Errorf("SIGKILL watched as %+v, want KILL and code 137", e)
 	}
 	root := p.Layout().Root
 	other := s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(core.TmpDir(root, k, "carrier"))}, "sleep")
