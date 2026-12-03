@@ -339,7 +339,7 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 		d.probeBusy(len(r.Ports) + 8)
 	}
 	d.recordAs(id, r.Work)
-	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Ask: ask})
+	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Ask: ask, Reattach: r.Reattach})
 	if !known && d.exe.State().Calls[id] != nil {
 		d.watchCall(id, peer)
 	}

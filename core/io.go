@@ -52,11 +52,12 @@ type Rm struct {
 // class (§4.4): light work, or quiet (the exclusive grant). Exec names the
 // lease whose unit runs the command.
 type Open struct {
-	Req   ReqID
-	Now   Instant
-	Call  Call
-	Ports []string // --ports NAME,…
-	Ask   Ask      // nil is Light
+	Req      ReqID
+	Now      Instant
+	Call     Call
+	Ports    []string // --ports NAME,…
+	Ask      Ask      // nil is Light
+	Reattach bool     // the CLI's open was answered before a restart: the call was let in
 }
 
 // End: the call's CLI exited, however it died.

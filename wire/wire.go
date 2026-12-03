@@ -55,6 +55,7 @@ type Request struct {
 	Exec     string   `json:"exec,omitempty"`     // exec: the lease whose unit runs Argv
 	Argv     []string `json:"argv,omitempty"`     // exec: the command; argv[0] absolute
 	Admitted string   `json:"admitted,omitempty"` // the call whose TMPDIR the caller carried
+	Reattach bool     `json:"reattach,omitempty"` // run: the open was answered before a restart, so the call was let in
 
 	// ls, why, logs, owns
 	All  bool   `json:"all,omitempty"`

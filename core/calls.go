@@ -3,7 +3,9 @@ package core
 import "slices"
 
 // open starts a `lease run` or `lease exec` call. A call that re-attaches
-// after a daemon restart is already open and answers at once (I13).
+// after a daemon restart is already open and answers at once (I13): a
+// light call whose open was answered runs its command, so it never waits
+// again; one whose open the restart cut goes through admission again.
 func (r *red) open(in Open) {
 	s := r.s
 	if c := s.Calls[in.Call.ID]; c != nil {
@@ -29,6 +31,10 @@ func (r *red) open(in Open) {
 			// waits for its lease again; StartExec is idempotent by its mark
 			s.CallWaits[c.ID] = in.Req
 			r.use(l, ExecWait{c.ID}, nil, c.Owner, c.ID)
+			return
+		}
+		if _, light := c.Admission.(Light); light && in.Reattach {
+			r.reply(Reply{Req: in.Req, Ports: c.Ports})
 			return
 		}
 		s.CallWaits[c.ID] = in.Req // admit answers, so a grant still holds

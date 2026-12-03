@@ -246,3 +246,33 @@ func TestCheckUrgent(t *testing.T) {
 		}
 	}
 }
+
+// A light call whose open was answered before a daemon restart runs its
+// command: its CLI's re-attach is answered at once and never waits, so it
+// reads as running, and a quiet call is not held beside it (I18).
+func TestARunningLightCallReattachesAtOnce(t *testing.T) {
+	a := newAdmission(t)
+	a.open("1@1", "", Light{})
+	a.open("2@1", "", QuietWaiting{})
+	a.is(map[CallID]string{"1@1": "Light", "2@1": "QuietWaiting"})
+	var calls []Call
+	for _, id := range sortedCalls(a.s) {
+		calls = append(calls, a.s.Calls[id].Clone())
+	}
+	a.s, _ = Recover(nil, calls, Observed{CLIs: map[CallID]bool{"1@1": true, "2@1": true}})
+	a.req++
+	a.reqs[a.req] = "1@1"
+	effs := drive(t, a.s, Open{Req: a.req, Now: a.now, Call: Call{ID: "1@1", Owner: testOwner}, Reattach: true})
+	answered := false
+	for _, e := range effs {
+		if r, ok := e.(Reply); ok && r.Req == a.req && r.Refusal == nil {
+			answered = true
+		}
+	}
+	if !answered || !Running(a.s, a.s.Calls["1@1"]) {
+		t.Errorf("the re-attach of a running light call: answered %v, running %v; want both", answered, Running(a.s, a.s.Calls["1@1"]))
+	}
+	if _, held := a.s.Calls["2@1"].Admission.(QuietHeld); held {
+		t.Error("violates I18: quiet held beside a light call whose command runs")
+	}
+}

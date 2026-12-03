@@ -176,6 +176,7 @@ func run(args []string) int {
 	var load0 *core.LoadStamp
 	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Work: workOf(cmd), Max: max, Admitted: admitted(c.root)}
 	reattach := func() error {
+		open.Reattach = true // the open was answered: the call was let in
 		rep := c.do(open, nil, nil)
 		if rep.Refusal != nil {
 			return rep.Refusal
