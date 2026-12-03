@@ -39,7 +39,24 @@ type Platform struct {
 	failKill func(k core.Key, step string, call core.CallID) error
 	kills    []string
 	client   *Proc
-	cpu      platform.CPUTimes // the machine's ticks, as SetCPU last set them
+	busy     meter // the machine's CPU, all 8 cores: what is used
+	idle     meter // and what is not
+	clientAs *Proc // the next connections' peer; nil is Client
+}
+
+// meter is CPU time accruing at a rate, in milli-cores, from a time on.
+type meter struct {
+	at    time.Time
+	total time.Duration
+	rate  core.Milli
+}
+
+func (m *meter) read(now time.Time) time.Duration {
+	return m.total + time.Duration(int64(now.Sub(m.at))*int64(m.rate)/1000)
+}
+
+func (m *meter) set(now time.Time, rate core.Milli) {
+	m.total, m.at, m.rate = m.read(now), now, rate
 }
 
 // Proc is one fake process.
@@ -47,7 +64,7 @@ type Proc struct {
 	H    core.ProcHandle
 	Spec platform.SpawnSpec // as spawned: Env holds its TMPDIR mark
 	Pgid int                // its process group: its own pid, or Group's leader's
-	CPU  time.Duration      // the CPU time it used, as UseCPU added it
+	cpu  meter              // its CPU time, at the rate Burn set
 	f    *Platform
 	exit *core.ExitInfo
 	subs []chan core.ExitInfo
@@ -56,8 +73,9 @@ type Proc struct {
 // New is a fake whose marks are under root; idOf names a key's lease, as
 // the real platforms' Config.IDOf does.
 func New(root core.AbsPath, idOf func(core.Key) (core.LeaseID, bool)) *Platform {
+	now := time.Now()
 	return &Platform{root: root, idOf: idOf, next: firstPid, procs: map[int]*Proc{}, ports: map[uint16]int{},
-		programs: map[core.AbsPath]func(*Proc){}}
+		programs: map[core.AbsPath]func(*Proc){}, busy: meter{at: now}, idle: meter{at: now, rate: cores * 1000}}
 }
 
 // Program makes every spawn of exe run run, on the spawning goroutine,
@@ -117,8 +135,24 @@ func (f *Platform) Client() *Proc {
 	return f.client
 }
 
-// Peer is Client's handle, whatever the connection.
-func (f *Platform) Peer(*net.UnixConn) (core.ProcHandle, error) { return f.Client().H, nil }
+// Peer is Client's handle, or ClientAs's, whatever the connection.
+func (f *Platform) Peer(*net.UnixConn) (core.ProcHandle, error) {
+	f.mu.Lock()
+	as := f.clientAs
+	f.mu.Unlock()
+	if as != nil {
+		return as.H, nil
+	}
+	return f.Client().H, nil
+}
+
+// ClientAs makes p the peer of connections from now on, as several CLIs'
+// calls are; nil is Client again.
+func (f *Platform) ClientAs(p *Proc) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clientAs = p
+}
 
 // Group is a process that no spawn started, live, with env, in leader's
 // process group: what a call's command started, say.
@@ -143,7 +177,7 @@ func (f *Platform) Outside(h core.ProcHandle) *Proc {
 
 func (f *Platform) add(s platform.SpawnSpec) *Proc {
 	f.next++
-	p := &Proc{H: core.ProcHandle{Pid: f.next, StartUs: int64(f.next)}, Spec: s, Pgid: f.next, f: f}
+	p := &Proc{H: core.ProcHandle{Pid: f.next, StartUs: int64(f.next)}, Spec: s, Pgid: f.next, f: f, cpu: meter{at: time.Now()}}
 	f.procs[p.H.Pid] = p
 	return p
 }
@@ -383,45 +417,53 @@ func (f *Platform) Clone(src, dst core.AbsPath) (core.CloneMode, error) {
 	return platform.CloneCopy, nil
 }
 
-// SetCPU sets the machine's busy and idle ticks since boot; its 8 cores
-// are Load's.
-func (f *Platform) SetCPU(busy, idle uint64) {
+// cores is the fake machine's: Load's.
+const cores = 8
+
+// SetIdle makes the machine's idle CPU idle milli-cores from now on; it
+// starts all idle.
+func (f *Platform) SetIdle(idle core.Milli) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.cpu = platform.CPUTimes{Cores: 8, Busy: busy, Idle: idle}
+	now := time.Now()
+	f.busy.set(now, cores*1000-idle)
+	f.idle.set(now, idle)
 }
 
-// UseCPU adds d to the process's CPU time.
-func (p *Proc) UseCPU(d time.Duration) {
+// Burn makes the process use m milli-cores of CPU from now on.
+func (p *Proc) Burn(m core.Milli) {
 	p.f.mu.Lock()
 	defer p.f.mu.Unlock()
-	p.CPU += d
+	p.cpu.set(time.Now(), m)
 }
 
+// CPU is the machine's busy and idle time so far, in milliseconds.
 func (f *Platform) CPU() (platform.CPUTimes, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.cpu, nil
+	now := time.Now()
+	return platform.CPUTimes{Cores: cores, Busy: uint64(f.busy.read(now) / time.Millisecond), Idle: uint64(f.idle.read(now) / time.Millisecond)}, nil
 }
 
 // CallCPU sums the CPU time of each call's live marked processes.
 func (f *Platform) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	now := time.Now()
 	out := make(map[core.CallID]time.Duration, len(calls))
 	for _, c := range calls {
 		out[c] = 0
 	}
 	for _, p := range f.live() {
 		if _, _, call, ok := p.mark(f); ok && slices.Contains(calls, call) {
-			out[call] += p.CPU
+			out[call] += p.cpu.read(now)
 		}
 	}
 	return out, nil
 }
 
 func (f *Platform) Layout() core.Layout  { return core.Layout{Root: f.root, SocketLimit: 100} }
-func (f *Platform) Load() core.LoadStamp { return core.LoadStamp{Load1Milli: 1000, Cores: 8} }
+func (f *Platform) Load() core.LoadStamp { return core.LoadStamp{Load1Milli: 1000, Cores: cores} }
 
 // live is the live processes, in pid order, with f.mu held.
 func (f *Platform) live() []*Proc {

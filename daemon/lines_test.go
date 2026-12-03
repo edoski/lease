@@ -437,7 +437,10 @@ func (p *linesPlatform) Load() core.LoadStamp { return core.LoadStamp{Load1Milli
 func (p *linesPlatform) Watch(core.ProcHandle) <-chan core.ExitInfo {
 	return make(chan core.ExitInfo)
 }
-func (p *linesPlatform) Same(core.ProcHandle) bool                   { return true }
+func (p *linesPlatform) Same(core.ProcHandle) bool { return true }
+func (p *linesPlatform) CPU() (platform.CPUTimes, error) {
+	return platform.CPUTimes{}, errors.New("these cases deliver their samples")
+}
 func (p *linesPlatform) Peer(*net.UnixConn) (core.ProcHandle, error) { return up, nil }
 func (p *linesPlatform) MemberOf(int) (core.Mark, core.ProcHandle, bool) {
 	if p.h.member == nil {
@@ -662,6 +665,16 @@ run = ["${frob}"]
 			h.deliver(core.Open{Req: 0, Call: core.Call{ID: "1@1", Owner: mustOwner("test:other")}, Ask: core.QuietWaiting{}})
 		},
 		run("run", "--quiet", "--max", "0.2", "--", "true"),
+	}},
+	{name: "waiting for heavy work", steps: []func(*lines){
+		func(h *lines) {
+			h.deliver(core.Open{Req: 0, Call: core.Call{ID: "1@1", Owner: mustOwner("test:other")}, Ask: core.HeavyWaiting{Work: "render", Demand: 8000}})
+			h.deliver(core.Capacity{Cores: 8, IdleMilli: 1000})
+		},
+		run("run", "--heavy", "--max", "0.2", "--", "true"),
+	}},
+	{name: "heavy and quiet, work without heavy", steps: []func(*lines){
+		run("run", "--heavy", "--quiet", "--", "true"), run("run", "--work", "render", "--", "true"),
 	}},
 	{name: "stop and rm by another owner, held, deleting", toml: devToml, steps: []func(*lines){
 		run("get", "dev"),

@@ -48,6 +48,8 @@ type Request struct {
 	// open
 	Ports    []string `json:"ports,omitempty"`    // --ports NAME,…
 	Quiet    bool     `json:"quiet,omitempty"`    // --quiet
+	Heavy    bool     `json:"heavy,omitempty"`    // --heavy
+	Work     string   `json:"work,omitempty"`     // --heavy: --work, or the command's program and first argument
 	Exec     string   `json:"exec,omitempty"`     // exec: the lease whose unit runs Argv
 	Argv     []string `json:"argv,omitempty"`     // exec: the command; argv[0] absolute
 	Admitted string   `json:"admitted,omitempty"` // the call whose TMPDIR the caller carried

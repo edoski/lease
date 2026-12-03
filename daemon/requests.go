@@ -257,6 +257,22 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 		owner = core.OwnerURI{}
 	}
 	call := core.Call{ID: id, CLI: peer, Owner: owner, Admitted: core.CallID(r.Admitted)}
+	var ask core.Ask = core.Light{}
+	switch {
+	case r.Quiet && r.Heavy:
+		closeFds(fds)
+		refuse(c, r, core.Refuse(core.ClassRefused, "bad params: --heavy and --quiet exclude each other"))
+		return
+	case r.Quiet:
+		ask = core.QuietWaiting{}
+	case r.Heavy:
+		if r.Work == "" || len(r.Work) > 512 {
+			closeFds(fds)
+			refuse(c, r, core.Refuse(core.ClassRefused, "bad params: --heavy needs a work name of 1 to 512 bytes"))
+			return
+		}
+		ask = core.HeavyWaiting{Work: r.Work, Demand: d.demand(r.Work)}
+	}
 	if r.Exec != "" {
 		l := d.leaseOf(r.Exec, owner)
 		if l == nil {
@@ -293,10 +309,6 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	d.arm(rid, p, r.Max) // a call waiting on quiet or its exec's lease answers "waiting" at --max (I12)
 	if len(r.Ports) > 0 {
 		d.probeBusy(len(r.Ports) + 8)
-	}
-	var ask core.Ask = core.Light{}
-	if r.Quiet {
-		ask = core.QuietWaiting{}
 	}
 	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Ask: ask})
 	if !known && d.exe.State().Calls[id] != nil {

@@ -125,13 +125,20 @@ func run(args []string) int {
 	var targets, ports []string
 	params := map[string]string{}
 	var passed []string
-	quiet := false
+	quiet, heavy, work := false, false, ""
 	max := 0.0
 	for i := 0; i < len(pre); i++ {
 		a := pre[i]
 		switch {
 		case a == "--quiet":
 			quiet = true
+		case a == "--heavy":
+			heavy = true
+		case a == "--work" && i+1 < len(pre):
+			i++
+			work = pre[i]
+		case strings.HasPrefix(a, "--work="):
+			work = strings.TrimPrefix(a, "--work=")
 		case a == "--ports" && i+1 < len(pre):
 			i++
 			ports = append(ports, strings.Split(pre[i], ",")...)
@@ -155,11 +162,19 @@ func run(args []string) int {
 			refused("bad params: unexpected word "+a, "")
 		}
 	}
+	switch {
+	case heavy && quiet:
+		refused("bad params: --heavy and --quiet exclude each other", "lease run --heavy -- <cmd…>, or lease run --quiet -- <cmd…> for timings")
+	case work != "" && !heavy:
+		refused("bad params: --work names heavy work", "lease run --heavy --work "+work+" -- <cmd…>")
+	case heavy && work == "":
+		work = workOf(cmd)
+	}
 	c := newClient()
 	owner := c.owner()
 	start := time.Now()
 	load0 := ""
-	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Max: max, Admitted: admitted(c.root)}
+	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Heavy: heavy, Work: work, Max: max, Admitted: admitted(c.root)}
 	reattach := func() error {
 		rep := c.do(open, nil, nil)
 		if rep.Refusal != nil {
@@ -212,6 +227,21 @@ func run(args []string) int {
 	reportEnd(end)
 	fmt.Fprintf(os.Stderr, "lease: exit=%d %s load=%s→%s\n", code, dur(time.Since(start)), strings.Split(load0, "/")[0], end.Load)
 	return code
+}
+
+// workOf names heavy work given no --work: the command's program, as PATH
+// finds it, and its first argument.
+func workOf(cmd []string) string {
+	prog := cmd[0]
+	if p, err := exec.LookPath(prog); err == nil {
+		if abs, err := filepath.Abs(p); err == nil {
+			prog = abs
+		}
+	}
+	if len(cmd) > 1 {
+		return prog + " " + cmd[1]
+	}
+	return prog
 }
 
 func dur(d time.Duration) string {

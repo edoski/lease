@@ -77,6 +77,8 @@ type Daemon struct {
 	until     []*pending           // stop and rm, answered once done
 	owners    *owners
 	members   map[core.Key][]core.ProcHandle // the last scan's members, for I8
+	samp      sampler                        // heavy work's CPU (heavy.go)
+	work      workBook                       // <root>/work.json, read at first need
 	exiting   bool
 
 	// read off the loop too, each guarding itself
@@ -128,6 +130,7 @@ func build(deps Deps) *Daemon {
 		execRoots: map[core.CallID][]core.ProcHandle{},
 		members:   map[core.Key][]core.ProcHandle{}, stopping: map[core.CallID]bool{},
 		inputs: plan.NewInputs(),
+		samp:   sampler{uses: map[core.CallID][]core.Milli{}, works: map[core.CallID]string{}},
 	}
 	if d.clock == nil {
 		d.clock = time.Now
@@ -421,6 +424,7 @@ func (d *Daemon) afterReduce() {
 		p.conn.Write(r)
 	}
 	d.until = keep
+	d.sampling()
 	d.maybeIdle()
 }
 

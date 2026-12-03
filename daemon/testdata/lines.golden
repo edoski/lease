@@ -264,6 +264,19 @@ $ lease run --quiet --max 0.2 -- true
 lease: waiting: quiet; next: rerun the same command
 exit 3
 
+## waiting for heavy work
+$ lease run --heavy --max 0.2 -- true
+lease: waiting: heavy: 0 ahead, 7.0/8 cores busy; next: rerun with run_in_background and --max 3600
+exit 3
+
+## heavy and quiet, work without heavy
+$ lease run --heavy --quiet -- true
+lease: refused: bad params: --heavy and --quiet exclude each other; next: lease run --heavy -- <cmd…>, or lease run --quiet -- <cmd…> for timings
+exit 2
+$ lease run --work render -- true
+lease: refused: bad params: --work names heavy work; next: lease run --heavy --work render -- <cmd…>
+exit 2
+
 ## stop and rm by another owner, held, deleting
 $ lease get dev
 exit 0
