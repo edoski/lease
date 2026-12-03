@@ -258,3 +258,7 @@ Order logic: P0 removes the CPU gate before anything else builds on it. P1 to P3
 - Apple M2 Max media engine: <https://www.apple.com/newsroom/2023/01/apple-unveils-m2-pro-and-m2-max-next-generation-chips-for-next-level-workflows/>
 - Apple SDK headers: `dispatch/source.h` (pressure flags), `mach/vm_statistics.h` (swap-ins), `sys/resource.h` (`ri_phys_footprint`, `ri_lifetime_max_phys_footprint`)
 - Local: `~/.lease/journal` (the 3 Dec quiet timeline), `docs/research/` (`lane-A-scope`, `lane-C-platforms`, `ovh-facts`, `experiments/E4-*`), and PR #14 at `origin/t3/lease-audit-fixes` (`61a382c`, `e3b63bd`, `9691f05`, `491d3c5`)
+
+## Scheduling the Mac experiment (Edo, 3 Dec)
+
+Run it late at night, and only once the Academy thread has no running and no planned work: every builder finished and nothing queued in its plan. Check that thread before starting, not just the load.
