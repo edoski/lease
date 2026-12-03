@@ -743,6 +743,7 @@ func runFromV1(r core.StepRun) core.StepRun {
 	case core.ObjectUp:
 		lost = r.Running && r.H == (core.DriverHandle{})
 	case core.JobDone:
+		// a done job with no inputs, outputs or live result reads as Lost too: harmless, both stop and rerun it
 		lost = r.InputsHash == "" && len(r.Out) == 0 && !r.Live
 	case core.ProcDown:
 		lost = r.Last == (core.ProcHandle{}) && r.Exit == (core.ExitInfo{}) && len(r.SysV) == 0

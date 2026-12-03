@@ -146,7 +146,9 @@ func TestV1FixtureConverts(t *testing.T) {
 }
 
 // Each sentinel of v1 reads as its v2 variant, from a v1 journal and from a
-// v1 plan.json, which carried no header; every other value is kept.
+// v1 plan.json, which carried no header; every other value is kept. Each
+// case is one main's core wrote: a sentinel run on a step of its type
+// (Recover, of a start a crash cut), and an added proc's runs.
 func TestV1SentinelsConvert(t *testing.T) {
 	h := core.ProcHandle{Pid: 7, StartUs: 1}
 	c := core.Cause{Kind: core.KindStopFailed, Line: "survived KILL"}
@@ -171,25 +173,34 @@ func TestV1SentinelsConvert(t *testing.T) {
 			t.Errorf("%s: %#v read as %#v, want %#v", tc.name, tc.v1, got.State, tc.want)
 		}
 	}
+	proc, job := core.Proc{Name: "p"}, core.Job{Name: "j"}
+	object, template := core.Object{Name: "o", Driver: "apple"}, core.Template{Name: "t", Kind: "pg"}
 	for _, tc := range []struct {
+		step     core.Step
 		v1, want core.StepRun
 	}{
-		{core.Cloned{}, core.Lost{}},
-		{core.Cloned{Key: "sha256:1", Mode: "cow"}, core.Cloned{Key: "sha256:1", Mode: "cow"}},
-		{core.ObjectUp{Running: true}, core.Lost{}},
-		{core.ObjectUp{H: core.DriverHandle{Driver: "apple", Ref: "c1"}, Running: true}, core.ObjectUp{H: core.DriverHandle{Driver: "apple", Ref: "c1"}, Running: true}},
-		{core.ObjectUp{}, core.ObjectUp{}},
-		{core.JobDone{}, core.Lost{}},
-		{core.JobDone{Live: true}, core.JobDone{Live: true}},
-		{core.ProcDown{}, core.Lost{}},
-		{core.ProcDown{Last: h}, core.ProcDown{Last: h}},
-		{core.ProcDown{Exit: core.ExitInfo{ByLease: true}}, core.ProcDown{Exit: core.ExitInfo{ByLease: true}}},
+		{template, core.Cloned{}, core.Lost{}},
+		{template, core.Cloned{Key: "sha256:1", Mode: "cow"}, core.Cloned{Key: "sha256:1", Mode: "cow"}},
+		{object, core.ObjectUp{Running: true}, core.Lost{}},
+		{object, core.ObjectUp{H: core.DriverHandle{Driver: "apple", Ref: "c1"}, Running: true}, core.ObjectUp{H: core.DriverHandle{Driver: "apple", Ref: "c1"}, Running: true}},
+		{object, core.ObjectUp{H: core.DriverHandle{Driver: "apple", Ref: "c1"}}, core.ObjectUp{H: core.DriverHandle{Driver: "apple", Ref: "c1"}}},
+		{job, core.JobDone{}, core.Lost{}},
+		{job, core.JobDone{InputsHash: "sha256:2", Live: true}, core.JobDone{InputsHash: "sha256:2", Live: true}},
+		{proc, core.ProcDown{}, core.Lost{}},
+		{proc, core.ProcDown{Last: h}, core.ProcDown{Last: h}},
+		{proc, core.ProcDown{Exit: core.ExitInfo{ByLease: true}}, core.ProcDown{Exit: core.ExitInfo{ByLease: true}}},
 	} {
-		l := lease(core.Shed{}, tc.v1, core.NotYet{})
-		l.Added["svc"] = core.Added{Step: core.Proc{Name: "svc"}, Run: tc.v1}
-		got := convert(t, l)
-		if !reflect.DeepEqual(got.Runs[0], tc.want) || !reflect.DeepEqual(got.Added["svc"].Run, tc.want) {
-			t.Errorf("%#v read as %#v and, added, %#v; want %#v", tc.v1, got.Runs[0], got.Added["svc"].Run, tc.want)
+		l := lease(core.Shed{}, tc.v1)
+		l.Plan.Steps = []core.Step{tc.step}
+		if got := convert(t, l); !reflect.DeepEqual(got.Runs[0], tc.want) {
+			t.Errorf("%T's %#v read as %#v, want %#v", tc.step, tc.v1, got.Runs[0], tc.want)
+		}
+	}
+	for _, run := range []core.StepRun{core.ProcUp{H: h}, core.ProcDown{Last: h}, core.ProcDown{Last: h, Exit: core.ExitInfo{Code: 1}}} {
+		l := lease(core.Shed{}, core.NotYet{}, core.NotYet{})
+		l.Added["svc"] = core.Added{Step: core.Proc{Name: "svc"}, Run: run}
+		if got := convert(t, l); !reflect.DeepEqual(got.Added["svc"].Run, run) {
+			t.Errorf("an added proc's %#v read as %#v", run, got.Added["svc"].Run)
 		}
 	}
 }
