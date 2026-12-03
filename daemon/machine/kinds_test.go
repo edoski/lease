@@ -50,10 +50,10 @@ func TestAtReadyIsTheStepsKinds(t *testing.T) {
 		return up.Run.(core.ProcUp).SysV
 	}
 	sh := core.AbsPath("/bin/sh")
-	if ids := start(core.Proc{Name: "postgres", Exe: sh, Argv: []core.Word{"sh"}, Ready: core.ProbeNone{}}); ids != nil {
+	if ids := start(core.Proc{Name: "postgres", Exe: sh, Argv: []core.Word{core.Text("sh")}, Ready: core.ProbeNone{}}); ids != nil {
 		t.Errorf("a recipe's proc named postgres recorded %v", ids)
 	}
-	ids := start(core.Proc{Name: "db", Exe: sh, Argv: []core.Word{"sh"}, Ready: core.ProbeNone{}, Kind: "rec"})
+	ids := start(core.Proc{Name: "db", Exe: sh, Argv: []core.Word{core.Text("sh")}, Ready: core.ProbeNone{}, Kind: "rec"})
 	if len(ids) != 1 || ids[0].Key != 42 {
 		t.Fatalf("the kind's proc recorded %v, want its one id", ids)
 	}

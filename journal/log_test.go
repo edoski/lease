@@ -28,6 +28,7 @@ var variants = map[reflect.Type][]any{
 	reflect.TypeFor[core.NeedTarget](): {core.NeedRecipe{}, core.NeedKind{}},
 	reflect.TypeFor[core.StepRun]():    {core.NotYet{}, core.DirMade{}, core.PortClaimed{}, core.ProcUp{}, core.ProcDown{}, core.JobDone{}, core.ObjectUp{}, core.NeedHeld{}, core.Cloned{}, core.Lost{}},
 	reflect.TypeFor[core.Admission]():  {core.Light{}, core.QuietWaiting{}, core.QuietHeld{}},
+	reflect.TypeFor[core.Seg]():        {core.Lit(""), core.PortRef{}, core.DirRef{}, core.OutRef{}, core.NeedRef{}, core.LeaseIDRef{}},
 }
 
 // rounds is the most variants any sealed interface has: a lone interface
@@ -51,6 +52,10 @@ func fill(v reflect.Value, k int) { fillFrom(variants, v, k) }
 func fillFrom(variants map[reflect.Type][]any, v reflect.Value, k int) {
 	fill := func(v reflect.Value, k int) { fillFrom(variants, v, k) }
 	t := v.Type()
+	if _, parts := variants[reflect.TypeFor[core.Seg]()]; !parts && t == reflect.TypeFor[core.Word]() {
+		v.Set(reflect.ValueOf(core.Text("s" + strconv.Itoa(k)))) // lease-journal/1's words were text
+		return
+	}
 	if t == reflect.TypeFor[core.OwnerURI]() {
 		o, _ := core.ParseOwner("t3:thread/" + strconv.Itoa(k))
 		v.Set(reflect.ValueOf(o))
@@ -133,7 +138,7 @@ func TestVariantsListEveryCoreVariant(t *testing.T) {
 		"holder": reflect.TypeFor[core.Holder](), "leaseState": reflect.TypeFor[core.LeaseState](),
 		"step": reflect.TypeFor[core.Step](), "probe": reflect.TypeFor[core.Probe](),
 		"needTarget": reflect.TypeFor[core.NeedTarget](), "stepRun": reflect.TypeFor[core.StepRun](),
-		"admission": reflect.TypeFor[core.Admission](),
+		"admission": reflect.TypeFor[core.Admission](), "seg": reflect.TypeFor[core.Seg](),
 	}
 	pkgs, err := parser.ParseDir(token.NewFileSet(), "../core", nil, parser.SkipObjectResolution)
 	if err != nil {

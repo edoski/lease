@@ -70,7 +70,7 @@ func TestOneReadyWordIsOneRuleForAProcAndAContainer(t *testing.T) {
 		f := newOnFake(t)
 		exe := f.prog("web", func(*fake.Proc) {})
 		in := f.m.Start(core.StartStep{ID: lease, Key: key, Index: 1, Cwd: f.root, Within: 1, ReadyPort: port,
-			Step: core.Proc{Name: "web", Exe: exe, Argv: []core.Word{"web"}, Ready: core.ProbeHTTP{Port: "web", Path: "/health"}}})
+			Step: core.Proc{Name: "web", Exe: exe, Argv: []core.Word{core.Text("web")}, Ready: core.ProbeHTTP{Port: "web", Path: "/health"}}})
 		_, proc := in.(core.Started)
 
 		k := container.Kind{Driver: running{}}

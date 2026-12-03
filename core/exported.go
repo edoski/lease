@@ -66,10 +66,7 @@ func ParseProbe(s string) (Probe, error) {
 		}
 		return ProbeHTTP{Port: port, Path: "/" + path}, nil
 	case "cmd":
-		var argv []Word
-		for _, w := range strings.Fields(rest) {
-			argv = append(argv, Word(w))
-		}
+		argv := Texts(strings.Fields(rest)...)
 		if len(argv) == 0 {
 			return nil, fmt.Errorf("ready %q has no command", s)
 		}

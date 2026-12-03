@@ -105,12 +105,12 @@ func TestARestartWhoseKillFailsStartsNothing(t *testing.T) {
 	root := t.TempDir()
 	m := New(Deps{Root: core.AbsPath(root), Platform: killFails{t: t}})
 	exe := core.AbsPath("/bin/sleep")
-	web := core.Proc{Name: "web", Exe: exe, Argv: []core.Word{"sleep", "60"}, Ready: core.ProbeNone{}}
+	web := core.Proc{Name: "web", Exe: exe, Argv: []core.Word{core.Text("sleep"), core.Text("60")}, Ready: core.ProbeNone{}}
 	in := m.Start(core.StartStep{ID: "dev-k2345", Key: "k2345", Index: 1, Step: web, Cwd: core.AbsPath(root), Within: 5, Restart: true})
 	if f, ok := in.(core.StartFailed); !ok || f.Cause.Kind != core.KindStopFailed {
 		t.Fatalf("proc restart = %#v, want StartFailed{stop-failed}", in)
 	}
-	up := core.Job{Name: "up", Exe: exe, Argv: []core.Word{"sleep", "0"}, Ready: core.ProbeNone{}}
+	up := core.Job{Name: "up", Exe: exe, Argv: []core.Word{core.Text("sleep"), core.Text("0")}, Ready: core.ProbeNone{}}
 	in = m.Start(core.StartStep{ID: "dev-k2345", Key: "k2345", Index: 2, Step: up, Cwd: core.AbsPath(root), Within: 5, Restart: true})
 	if f, ok := in.(core.StartFailed); !ok || f.Cause.Kind != core.KindStopFailed {
 		t.Fatalf("job restart = %#v, want StartFailed{stop-failed}", in)

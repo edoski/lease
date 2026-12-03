@@ -100,7 +100,7 @@ func TestHelloNamesAnAddedThingsKindWhileItStarts(t *testing.T) {
 	})(h)
 	id := h.lease("dev")
 	h.deliver(core.Client{Req: 1 << 40, Peer: core.LeaseMark{ID: id, Step: "web"}, PeerOK: true,
-		Method: core.ClientSpawn{Proc: core.Proc{Name: "svc", Exe: "/bin/sleep", Argv: []core.Word{"/bin/sleep"}}}})
+		Method: core.ClientSpawn{Proc: core.Proc{Name: "svc", Exe: "/bin/sleep", Argv: []core.Word{core.Text("/bin/sleep")}}}})
 	var hello struct {
 		Added map[string]map[string]any `json:"added"`
 	}

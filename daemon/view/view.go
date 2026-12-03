@@ -97,7 +97,7 @@ func (d View) Ls(st *core.State, all bool, owner core.OwnerURI, cpu CPU) string 
 		ex, _ := core.Exports(st, l)
 		head := "-"
 		if len(ex) > 1 {
-			head = ex[1].Key + "=" + string(ex[1].Value)
+			head = ex[1].Key + "=" + ex[1].Value.String()
 			if len(head) > 40 {
 				head = head[:39] + "…"
 			}

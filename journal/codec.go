@@ -652,8 +652,10 @@ func decodeV1(b []byte) (core.Effect, error) {
 // check, Shedding{len(Steps)} the added procs' stops and Deleting{-1} the
 // folder's removal; a run with no key or handle (Cloned{}, a running
 // ObjectUp{}, JobDone{}, ProcDown{}) was a start a crash cut, or a kill
-// that failed: it may run, and no handle names it.
+// that failed: it may run, and no handle names it. And v1 wrote every word
+// as a string, its run-time templates as ${…}: the plan's are parsed here.
 func fromV1(l *core.Lease) {
+	wordsFromV1(&l.Plan)
 	n := len(l.Plan.Steps)
 	switch st := l.State.(type) {
 	case core.Starting:
@@ -676,6 +678,59 @@ func fromV1(l *core.Lease) {
 	for name, a := range l.Added {
 		a.Run = runFromV1(a.Run)
 		l.Added[name] = a
+	}
+}
+
+// wordsFromV1 parses the words of a v1 plan that held run-time templates:
+// its steps', its env and its exports. The caller's login and a client's
+// procs were written as given, and stay text. A word that does not parse
+// failed at every start in v1; it stays text rather than refuse the log.
+func wordsFromV1(p *core.FrozenPlan) {
+	word := func(w core.Word) core.Word {
+		if x, err := core.ParseWord(w.String()); err == nil {
+			return x
+		}
+		return w
+	}
+	words := func(ws []core.Word) {
+		for i := range ws {
+			ws[i] = word(ws[i])
+		}
+	}
+	env := func(vs []core.EnvVar) {
+		for i := range vs {
+			vs[i].Value = word(vs[i].Value)
+		}
+	}
+	probe := func(pr core.Probe) {
+		if c, ok := pr.(core.ProbeCmd); ok {
+			words(c.Argv)
+		}
+	}
+	for i, st := range p.Steps {
+		switch s := st.(type) {
+		case core.Proc:
+			words(s.Argv)
+			env(s.Env)
+			words(s.Stop.Argv)
+			probe(s.Ready)
+		case core.Job:
+			words(s.Argv)
+			env(s.Env)
+			words(s.Stop.Argv)
+			probe(s.Ready)
+			s.Output.File = word(s.Output.File)
+			p.Steps[i] = s
+		case core.Template:
+			s.Into = word(s.Into)
+			env(s.Vars)
+			p.Steps[i] = s
+		case core.Dir, core.Port, core.Object, core.Need:
+		}
+	}
+	env(p.Env)
+	for i := range p.Exports {
+		p.Exports[i].Value = word(p.Exports[i].Value)
 	}
 }
 

@@ -420,7 +420,7 @@ func (d *Daemon) Reply(rep core.Reply) {
 			break
 		}
 		for _, e := range rep.Exports {
-			out.Exports = append(out.Exports, [2]string{e.Key, string(e.Value)})
+			out.Exports = append(out.Exports, [2]string{e.Key, e.Value.String()})
 		}
 		out.Reused = rep.Reused
 		if !rep.Reused {
@@ -605,7 +605,7 @@ func (d *Daemon) apiBody(p *pending, rep core.Reply) json.RawMessage {
 	case core.ClientNeed:
 		ex := map[string]string{}
 		for _, e := range rep.Exports {
-			ex[e.Key] = string(e.Value)
+			ex[e.Key] = e.Value.String()
 		}
 		b, _ := json.Marshal(map[string]any{"exports": ex})
 		return b

@@ -142,7 +142,7 @@ func (r *red) spawnable(l *Lease, p *Proc) error {
 		return fmt.Errorf("ready_within %d is over %d", p.ReadyWithin, MaxReadyWithin)
 	}
 	if len(p.Stop.Argv) > 0 {
-		if !strings.HasPrefix(string(p.Stop.Argv[0]), "/") {
+		if !strings.HasPrefix(p.Stop.Argv[0].String(), "/") {
 			return fmt.Errorf("stop %q is not absolute", p.Stop.Argv[0])
 		}
 		if p.Stop.Within == 0 {

@@ -525,7 +525,7 @@ func (s *Sim) client() {
 		if s.cfg.Faults && s.rng.IntN(5) == 0 {
 			exe = "svc"
 		}
-		m = core.ClientSpawn{Proc: core.Proc{Name: name, Exe: exe, Argv: []core.Word{core.Word(exe)}, StopSignal: "TERM"}}
+		m = core.ClientSpawn{Proc: core.Proc{Name: name, Exe: exe, Argv: []core.Word{core.Text(string(exe))}, StopSignal: "TERM"}}
 	case 1:
 		m = core.ClientPort{Name: "cp" + name}
 	default:

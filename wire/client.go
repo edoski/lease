@@ -111,13 +111,13 @@ func (s SpawnReq) method() (core.ClientMethod, *core.Refusal) {
 	p := core.Proc{Name: s.Name, Exe: core.AbsPath(s.Argv[0]), Cwd: core.RelPath(s.Cwd),
 		ReadyWithin: core.Seconds(max(s.ReadyWithin, 0)), StopSignal: core.Signal(s.StopSignal)}
 	for _, a := range s.Argv {
-		p.Argv = append(p.Argv, core.Word(a))
+		p.Argv = append(p.Argv, core.Text(a))
 	}
 	for _, k := range slices.Sorted(maps.Keys(s.Env)) {
-		p.Env = append(p.Env, core.EnvVar{Key: k, Value: core.Word(s.Env[k])})
+		p.Env = append(p.Env, core.EnvVar{Key: k, Value: core.Text(s.Env[k])})
 	}
 	for _, a := range s.Stop {
-		p.Stop.Argv = append(p.Stop.Argv, core.Word(a))
+		p.Stop.Argv = append(p.Stop.Argv, core.Text(a))
 	}
 	p.Stop.Within = core.Seconds(max(s.StopWithin, 0))
 	pr, err := core.ParseProbe(s.Ready)

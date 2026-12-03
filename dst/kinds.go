@@ -26,12 +26,12 @@ func (k fakePG) Lower(_ context.Context, params map[string]any, m kind.Machine) 
 	}
 	plan := core.FrozenPlan{Root: m.Root, PATH: m.PATH, Resolved: map[string]string{"major": major}, Steps: []core.Step{
 		core.Dir{Name: "scratch"}, core.Dir{Name: "data", Class: core.Data}, core.Port{Name: "pg"},
-		core.Template{Name: "template", Key: "k17", Family: "pg17", Into: "${dir.data}", Kind: "pg",
-			Vars: []core.EnvVar{{Key: "port", Value: "${port.pg}"}}, ReadyWithin: core.DefaultReadyWithin},
-		core.Proc{Name: "postgres", Exe: "/opt/pg/17/bin/postgres", Argv: []core.Word{"/opt/pg/17/bin/postgres", "--port", "${port.pg}"},
+		core.Template{Name: "template", Key: "k17", Family: "pg17", Into: core.MustWord("${dir.data}"), Kind: "pg",
+			Vars: []core.EnvVar{{Key: "port", Value: core.MustWord("${port.pg}")}}, ReadyWithin: core.DefaultReadyWithin},
+		core.Proc{Name: "postgres", Exe: "/opt/pg/17/bin/postgres", Argv: []core.Word{core.Text("/opt/pg/17/bin/postgres"), core.Text("--port"), core.MustWord("${port.pg}")},
 			Ready: core.ProbeTCP{Port: "pg"}, ReadyWithin: core.DefaultReadyWithin, StopSignal: "INT", StopGrace: 60, Kind: "pg"},
 	}}
-	plan.Exports = []core.Export{{Key: "url", Value: "postgres://127.0.0.1:${port.pg}/db"}}
+	plan.Exports = []core.Export{{Key: "url", Value: core.MustWord("postgres://127.0.0.1:${port.pg}/db")}}
 	return kind.Lowered{Plan: plan, Ident: "pg major=17", Asked: kind.Asked(params, "major")}, nil
 }
 
@@ -45,6 +45,6 @@ func (fakeContainer) Lower(_ context.Context, _ map[string]any, m kind.Machine) 
 	plan := core.FrozenPlan{Root: m.Root, PATH: m.PATH, Resolved: map[string]string{}, Steps: []core.Step{
 		core.Dir{Name: "scratch"}, core.Port{Name: "api"}, core.Object{Name: "ctr", Driver: "fake"},
 	}}
-	plan.Exports = []core.Export{{Key: "addr.api", Value: "ctr:${port.api}"}}
+	plan.Exports = []core.Export{{Key: "addr.api", Value: core.MustWord("ctr:${port.api}")}}
 	return kind.Lowered{Plan: plan, Ident: "container image=x"}, nil
 }

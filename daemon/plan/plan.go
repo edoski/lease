@@ -258,7 +258,7 @@ func loginOf(m map[string]string) []core.EnvVar {
 	var out []core.EnvVar
 	for _, k := range wire.LoginVars {
 		if v, ok := m[k]; ok {
-			out = append(out, core.EnvVar{Key: k, Value: core.Word(v)})
+			out = append(out, core.EnvVar{Key: k, Value: core.Text(v)})
 		}
 	}
 	return out
@@ -267,7 +267,7 @@ func loginOf(m map[string]string) []core.EnvVar {
 func loginMap(vs []core.EnvVar) map[string]string {
 	out := map[string]string{}
 	for _, v := range vs {
-		out[v.Key] = string(v.Value)
+		out[v.Key] = v.Value.String()
 	}
 	return out
 }

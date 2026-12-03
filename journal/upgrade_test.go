@@ -16,7 +16,7 @@ func TestAPlanFromBeforeStopGraceReadsAsPGLowersItToday(t *testing.T) {
 			ID: "db-k0001", Name: "db", Key: "k0001", State: core.Shed{},
 			Plan: core.FrozenPlan{Root: "/l", Steps: []core.Step{
 				core.Dir{Name: "data", Class: core.Data},
-				core.Template{Name: "template", Kind: template, Into: "${dir.data}"},
+				core.Template{Name: "template", Kind: template, Into: core.MustWord("${dir.data}")},
 				core.Proc{Name: "postgres", Exe: "/opt/pg/bin/postgres", StopSignal: core.SigINT},
 			}},
 			Runs: []core.StepRun{core.NotYet{}, core.NotYet{}, core.NotYet{}},

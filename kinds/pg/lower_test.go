@@ -59,7 +59,7 @@ func TestLowerPlan(t *testing.T) {
 		t.Errorf("ready %T, want pg_isready", pm.Ready)
 	}
 	tpl := got.Plan.Steps[4].(core.Template)
-	if tpl.Into != "${dir.data}" || tpl.Kind != "pg" || tpl.ReadyWithin != core.DefaultReadyWithin {
+	if tpl.Into.String() != "${dir.data}" || tpl.Kind != "pg" || tpl.ReadyWithin != core.DefaultReadyWithin {
 		t.Errorf("template %+v", tpl)
 	}
 	for f, v := range got.Asked { // I9: every asked field is what was resolved
@@ -72,7 +72,7 @@ func TestLowerPlan(t *testing.T) {
 	}
 	var exports []string
 	for _, e := range got.Plan.Exports {
-		exports = append(exports, e.Key+"="+string(e.Value))
+		exports = append(exports, e.Key+"="+e.Value.String())
 	}
 	want := []string{"url.postgres=postgres://postgres@127.0.0.1:${port.pg}/postgres", "port=${port.pg}", "sock=${dir.sock}"}
 	if !reflect.DeepEqual(exports, want) {

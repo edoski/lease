@@ -21,12 +21,15 @@ const (
 )
 
 // variantsV1 is lease-journal/1's variants: v2 added Checking,
-// SheddingAdded, Removing and Lost for v1's sentinels.
+// SheddingAdded, Removing and Lost for v1's sentinels, and parsed words
+// into parts, where v1 wrote each as a string.
 var variantsV1 = func() map[reflect.Type][]any {
 	added := []any{core.Checking{}, core.SheddingAdded{}, core.Removing{}, core.Lost{}}
 	out := map[reflect.Type][]any{}
 	for t, vs := range variants {
-		out[t] = slices.DeleteFunc(slices.Clone(vs), func(v any) bool { return slices.Contains(added, v) })
+		if t != reflect.TypeFor[core.Seg]() {
+			out[t] = slices.DeleteFunc(slices.Clone(vs), func(v any) bool { return slices.Contains(added, v) })
+		}
 	}
 	return out
 }()
@@ -188,6 +191,40 @@ func TestV1SentinelsConvert(t *testing.T) {
 		if !reflect.DeepEqual(got.Runs[0], tc.want) || !reflect.DeepEqual(got.Added["svc"].Run, tc.want) {
 			t.Errorf("%#v read as %#v and, added, %#v; want %#v", tc.v1, got.Runs[0], got.Added["svc"].Run, tc.want)
 		}
+	}
+}
+
+// v1 wrote words as strings: a plan's run-time templates parse into
+// references, and what the caller or a client gave stays text.
+func TestV1WordsParse(t *testing.T) {
+	text := core.Text
+	l := core.Lease{ID: "x-aaaaa", Key: "aaaaa", State: core.Shed{}, Holds: map[core.Holder]struct{}{},
+		Plan: core.FrozenPlan{
+			Login: []core.EnvVar{{Key: "HOME", Value: text("/h/${odd}")}},
+			Env:   []core.EnvVar{{Key: "URL", Value: text("http://127.0.0.1:${port.web}/")}},
+			Steps: []core.Step{
+				core.Port{Name: "web"},
+				core.Proc{Name: "web", Argv: []core.Word{text("/bin/web"), text("--dir=${dir.data}")},
+					Ready: core.ProbeCmd{Argv: []core.Word{text("/bin/check"), text("${port.web}")}}},
+				core.Template{Name: "t", Into: text("${dir.data}"), Vars: []core.EnvVar{{Key: "port", Value: text("${port.web}")}}},
+			},
+			Exports: []core.Export{{Key: "DB", Value: text("${need.db.url}")}, {Key: "ID", Value: text("${lease.id}")}},
+		},
+		Runs:  []core.StepRun{core.NotYet{}, core.NotYet{}, core.NotYet{}},
+		Added: map[string]core.Added{"svc": {Step: core.Proc{Name: "svc", Argv: []core.Word{text("sh"), text("echo ${HOME}")}}, Run: core.NotYet{}}},
+	}
+	got := convert(t, l)
+	want := l
+	want.Plan.Env = []core.EnvVar{{Key: "URL", Value: core.Word{core.Lit("http://127.0.0.1:"), core.PortRef{Name: "web"}, core.Lit("/")}}}
+	want.Plan.Steps = []core.Step{
+		core.Port{Name: "web"},
+		core.Proc{Name: "web", Argv: []core.Word{text("/bin/web"), {core.Lit("--dir="), core.DirRef{Name: "data"}}},
+			Ready: core.ProbeCmd{Argv: []core.Word{text("/bin/check"), {core.PortRef{Name: "web"}}}}},
+		core.Template{Name: "t", Into: core.Word{core.DirRef{Name: "data"}}, Vars: []core.EnvVar{{Key: "port", Value: core.Word{core.PortRef{Name: "web"}}}}},
+	}
+	want.Plan.Exports = []core.Export{{Key: "DB", Value: core.Word{core.NeedRef{Alias: "db", Key: "url"}}}, {Key: "ID", Value: core.Word{core.LeaseIDRef{}}}}
+	if !reflect.DeepEqual(got.Plan, want.Plan) || !reflect.DeepEqual(got.Added, want.Added) {
+		t.Fatalf("v1 words read as\n%#v\n%#v\nwant\n%#v\n%#v", got.Plan, got.Added, want.Plan, want.Added)
 	}
 }
 

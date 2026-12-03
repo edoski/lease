@@ -170,7 +170,7 @@ func hookOf(st core.Step) core.Hook {
 func firstTmp(env []core.EnvVar) string {
 	for _, v := range env {
 		if v.Key == "TMPDIR" {
-			return string(v.Value)
+			return v.Value.String()
 		}
 	}
 	return ""
@@ -178,8 +178,8 @@ func firstTmp(env []core.EnvVar) string {
 
 func portArg(argv []core.Word) uint16 {
 	for i, w := range argv {
-		if w == "--port" && i+1 < len(argv) {
-			if n, err := strconv.Atoi(string(argv[i+1])); err == nil {
+		if w.String() == "--port" && i+1 < len(argv) {
+			if n, err := strconv.Atoi(argv[i+1].String()); err == nil {
 				return uint16(n)
 			}
 		}
@@ -278,7 +278,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: *c})
 				return
 			}
-			into := string(st.Into)
+			into := st.Into.String()
 			if !strings.HasPrefix(into, fmt.Sprintf("%s/%s/", root, e.Key)) {
 				s.violate("I14", "template %s cloned into %s, outside the lease folder", st.Name, into)
 			}
@@ -378,7 +378,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 				peer := core.LeaseMark{ID: e.ID, Step: st.Name}
 				s.requestFrom(p, "spawn", 100*sec, func(id core.ReqID) core.Input {
 					return core.Client{Req: id, Now: s.now, Peer: peer, PeerOK: true, Method: core.ClientSpawn{Proc: core.Proc{
-						Name: "svc-" + st.Name, Exe: "/usr/bin/svc", Argv: []core.Word{"/usr/bin/svc"}}}}
+						Name: "svc-" + st.Name, Exe: "/usr/bin/svc", Argv: []core.Word{core.Text("/usr/bin/svc")}}}}
 				}, func(core.Reply) {
 					delete(s.launcherWaits, e.ID)
 					answered = true

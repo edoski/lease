@@ -47,7 +47,7 @@ func (s *Store) Start(ctx context.Context, p platform.Platform, k core.Key, t co
 	if err := json.Unmarshal(t.Spec, &sp); err != nil {
 		return core.Cloned{}, Got{}, fmt.Errorf("template spec: %w", err)
 	}
-	into := string(t.Into)
+	into := t.Into.String()
 	lease := filepath.Join(string(p.Layout().Root), string(k))
 	if fi, err := os.Lstat(into); err != nil || !fi.IsDir() || filepath.Dir(into) != lease { // I14: a real folder of the lease
 		return core.Cloned{}, Got{}, fmt.Errorf("template %s: %s is not a folder of %s (%v)", t.Name, into, lease, err)
@@ -64,7 +64,7 @@ func (s *Store) Start(ctx context.Context, p platform.Platform, k core.Key, t co
 	}
 	vars := map[string]string{}
 	for _, v := range t.Vars {
-		vars[v.Key] = string(v.Value)
+		vars[v.Key] = v.Value.String()
 	}
 	tmp := filepath.Join(into, fmt.Sprintf(".clone-%d", time.Now().UnixNano()))
 	b := builder{p: p, k: k, step: t.Name, env: env, sp: sp, port: vars["port"], sock: vars["sock"]}
@@ -164,7 +164,7 @@ func (b *builder) build(ctx context.Context, dst core.AbsPath) (err error) {
 		env := append([]string(nil), b.env...)
 		u := dbURL(sp.User, sp.Password, b.port, first)
 		for _, v := range r.Env {
-			env = setEnv(env, v.Key, strings.ReplaceAll(string(v.Value), "${url}", u))
+			env = setEnv(env, v.Key, strings.ReplaceAll(v.Value.String(), "${url}", u))
 		}
 		if err := b.run(ctx, r.Argv[0], r.Argv, env, string(r.Cwd)); err != nil {
 			return fmt.Errorf("template run %s: %w", strings.Join(r.Argv, " "), err)

@@ -881,7 +881,7 @@ func (o *oracle) checkStart(e core.StartStep) {
 		o.checkSpawn("I10", st.Exe, e.Mark, e.Key, e.Env)
 	default:
 	}
-	if len(e.Env) == 0 || e.Env[0].Key != "PATH" || string(e.Env[0].Value) != l.Plan.PATH {
+	if len(e.Env) == 0 || e.Env[0].Key != "PATH" || e.Env[0].Value.String() != l.Plan.PATH {
 		o.s.violate("I10", "%s step %s does not get the frozen PATH", e.ID, e.Mark.Step)
 	}
 }
@@ -956,7 +956,7 @@ func (o *oracle) reply(rep core.Reply, r *req) {
 func servedPorts(exports []core.EnvVar) []uint16 {
 	var ports []uint16
 	for _, e := range exports {
-		v := string(e.Value)
+		v := e.Value.String()
 		if i := strings.Index(v, "127.0.0.1:"); i >= 0 {
 			n := 0
 			for _, c := range v[i+len("127.0.0.1:"):] {

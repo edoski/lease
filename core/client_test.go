@@ -1,13 +1,14 @@
 package core
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 )
 
 var testOwner, _ = ParseOwner("t3:thread/x")
 
-var login = []EnvVar{{"HOME", "/Users/edo"}, {"USER", "edo"}, {"LANG", "en_US.UTF-8"}}
+var login = []EnvVar{{"HOME", Text("/Users/edo")}, {"USER", Text("edo")}, {"LANG", Text("en_US.UTF-8")}}
 
 // launcherPlan is a sandbox's: a launcher job that serves the web port.
 func launcherPlan(converges bool) FrozenPlan {
@@ -15,11 +16,11 @@ func launcherPlan(converges bool) FrozenPlan {
 		Root: "/l", PATH: "/usr/bin", Login: login, Resolved: map[string]string{},
 		Steps: []Step{
 			Dir{Name: "scratch", Class: Scratch}, Dir{Name: "home", Class: Data}, Port{Name: "web"},
-			Job{Name: "up", Exe: "/usr/bin/up", Argv: []Word{"/usr/bin/up"}, Leaves: true, Converges: converges,
-				Stop: Hook{Argv: []Word{"/usr/bin/down"}, Within: 60}, Ready: ProbeTCP{Port: "web"}, ReadyWithin: 60},
+			Job{Name: "up", Exe: "/usr/bin/up", Argv: []Word{Text("/usr/bin/up")}, Leaves: true, Converges: converges,
+				Stop: Hook{Argv: []Word{Text("/usr/bin/down")}, Within: 60}, Ready: ProbeTCP{Port: "web"}, ReadyWithin: 60},
 		},
-		Env:     []EnvVar{{"XDG_STATE_HOME", "${dir.home}/state"}},
-		Exports: []Export{{Key: "url", Value: "http://127.0.0.1:${port.web}"}},
+		Env:     []EnvVar{{"XDG_STATE_HOME", MustWord("${dir.home}/state")}},
+		Exports: []Export{{Key: "url", Value: MustWord("http://127.0.0.1:${port.web}")}},
 	}
 }
 
@@ -29,9 +30,9 @@ func pgPlan() FrozenPlan {
 		Root: "/l", PATH: "/usr/bin", Resolved: map[string]string{"major": "17"},
 		Steps: []Step{
 			Dir{Name: "scratch", Class: Scratch}, Port{Name: "pg"},
-			Proc{Name: "postgres", Exe: "/opt/pg/bin/postgres", Argv: []Word{"/opt/pg/bin/postgres"}, Ready: ProbeTCP{Port: "pg"}, ReadyWithin: 60, StopSignal: "INT"},
+			Proc{Name: "postgres", Exe: "/opt/pg/bin/postgres", Argv: []Word{Text("/opt/pg/bin/postgres")}, Ready: ProbeTCP{Port: "pg"}, ReadyWithin: 60, StopSignal: "INT"},
 		},
-		Exports: []Export{{Key: "url", Value: "postgres://127.0.0.1:${port.pg}/db"}},
+		Exports: []Export{{Key: "url", Value: MustWord("postgres://127.0.0.1:${port.pg}/db")}},
 	}
 }
 
@@ -89,8 +90,8 @@ func TestClientNeedGivesOneHeldChild(t *testing.T) {
 	if _, held := c.Holds[HeldByLease{l.ID}]; !held {
 		t.Fatalf("child holds %v, want the parent's", c.Holds)
 	}
-	want := []EnvVar{{"LEASE", Word(c.ID)}, {"url", "postgres://127.0.0.1:20001/db"}}
-	if !slices.Equal(rep.Exports, want) {
+	want := []EnvVar{{"LEASE", Text(string(c.ID))}, {"url", Text("postgres://127.0.0.1:20001/db")}}
+	if !reflect.DeepEqual(rep.Exports, want) {
 		t.Fatalf("need exports %v, want %v", rep.Exports, want)
 	}
 
@@ -245,7 +246,7 @@ func TestLoginAndRecipeEnv(t *testing.T) {
 			up = st.Env
 		}
 	}
-	if !slices.Equal(up[1:1+len(login)], login) || up[0].Key != "PATH" || up[len(up)-1].Key != "TMPDIR" {
+	if !reflect.DeepEqual(up[1:1+len(login)], login) || up[0].Key != "PATH" || up[len(up)-1].Key != "TMPDIR" {
 		t.Fatalf("the launcher's env is %v", up)
 	}
 
@@ -258,10 +259,10 @@ func TestLoginAndRecipeEnv(t *testing.T) {
 	if exec == nil {
 		t.Fatal("exec started no command")
 	}
-	if !slices.Equal(exec.Env[1:1+len(login)], login) {
+	if !reflect.DeepEqual(exec.Env[1:1+len(login)], login) {
 		t.Fatalf("the exec's env %v lacks the login after PATH", exec.Env)
 	}
-	if !slices.Contains(exec.Env, EnvVar{"XDG_STATE_HOME", "/l/home/state"}) {
+	if !slices.ContainsFunc(exec.Env, func(e EnvVar) bool { return reflect.DeepEqual(e, EnvVar{"XDG_STATE_HOME", Text("/l/home/state")}) }) {
 		t.Fatalf("the exec's env %v lacks the recipe's, expanded", exec.Env)
 	}
 }
@@ -287,8 +288,8 @@ run = ["web"]
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []EnvVar{{"DATABASE_URL", "${need.db.url}"}, {"SRC", "/src/app"}, {"XDG_STATE_HOME", "${dir.home}"}}
-	if !slices.Equal(plan.Env, want) || !slices.Equal(plan.Login, login) {
+	want := []EnvVar{{"DATABASE_URL", MustWord("${need.db.url}")}, {"SRC", Text("/src/app")}, {"XDG_STATE_HOME", MustWord("${dir.home}")}}
+	if !reflect.DeepEqual(plan.Env, want) || !reflect.DeepEqual(plan.Login, login) {
 		t.Fatalf("plan env %v, login %v", plan.Env, plan.Login)
 	}
 }
@@ -305,7 +306,7 @@ func TestParseProbe(t *testing.T) {
 			t.Errorf("%q: %#v, %v", in, got, err)
 		}
 	}
-	if got, err := ParseProbe("cmd:pg_isready -q"); err != nil || !slices.Equal(got.(ProbeCmd).Argv, []Word{"pg_isready", "-q"}) {
+	if got, err := ParseProbe("cmd:pg_isready -q"); err != nil || !reflect.DeepEqual(got.(ProbeCmd).Argv, Texts("pg_isready", "-q")) {
 		t.Errorf("cmd: %#v, %v", got, err)
 	}
 	for _, bad := range []string{"tcp:", "cmd:", "udp:53", "web"} {
@@ -359,7 +360,7 @@ func TestADeadSpawnedProcRerunsItsLauncherAndKeepsItsSiblings(t *testing.T) {
 	s, l := readyLauncher(t, true)
 	spawn := func(req ReqID, name string, pid int) {
 		effs := Reduce(s, Client{Req: req, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
-			Method: ClientSpawn{Proc: Proc{Name: name, Exe: AbsPath("/usr/bin/" + name), Argv: []Word{Word("/usr/bin/" + name)}}}})
+			Method: ClientSpawn{Proc: Proc{Name: name, Exe: AbsPath("/usr/bin/" + name), Argv: []Word{Text("/usr/bin/" + name)}}}})
 		if !slices.ContainsFunc(effs, func(e Effect) bool { _, ok := e.(StartAdded); return ok }) {
 			t.Fatalf("spawn of %s emitted %v, want a StartAdded", name, effs)
 		}
@@ -399,7 +400,7 @@ func TestAReleasedProcsExitBeforeItsStopKeepsTheLeaseReady(t *testing.T) {
 	s, l := readyLauncher(t, true)
 	api := ProcHandle{Pid: 500, StartUs: 1}
 	Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
-		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}}}})
+		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{Text("/usr/bin/api")}}}})
 	Reduce(s, AddedUp{ID: l.ID, Name: "api", Run: ProcUp{H: api}})
 
 	effs := Reduce(s, Client{Req: 3, Peer: LeaseMark{l.ID, "up"}, PeerOK: true, Method: ClientRelease{Name: "api"}})
@@ -434,7 +435,7 @@ func TestASpawnOverAnotherKindOfNameIsAConflict(t *testing.T) {
 		t.Fatalf("port replied %+v", port)
 	}
 	effs := Reduce(s, Client{Req: 3, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
-		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}}}})
+		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{Text("/usr/bin/api")}}}})
 	if rep := replyTo(effs, 3); rep == nil || rep.Refusal == nil || rep.Refusal.Class != ClassConflict {
 		t.Errorf("a spawn over a port's name replied %+v, want a conflict", rep)
 	}
@@ -453,7 +454,7 @@ func TestASpawnedProcDeadAtRecoverRerunsItsLauncher(t *testing.T) {
 	s, l := readyLauncher(t, true)
 	api := ProcHandle{Pid: 500, StartUs: 1}
 	Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
-		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}}}})
+		Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{Text("/usr/bin/api")}}}})
 	Reduce(s, AddedUp{ID: l.ID, Name: "api", Run: ProcUp{H: api}})
 
 	s, _ = Recover([]Lease{l.Clone()}, nil, Observed{Alive: map[ProcHandle]bool{}})
@@ -470,7 +471,7 @@ func TestSpawnRefusesAnUnknownStopSignal(t *testing.T) {
 	for _, sig := range []Signal{"BOGUS", "USR1", "KILL", "term"} {
 		s, l := readyLauncher(t, true)
 		effs := Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
-			Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}, StopSignal: sig}}})
+			Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{Text("/usr/bin/api")}, StopSignal: sig}}})
 		if slices.ContainsFunc(effs, func(e Effect) bool { _, ok := e.(StartAdded); return ok }) {
 			t.Errorf("stop_signal %q: spawn started the proc", sig)
 		}
@@ -481,7 +482,7 @@ func TestSpawnRefusesAnUnknownStopSignal(t *testing.T) {
 	for _, sig := range []Signal{"", "TERM", "INT", "QUIT", "HUP"} {
 		s, l := readyLauncher(t, true)
 		effs := Reduce(s, Client{Req: 2, Peer: LeaseMark{l.ID, "up"}, PeerOK: true,
-			Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{"/usr/bin/api"}, StopSignal: sig}}})
+			Method: ClientSpawn{Proc: Proc{Name: "api", Exe: "/usr/bin/api", Argv: []Word{Text("/usr/bin/api")}, StopSignal: sig}}})
 		if !slices.ContainsFunc(effs, func(e Effect) bool { _, ok := e.(StartAdded); return ok }) {
 			t.Errorf("stop_signal %q: spawn refused, effects %v", sig, effs)
 		}

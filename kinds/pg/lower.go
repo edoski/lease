@@ -111,18 +111,18 @@ func (k *Kind) Lower(_ context.Context, params map[string]any, m kind.Machine) (
 			core.Dir{Name: "sock", Class: core.Scratch},
 			core.Port{Name: "pg"},
 			core.Template{
-				Name: StepTemplate, Key: key, Family: family, Into: "${dir.data}", Kind: KindName, Spec: b,
-				Vars:        []core.EnvVar{{Key: "port", Value: "${port.pg}"}, {Key: "sock", Value: "${dir.sock}"}},
+				Name: StepTemplate, Key: key, Family: family, Into: core.MustWord("${dir.data}"), Kind: KindName, Spec: b,
+				Vars:        []core.EnvVar{{Key: "port", Value: core.MustWord("${port.pg}")}, {Key: "sock", Value: core.MustWord("${dir.sock}")}},
 				ReadyWithin: p.readyWithin,
 			},
 			core.Proc{
 				Name: StepPostgres, Exe: core.AbsPath(bin + "/postgres"),
 				Argv: []core.Word{
-					core.Word(bin + "/postgres"), "-D", "${dir.data}/" + ClusterDir, "-p", "${port.pg}", "-k", "${dir.sock}",
-					"-c", "listen_addresses=127.0.0.1", "-c", core.Word("max_connections=" + strconv.Itoa(p.maxConn)),
+					core.Text(bin + "/postgres"), core.Text("-D"), core.MustWord("${dir.data}/" + ClusterDir), core.Text("-p"), core.MustWord("${port.pg}"), core.Text("-k"), core.MustWord("${dir.sock}"),
+					core.Text("-c"), core.Text("listen_addresses=127.0.0.1"), core.Text("-c"), core.Text("max_connections=" + strconv.Itoa(p.maxConn)),
 				},
 				Ready: core.ProbeCmd{Argv: []core.Word{
-					core.Word(bin + "/pg_isready"), "-q", "-h", "${dir.sock}", "-p", "${port.pg}", "-U", core.Word(p.user), "-d", core.Word(first),
+					core.Text(bin + "/pg_isready"), core.Text("-q"), core.Text("-h"), core.MustWord("${dir.sock}"), core.Text("-p"), core.MustWord("${port.pg}"), core.Text("-U"), core.Text(p.user), core.Text("-d"), core.Text(first),
 				}},
 				ReadyWithin: core.DefaultReadyWithin,
 				StopSignal:  "INT", // a fast shutdown removes its own SysV ids (P2)
@@ -135,19 +135,30 @@ func (k *Kind) Lower(_ context.Context, params map[string]any, m kind.Machine) (
 		plan.Resolved["ext."+ext] = tc.Ext[ext]
 	}
 	for _, db := range p.databases {
-		plan.Exports = append(plan.Exports, core.Export{Key: "url." + db, Value: core.Word(dbURL(p.user, p.password, "${port.pg}", db))})
+		plan.Exports = append(plan.Exports, core.Export{Key: "url." + db, Value: dbURLWord(p.user, p.password, db)})
 	}
-	plan.Exports = append(plan.Exports, core.Export{Key: "port", Value: "${port.pg}"}, core.Export{Key: "sock", Value: "${dir.sock}"})
+	plan.Exports = append(plan.Exports, core.Export{Key: "port", Value: core.MustWord("${port.pg}")}, core.Export{Key: "sock", Value: core.MustWord("${dir.sock}")})
 	return kind.Lowered{Plan: plan, Ident: p.ident(), Asked: kind.Asked(p.asked, exact...)}, nil
+}
+
+// dbURLWord is a database's URL on the loopback address, its port the
+// lease's pg port when the lease runs.
+func dbURLWord(user, password, db string) core.Word {
+	return core.Word{core.Lit(dbHost(user, password)), core.PortRef{Name: "pg"}, core.Lit("/" + db)}
 }
 
 // dbURL is a database's URL on the loopback address, which I8 checks.
 func dbURL(user, password, port, db string) string {
+	return dbHost(user, password) + port + "/" + db
+}
+
+// dbHost is a database URL up to its port.
+func dbHost(user, password string) string {
 	u := url.User(user)
 	if password != "" {
 		u = url.UserPassword(user, password)
 	}
-	return "postgres://" + u.String() + "@127.0.0.1:" + port + "/" + db
+	return "postgres://" + u.String() + "@127.0.0.1:"
 }
 
 // keys: the content key is everything the template holds, and nothing of
@@ -438,7 +449,7 @@ func parseTemplate(v any) (*template, error) {
 				if name == "TMPDIR" {
 					return nil, fmt.Errorf("bad params: template env TMPDIR is lease's mark")
 				}
-				t.env = append(t.env, core.EnvVar{Key: name, Value: core.Word(s)})
+				t.env = append(t.env, core.EnvVar{Key: name, Value: core.Text(s)})
 			}
 		default:
 			return nil, fmt.Errorf("bad params: template takes no %s", k)

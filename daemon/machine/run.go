@@ -68,7 +68,7 @@ func (m *Machine) spec(k core.Key, unit string, l launch) (platform.SpawnSpec, f
 func env(vars []core.EnvVar) []string {
 	out := make([]string, len(vars))
 	for i, v := range vars {
-		out[i] = v.Key + "=" + string(v.Value)
+		out[i] = v.Key + "=" + v.Value.String()
 	}
 	return out
 }
@@ -76,7 +76,7 @@ func env(vars []core.EnvVar) []string {
 func words(ws []core.Word) []string {
 	out := make([]string, len(ws))
 	for i, w := range ws {
-		out[i] = string(w)
+		out[i] = w.String()
 	}
 	return out
 }

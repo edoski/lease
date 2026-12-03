@@ -15,8 +15,8 @@ func TestClientMethod(t *testing.T) {
 		`port {"name":"web"}`:    core.ClientPort{Name: "web"},
 		`release {"name":"web"}`: core.ClientRelease{Name: "web"},
 		`spawn {"name":"svc","argv":["/bin/sleep","9"],"env":{"B":"2","A":"1"},"ready":"tcp:web","stop":["/bin/kill"],"stop_signal":"INT"}`: core.ClientSpawn{Proc: core.Proc{
-			Name: "svc", Exe: "/bin/sleep", Argv: []core.Word{"/bin/sleep", "9"}, Env: []core.EnvVar{{Key: "A", Value: "1"}, {Key: "B", Value: "2"}},
-			Ready: core.ProbeTCP{Port: "web"}, Stop: core.Hook{Argv: []core.Word{"/bin/kill"}}, StopSignal: "INT"}},
+			Name: "svc", Exe: "/bin/sleep", Argv: []core.Word{core.Text("/bin/sleep"), core.Text("9")}, Env: []core.EnvVar{{Key: "A", Value: core.Text("1")}, {Key: "B", Value: core.Text("2")}},
+			Ready: core.ProbeTCP{Port: "web"}, Stop: core.Hook{Argv: []core.Word{core.Text("/bin/kill")}}, StopSignal: "INT"}},
 		`need {"name":"db","kind":"pg","params":{"major":"17","extensions":["vector"]}}`: core.ClientNeed{Need: core.Need{Name: "db",
 			Of: core.NeedKind{Kind: "pg", Params: []byte(`{"extensions":["vector"],"major":"17"}`)}}},
 		`need {"name":"db","recipe":"dev"}`: core.ClientNeed{Need: core.Need{Name: "db", Of: core.NeedRecipe{Recipe: "dev", Params: map[string]string{}}}},

@@ -96,7 +96,7 @@ func (s jobStep) run(ctx context.Context, e core.StartStep, cwd string) (map[str
 	case core.OutputJSON:
 		return flatten(lastJSON(printed))
 	case core.OutputFile:
-		b, err := os.ReadFile(string(st.Output.File))
+		b, err := os.ReadFile(st.Output.File.String())
 		if err != nil {
 			return nil, &causeErr{core.Cause{Kind: core.KindJob, Line: fmt.Sprintf("%s wrote no %s", st.Name, st.Output.File)}}
 		}

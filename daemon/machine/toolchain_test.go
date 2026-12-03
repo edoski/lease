@@ -13,7 +13,7 @@ import (
 func TestAProcWhoseProgramIsGoneFailsAsToolchain(t *testing.T) {
 	f := newOnFake(t)
 	gone := core.AbsPath(f.t.TempDir() + "/pnpm")
-	sf := f.start(core.Proc{Name: "web", Exe: gone, Argv: []core.Word{core.Word(gone)}, ReadyWithin: 5}, 5, false)
+	sf := f.start(core.Proc{Name: "web", Exe: gone, Argv: []core.Word{core.Text(string(gone))}, ReadyWithin: 5}, 5, false)
 	if sf.Cause.Kind != core.KindToolchain || !strings.Contains(sf.Cause.Line, "is gone since the lease started") {
 		t.Errorf("cause %+v, want toolchain: %s is gone since the lease started", sf.Cause, gone)
 	}

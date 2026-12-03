@@ -12,7 +12,7 @@ import (
 func TestEnvIsThePlansOnly(t *testing.T) {
 	t.Setenv("HOME", "/daemon/home")
 	t.Setenv("LANG", "daemon-lang")
-	got := env([]core.EnvVar{{Key: "PATH", Value: "/bin"}, {Key: "USER", Value: "caller"}, {Key: "TMPDIR", Value: "/t/"}})
+	got := env([]core.EnvVar{{Key: "PATH", Value: core.Text("/bin")}, {Key: "USER", Value: core.Text("caller")}, {Key: "TMPDIR", Value: core.Text("/t/")}})
 	want := []string{"PATH=/bin", "USER=caller", "TMPDIR=/t/"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("env = %q, want %q", got, want)

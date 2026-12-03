@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -33,10 +34,14 @@ type Recipe struct {
 	Ports      []Port
 	SocketTail int
 	Needs      []NeedDecl
-	Env        []EnvVar
-	Export     []Export
+	Env        []Setting
+	Export     []Setting
 	Steps      []StepDecl
 }
+
+// Setting is a recipe's env or export entry as written, before its
+// templates are parsed at freeze.
+type Setting struct{ Key, Value string }
 
 // NeedDecl is one `needs` entry: a recipe of this file, or a kind's table.
 type NeedDecl struct {
@@ -51,7 +56,7 @@ type StepDecl struct {
 	Name        string
 	Run         []string
 	Cwd         string
-	Env         []EnvVar
+	Env         []Setting
 	Ready       string
 	ReadyWithin int
 	Stop        []string
@@ -59,7 +64,8 @@ type StepDecl struct {
 	Inputs      []string
 	Leaves      bool
 	Converges   bool
-	Output      OutputSpec
+	Output      OutputKind
+	OutputFile  string // OutputFile's file, as written
 	StopSignal  string
 }
 
@@ -175,7 +181,7 @@ func parseRecipe(name string, tr tomlRecipe) (Recipe, error) {
 	}
 	r.Env = envOf(tr.Env)
 	for _, k := range slices.Sorted(maps.Keys(tr.Export)) {
-		r.Export = append(r.Export, Export{Key: k, Value: Word(tr.Export[k])})
+		r.Export = append(r.Export, Setting{Key: k, Value: tr.Export[k]})
 	}
 	for _, ts := range tr.Step {
 		d, err := parseStep(ts)
@@ -264,23 +270,23 @@ func parseStep(ts tomlStep) (StepDecl, error) {
 		if o != "json" {
 			return d, fmt.Errorf("step %s: output = %q", d.Name, o)
 		}
-		d.Output = OutputSpec{Kind: OutputJSON}
+		d.Output = OutputJSON
 	case map[string]any:
 		f, ok := o["file"].(string)
 		if !ok || len(o) != 1 {
 			return d, fmt.Errorf("step %s: output = { file = … }", d.Name)
 		}
-		d.Output = OutputSpec{Kind: OutputFile, File: Word(f)}
+		d.Output, d.OutputFile = OutputFile, f
 	default:
 		return d, fmt.Errorf("step %s: output is \"json\" or { file }", d.Name)
 	}
 	return d, nil
 }
 
-func envOf(m map[string]string) []EnvVar {
-	var out []EnvVar
+func envOf(m map[string]string) []Setting {
+	var out []Setting
 	for _, k := range slices.Sorted(maps.Keys(m)) {
-		out = append(out, EnvVar{Key: k, Value: Word(m[k])})
+		out = append(out, Setting{Key: k, Value: m[k]})
 	}
 	return out
 }
@@ -452,11 +458,11 @@ func (fz *freezer) need(n NeedDecl) (Need, error) {
 			if !ok {
 				return Need{}, fmt.Errorf("need %s: param %s is not a string", n.Alias, k)
 			}
-			w, err := fz.word(Word(s))
+			w, err := fz.word(s)
 			if err != nil {
 				return Need{}, err
 			}
-			ps[k] = string(w)
+			ps[k] = w.String()
 		}
 		return Need{Name: n.Alias, Of: NeedRecipe{Recipe: n.Recipe, Params: ps}}, nil
 	}
@@ -472,7 +478,7 @@ func (fz *freezer) step(d StepDecl, resolved map[string]string) (Step, error) {
 	if err != nil {
 		return nil, err
 	}
-	exe, err := fz.exe(string(argv[0]), resolved)
+	exe, err := fz.exe(argv[0].String(), resolved)
 	if err != nil {
 		return nil, err
 	}
@@ -510,9 +516,9 @@ func (fz *freezer) step(d StepDecl, resolved map[string]string) (Step, error) {
 		}
 		return Proc{Name: d.Name, Exe: exe, Argv: argv, Cwd: RelPath(d.Cwd), Env: env, Ready: probe, ReadyWithin: within, Stop: hook, StopSignal: sig}, nil
 	}
-	out := d.Output
+	out := OutputSpec{Kind: d.Output}
 	if out.Kind == OutputFile {
-		if out.File, err = fz.word(out.File); err != nil {
+		if out.File, err = fz.word(d.OutputFile); err != nil {
 			return nil, err
 		}
 	}
@@ -542,11 +548,11 @@ func (fz *freezer) hook(d StepDecl, resolved map[string]string) (Hook, error) {
 	if err != nil {
 		return Hook{}, err
 	}
-	exe, err := fz.exe(string(argv[0]), resolved)
+	exe, err := fz.exe(argv[0].String(), resolved)
 	if err != nil {
 		return Hook{}, err
 	}
-	argv[0] = Word(exe)
+	argv[0] = Text(string(exe))
 	within := Seconds(max(d.StopWithin, 0))
 	if within == 0 {
 		within = MaxStopWithin
@@ -569,7 +575,14 @@ func (fz *freezer) probe(s string) (Probe, error) {
 		port = pr.Port
 	case ProbeHTTP:
 		port = pr.Port
-	case ProbeNone, ProbeCmd:
+	case ProbeCmd:
+		for i, w := range pr.Argv {
+			if pr.Argv[i], err = fz.word(w.String()); err != nil {
+				return nil, err
+			}
+		}
+		return pr, nil
+	case ProbeNone:
 		return pr, nil
 	}
 	if !slices.Contains(fz.ports, port) {
@@ -584,12 +597,10 @@ func (fz *freezer) argv(run []string) ([]Word, error) {
 	var out []Word
 	for _, w := range run {
 		if w == "${args}" {
-			for _, a := range fz.in.Args {
-				out = append(out, Word(a))
-			}
+			out = append(out, Texts(fz.in.Args...)...)
 			continue
 		}
-		x, err := fz.word(Word(w))
+		x, err := fz.word(w)
 		if err != nil {
 			return nil, err
 		}
@@ -601,46 +612,58 @@ func (fz *freezer) argv(run []string) ([]Word, error) {
 	return out, nil
 }
 
-// word expands get-time templates and checks that every runtime one names
-// something this recipe declares.
-func (fz *freezer) word(w Word) (Word, error) {
-	s := string(w)
-	var b strings.Builder
-	for {
-		i := strings.Index(s, "${")
-		if i < 0 {
-			b.WriteString(s)
-			return Word(b.String()), nil
-		}
-		j := strings.IndexByte(s[i:], '}')
-		if j < 0 {
-			return "", fmt.Errorf("unclosed template in %q", w)
-		}
-		b.WriteString(s[:i])
-		ref := s[i+2 : i+j]
+// word parses s, once: get-time templates become their text, and each
+// run-time one a reference to something this recipe declares.
+func (fz *freezer) word(s string) (Word, error) {
+	var w Word
+	err := scanTemplates(s, func(t string) { w = w.add(Lit(t)) }, func(ref string) error {
 		head, rest, _ := strings.Cut(ref, ".")
 		switch {
 		case ref == "checkout":
-			b.WriteString(string(fz.in.Checkout))
+			w = w.add(Lit(fz.in.Checkout))
+			return nil
 		case ref == "home":
-			b.WriteString(string(fz.in.Home))
+			w = w.add(Lit(fz.in.Home))
+			return nil
 		case ref == "args":
-			b.WriteString(strings.Join(fz.in.Args, " "))
+			w = w.add(Lit(strings.Join(fz.in.Args, " ")))
+			return nil
 		case head == "param":
 			v, ok := fz.params[rest]
 			if !ok {
-				return "", fmt.Errorf("${%s} names no param", ref)
+				return fmt.Errorf("${%s} names no param", ref)
 			}
-			b.WriteString(v)
-		case ref == "lease.id",
-			head == "port" && slices.Contains(fz.ports, rest),
-			head == "dir" && slices.Contains(fz.dirs, rest),
-			head == "out" && rest != "",
-			head == "need" && slices.Contains(fz.needs, strings.SplitN(rest, ".", 2)[0]):
-			b.WriteString("${" + ref + "}")
-		default:
-			return "", fmt.Errorf("${%s} names nothing this recipe declares", ref)
+			w = w.add(Lit(v))
+			return nil
 		}
-		s = s[i+j+1:]
+		seg, err := parseRef(ref)
+		if err != nil || !fz.declares(seg) {
+			return fmt.Errorf("${%s} names nothing this recipe declares", ref)
+		}
+		w = w.add(seg)
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errUnclosed) {
+			return nil, fmt.Errorf("unclosed template in %q", s)
+		}
+		return nil, err
 	}
+	return w, nil
+}
+
+// declares: the recipe declares what ref names.
+func (fz *freezer) declares(ref Seg) bool {
+	switch r := ref.(type) {
+	case PortRef:
+		return slices.Contains(fz.ports, r.Name)
+	case DirRef:
+		return slices.Contains(fz.dirs, r.Name)
+	case NeedRef:
+		return slices.Contains(fz.needs, r.Alias)
+	case OutRef, LeaseIDRef:
+		return true
+	case Lit:
+	}
+	return false
 }

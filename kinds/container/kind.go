@@ -227,10 +227,10 @@ func (k Kind) lower(ctx context.Context, raw []byte, m kind.Machine) (kind.Lower
 	}
 	for _, port := range s.Ports {
 		plan.Steps = append(plan.Steps, core.Port{Name: port.Name})
-		plan.Exports = append(plan.Exports, core.Export{Key: "addr." + port.Name, Value: core.Word("${out.addr." + port.Name + "}")})
+		plan.Exports = append(plan.Exports, core.Export{Key: "addr." + port.Name, Value: core.Word{core.OutRef{Key: "addr." + port.Name}}})
 	}
 	plan.Steps = append(plan.Steps, core.Object{Name: Step, Driver: k.Driver.Name(), Spec: spec, ReadyWithin: within})
-	plan.Exports = append(plan.Exports, core.Export{Key: "id", Value: "${out.id}"})
+	plan.Exports = append(plan.Exports, core.Export{Key: "id", Value: core.MustWord("${out.id}")})
 	return kind.Lowered{Plan: plan, Ident: KindName + " " + string(raw), Asked: kind.Asked(p, exact...)}, nil
 }
 

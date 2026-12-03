@@ -101,7 +101,7 @@ func eveLease() core.Lease {
 	}
 	for _, name := range []string{"web", "server", "worker", "egress", "fakes"} {
 		l.Added[name] = core.Added{
-			Step: core.Proc{Name: name, Exe: "/opt/homebrew/bin/node", Argv: []core.Word{"/opt/homebrew/bin/node", "dist/" + core.Word(name) + ".js"}, ReadyWithin: 600, StopSignal: "TERM", Ready: core.ProbeNone{}},
+			Step: core.Proc{Name: name, Exe: "/opt/homebrew/bin/node", Argv: []core.Word{core.Text("/opt/homebrew/bin/node"), core.Text("dist/" + name + ".js")}, ReadyWithin: 600, StopSignal: "TERM", Ready: core.ProbeNone{}},
 			Run:  core.ProcUp{H: core.ProcHandle{Pid: 51300, StartUs: 1764500000000001}, Since: 1},
 		}
 	}

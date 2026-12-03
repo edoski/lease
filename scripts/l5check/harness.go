@@ -162,7 +162,7 @@ func login() []core.EnvVar {
 	var out []core.EnvVar
 	for _, k := range wire.LoginVars {
 		if v, ok := os.LookupEnv(k); ok {
-			out = append(out, core.EnvVar{Key: k, Value: core.Word(v)})
+			out = append(out, core.EnvVar{Key: k, Value: core.Text(v)})
 		}
 	}
 	return out
@@ -248,7 +248,7 @@ func (h *harness) run(id core.LeaseID, step string) core.StepRun {
 func exports(r core.Reply) map[string]string {
 	out := map[string]string{}
 	for _, e := range r.Exports {
-		out[e.Key] = string(e.Value)
+		out[e.Key] = e.Value.String()
 	}
 	return out
 }

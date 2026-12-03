@@ -36,7 +36,7 @@ func (m *Machine) hook(k core.Key, step string, h core.Hook, vars []core.EnvVar,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), within) // the hook's bound
 	defer cancel()
-	_, err := m.runToExit(ctx, k, step+".stop", launch{exe: core.AbsPath(h.Argv[0]), argv: h.Argv, env: vars, cwd: cwd})
+	_, err := m.runToExit(ctx, k, step+".stop", launch{exe: core.AbsPath(h.Argv[0].String()), argv: h.Argv, env: vars, cwd: cwd})
 	var over *platform.Overran
 	var kerr error
 	switch {

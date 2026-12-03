@@ -277,7 +277,6 @@ func (l LoadStamp) Avg() string { return strconv.FormatFloat(float64(l.Load1Mill
 
 type AbsPath string
 type RelPath string
-type Word string // may hold ${...} templates
 type Glob string
 type Hash string
 type Signal string

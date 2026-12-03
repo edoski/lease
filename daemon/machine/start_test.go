@@ -87,7 +87,7 @@ func TestAStartThatFailsAfterItsProcessRanIsKilledWithItsTail(t *testing.T) {
 		var web *fake.Proc
 		exe := f.prog("web", func(p *fake.Proc) { web = p; p.Spec.Stdio[2].WriteString("listening soon\n") })
 		never := f.prog("probe", func(p *fake.Proc) { p.Exit(1) })
-		sf := f.start(core.Proc{Name: "web", Exe: exe, Argv: []core.Word{"web"}, Ready: core.ProbeCmd{Argv: []core.Word{core.Word(never)}}}, 1, false)
+		sf := f.start(core.Proc{Name: "web", Exe: exe, Argv: []core.Word{core.Text("web")}, Ready: core.ProbeCmd{Argv: []core.Word{core.Text(string(never))}}}, 1, false)
 		want := core.Cause{Kind: core.KindNotReady, Line: "web not ready within its bound"}
 		if killFails {
 			want = core.Cause{Kind: core.KindStopFailed, Line: "1 process survives SIGKILL, after not-ready: web not ready within its bound"}
@@ -106,7 +106,7 @@ func TestAJobThatOverrunsIsKilled(t *testing.T) {
 	f := newOnFake(t)
 	var up *fake.Proc
 	exe := f.prog("up", func(p *fake.Proc) { up = p })
-	sf := f.start(core.Job{Name: "up", Exe: exe, Argv: []core.Word{"up"}, Ready: core.ProbeNone{}}, 1, false)
+	sf := f.start(core.Job{Name: "up", Exe: exe, Argv: []core.Word{core.Text("up")}, Ready: core.ProbeNone{}}, 1, false)
 	if want := (core.Cause{Kind: core.KindNotReady, Line: "job up not done within 1s"}); sf.Cause != want {
 		t.Errorf("start failed %+v, want %+v", sf.Cause, want)
 	}
@@ -122,7 +122,7 @@ func TestAConvergingLaunchersFailedRerunKeepsItsLeaves(t *testing.T) {
 	old := f.leaf("up")
 	var leaves []*fake.Proc
 	exe := f.prog("up", func(p *fake.Proc) { leaves = append(leaves, f.leaf("up")); p.Exit(1) })
-	sf := f.start(core.Job{Name: "up", Exe: exe, Argv: []core.Word{"up"}, Ready: core.ProbeNone{}, Leaves: true, Converges: true}, 5, true)
+	sf := f.start(core.Job{Name: "up", Exe: exe, Argv: []core.Word{core.Text("up")}, Ready: core.ProbeNone{}, Leaves: true, Converges: true}, 5, true)
 	if want := (core.Cause{Kind: core.KindJob, Line: "up exited 1"}); sf.Cause != want {
 		t.Errorf("start failed %+v, want %+v", sf.Cause, want)
 	}
@@ -148,7 +148,7 @@ func TestAStopHookThatOverrunsIsKilledAndTheStopGoesOn(t *testing.T) {
 			})
 		}
 		hook := f.prog("hook", nil)
-		web := core.Proc{Name: "web", Stop: core.Hook{Argv: []core.Word{core.Word(hook)}, Within: 1}}
+		web := core.Proc{Name: "web", Stop: core.Hook{Argv: []core.Word{core.Text(string(hook))}, Within: 1}}
 		t0 := time.Now()
 		in := f.m.Stop(core.StopStep{ID: lease, Key: key, Step: web, Mark: core.LeaseMark{ID: lease, Step: "web"}, Cwd: f.root})
 		if took := time.Since(t0); took < time.Second {

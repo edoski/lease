@@ -94,7 +94,7 @@ func TestLowerObjectStore(t *testing.T) {
 	if !reflect.DeepEqual(s, want) {
 		t.Fatalf("spec\n%+v\nwant\n%+v", s, want)
 	}
-	if exp := low.Plan.Exports; len(exp) != 2 || exp[0] != (core.Export{Key: "addr.api", Value: "${out.addr.api}"}) || exp[1] != (core.Export{Key: "id", Value: "${out.id}"}) {
+	if exp := low.Plan.Exports; !reflect.DeepEqual(exp, []core.Export{{Key: "addr.api", Value: core.MustWord("${out.addr.api}")}, {Key: "id", Value: core.MustWord("${out.id}")}}) {
 		t.Fatalf("exports %v", exp)
 	}
 	r := low.Plan.Resolved

@@ -286,20 +286,20 @@ type pgKind struct {
 func (*pgKind) Name() string { return "pgish" }
 
 func (k *pgKind) Lower(_ context.Context, params map[string]any, m kind.Machine) (kind.Lowered, *core.Refusal) {
-	pm := core.Word(filepath.Join(k.bin, "postgres"))
+	pm := core.Text(filepath.Join(k.bin, "postgres"))
 	plan := core.FrozenPlan{Root: m.Root, PATH: m.PATH, Resolved: map[string]string{"major": "17"}, Steps: []core.Step{
 		core.Dir{Name: "scratch", Class: core.Scratch}, core.Dir{Name: "data", Class: core.Data}, core.Port{Name: "pg"},
-		core.Template{Name: "template", Key: "k17", Family: "pg17", Into: "${dir.data}", Kind: "pgish", ReadyWithin: 30},
-		core.Proc{Name: "postgres", Exe: core.AbsPath(pm), Argv: []core.Word{pm, "-p", "${port.pg}"},
-			Ready:       core.ProbeCmd{Argv: []core.Word{core.Word(filepath.Join(k.bin, "pg_isready")), "-p", "${port.pg}"}},
+		core.Template{Name: "template", Key: "k17", Family: "pg17", Into: core.MustWord("${dir.data}"), Kind: "pgish", ReadyWithin: 30},
+		core.Proc{Name: "postgres", Exe: core.AbsPath(pm.String()), Argv: []core.Word{pm, core.Text("-p"), core.MustWord("${port.pg}")},
+			Ready:       core.ProbeCmd{Argv: []core.Word{core.Text(filepath.Join(k.bin, "pg_isready")), core.Text("-p"), core.MustWord("${port.pg}")}},
 			ReadyWithin: 30, StopSignal: "INT", StopGrace: 60, Kind: "pgish"},
 	}}
-	plan.Exports = []core.Export{{Key: "url", Value: "postgres://127.0.0.1:${port.pg}/db"}}
+	plan.Exports = []core.Export{{Key: "url", Value: core.MustWord("postgres://127.0.0.1:${port.pg}/db")}}
 	return kind.Lowered{Plan: plan, Ident: "pgish major=17", Asked: kind.Asked(params, "major")}, nil
 }
 
 func (k *pgKind) StartTemplate(_ context.Context, _ core.Key, t core.Template, _ []string) (core.Cloned, *kind.Failed) {
-	mode, err := k.p.Clone(k.store, core.AbsPath(filepath.Join(string(t.Into), "cluster")))
+	mode, err := k.p.Clone(k.store, core.AbsPath(filepath.Join(t.Into.String(), "cluster")))
 	if err != nil {
 		return core.Cloned{}, &kind.Failed{Cause: core.Cause{Kind: core.KindNotReady, Line: err.Error()}}
 	}
@@ -348,7 +348,7 @@ func (*objKind) Lower(_ context.Context, _ map[string]any, m kind.Machine) (kind
 		core.Dir{Name: "scratch", Class: core.Scratch}, core.Port{Name: "api"},
 		core.Object{Name: "ctr", Driver: "fakeobj", Spec: []byte(`{}`), ReadyWithin: 30},
 	}}
-	plan.Exports = []core.Export{{Key: "addr.api", Value: "${out.addr.api}"}}
+	plan.Exports = []core.Export{{Key: "addr.api", Value: core.MustWord("${out.addr.api}")}}
 	return kind.Lowered{Plan: plan, Ident: "objish"}, nil
 }
 
