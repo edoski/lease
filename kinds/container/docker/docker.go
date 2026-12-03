@@ -5,7 +5,6 @@
 package docker
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,54 +26,30 @@ type Config struct {
 	Trace func(args []string) // called with every invocation's arguments, before it runs
 }
 
-type Driver struct{ cfg Config }
+type Driver struct {
+	cfg Config
+	cli container.CLI
+}
 
 func New(cfg Config) *Driver {
 	if cfg.Bin == "" {
 		cfg.Bin = "docker"
 	}
-	return &Driver{cfg: cfg}
+	return &Driver{cfg: cfg, cli: container.CLI{Bin: cfg.Bin, Trace: cfg.Trace, NotFound: "no such"}}
 }
 
 func (d *Driver) Name() string { return "docker" }
 func (d *Driver) Version() int { return 1 }
 
-var errNotFound = errors.New("not found")
-
 func (d *Driver) run(ctx context.Context, args ...string) ([]byte, error) {
-	if d.cfg.Trace != nil {
-		d.cfg.Trace(args)
-	}
-	cmd := exec.CommandContext(ctx, d.cfg.Bin, args...)
-	cmd.WaitDelay = 5 * time.Second
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
-			return nil, err
-		}
-		msg := strings.TrimSpace(errb.String())
-		if strings.Contains(strings.ToLower(msg), "no such") {
-			return nil, fmt.Errorf("%w: %s", errNotFound, firstLine(msg))
-		}
-		if msg == "" {
-			msg = err.Error()
-		}
-		return nil, fmt.Errorf("docker %s: %s", strings.Join(args[:min(2, len(args))], " "), firstLine(msg))
-	}
-	return out.Bytes(), nil
-}
-
-func firstLine(s string) string {
-	line, _, _ := strings.Cut(s, "\n")
-	return line
+	return d.cli.Run(ctx, args...)
 }
 
 func (d *Driver) Resolve(ctx context.Context, ref, platform string) (string, error) {
-	if _, err := d.run(ctx, "pull", "--platform", platform, "-q", ref); err != nil {
+	if _, err := d.cli.Run(ctx, "pull", "--platform", platform, "-q", ref); err != nil {
 		return "", err
 	}
-	out, err := d.run(ctx, "image", "inspect", "--format", "{{json .RepoDigests}}", ref)
+	out, err := d.cli.Run(ctx, "image", "inspect", "--format", "{{json .RepoDigests}}", ref)
 	if err != nil {
 		return "", err
 	}
@@ -97,17 +72,17 @@ func (d *Driver) Create(ctx context.Context, k core.Key, m core.LeaseMark, s con
 	if err != nil {
 		return h, err
 	}
-	if found {
-		if !o.Carries(m) {
-			return h, fmt.Errorf("%s exists without the mark %s: left alone", name, core.MarkLabel(m))
-		}
-		if o.Labels[container.LabelSpec] == want {
-			if !o.Running {
-				_, err = d.run(ctx, "start", name)
-			}
-			return h, err
-		}
-		if _, err := d.run(ctx, "rm", "-fv", name); err != nil {
+	act, err := container.Decide(o, found, m, s)
+	switch {
+	case err != nil:
+		return h, err
+	case act == container.Keep:
+		return h, nil
+	case act == container.Start:
+		_, err = d.cli.Run(ctx, "start", name)
+		return h, err
+	case act == container.Replace:
+		if _, err := d.cli.Run(ctx, "rm", "-fv", name); err != nil {
 			return h, err
 		}
 	}
@@ -117,7 +92,7 @@ func (d *Driver) Create(ctx context.Context, k core.Key, m core.LeaseMark, s con
 		if s.Build.File != "" {
 			args = append(args, "-f", s.Build.File)
 		}
-		if _, err := d.run(ctx, append(args, s.Build.Context)...); err != nil {
+		if _, err := d.cli.Run(ctx, append(args, s.Build.Context)...); err != nil {
 			return h, err
 		}
 		image = name
@@ -143,7 +118,7 @@ func (d *Driver) Create(ctx context.Context, k core.Key, m core.LeaseMark, s con
 	for _, e := range s.Env {
 		args = append(args, "-e", e)
 	}
-	_, err = d.run(ctx, append(append(args, image), s.Cmd...)...)
+	_, err = d.cli.Run(ctx, append(append(args, image), s.Cmd...)...)
 	return h, err
 }
 
@@ -161,7 +136,7 @@ func (d *Driver) Stop(ctx context.Context, k core.Key, m core.LeaseMark) error {
 	if err != nil || !found || !o.Running || !o.Carries(m) {
 		return err
 	}
-	_, err = d.run(ctx, "stop", name)
+	_, err = d.cli.Run(ctx, "stop", name)
 	return err
 }
 
@@ -172,12 +147,12 @@ func (d *Driver) Destroy(ctx context.Context, k core.Key, m core.LeaseMark) erro
 		return err
 	}
 	if found && o.Carries(m) { // reread in this call (I3)
-		if _, err := d.run(ctx, "rm", "-fv", name); err != nil && !errors.Is(err, errNotFound) {
+		if _, err := d.cli.Run(ctx, "rm", "-fv", name); err != nil && !errors.Is(err, container.ErrNotFound) {
 			return err
 		}
 	}
-	out, err := d.run(ctx, "image", "inspect", "--format", "{{json .Config.Labels}}", name)
-	if errors.Is(err, errNotFound) {
+	out, err := d.cli.Run(ctx, "image", "inspect", "--format", "{{json .Config.Labels}}", name)
+	if errors.Is(err, container.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
@@ -190,8 +165,8 @@ func (d *Driver) Destroy(ctx context.Context, k core.Key, m core.LeaseMark) erro
 	if !(container.Object{Labels: labels}).Carries(m) {
 		return nil // not built by this lease: left alone
 	}
-	_, err = d.run(ctx, "image", "rm", name)
-	if errors.Is(err, errNotFound) {
+	_, err = d.cli.Run(ctx, "image", "rm", name)
+	if errors.Is(err, container.ErrNotFound) {
 		return nil
 	}
 	return err
@@ -205,7 +180,7 @@ func (d *Driver) List(ctx context.Context, all bool) ([]container.Object, error)
 	// A container removed between the list and the inspect fails the
 	// inspect: list again.
 	for try := 1; ; try++ {
-		out, err := d.run(ctx, args...)
+		out, err := d.cli.Run(ctx, args...)
 		if (errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist)) && !all {
 			return nil, nil // no docker, nothing runs
 		}
@@ -216,8 +191,8 @@ func (d *Driver) List(ctx context.Context, all bool) ([]container.Object, error)
 		if len(ids) == 0 {
 			return nil, nil
 		}
-		out, err = d.run(ctx, append([]string{"inspect", "--type", "container"}, ids...)...)
-		if errors.Is(err, errNotFound) && try < 3 {
+		out, err = d.cli.Run(ctx, append([]string{"inspect", "--type", "container"}, ids...)...)
+		if errors.Is(err, container.ErrNotFound) && try < 3 {
 			continue
 		}
 		if err != nil {
@@ -243,8 +218,8 @@ func (d *Driver) Logs(ctx context.Context, k core.Key, m core.LeaseMark, n int) 
 }
 
 func (d *Driver) inspect(ctx context.Context, name string) (container.Object, bool, error) {
-	out, err := d.run(ctx, "inspect", "--type", "container", name)
-	if errors.Is(err, errNotFound) {
+	out, err := d.cli.Run(ctx, "inspect", "--type", "container", name)
+	if errors.Is(err, container.ErrNotFound) {
 		return container.Object{}, false, nil
 	}
 	if err != nil {

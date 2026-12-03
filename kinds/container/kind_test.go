@@ -297,3 +297,31 @@ func TestDestroyLease(t *testing.T) {
 		t.Fatalf("destroyed %v", f.destroyed)
 	}
 }
+
+// A create keeps what carries its mark and spec, starts it if stopped,
+// replaces another spec's, and refuses an unlabelled look-alike (I3).
+func TestDecide(t *testing.T) {
+	m := core.LeaseMark{ID: "web-k2345", Step: Step}
+	s := Spec{Image: "busybox@sha256:00", Platform: "linux/arm64"}
+	mine := map[string]string{LabelMark: "web-k2345/ctr", LabelSpec: SpecHash(s)}
+	for _, c := range []struct {
+		name  string
+		o     Object
+		found bool
+		want  Action
+	}{
+		{"none", Object{}, false, Make},
+		{"same spec, running", Object{Labels: mine, Running: true}, true, Keep},
+		{"same spec, stopped", Object{Labels: mine}, true, Start},
+		{"other spec", Object{Labels: map[string]string{LabelMark: "web-k2345/ctr", LabelSpec: "other"}}, true, Replace},
+	} {
+		if got, err := Decide(c.o, c.found, m, s); err != nil || got != c.want {
+			t.Errorf("%s: Decide = %v %v, want %v", c.name, got, err, c.want)
+		}
+	}
+	for _, labels := range []map[string]string{nil, {LabelMark: "other-k2345/ctr", LabelSpec: SpecHash(s)}} {
+		if _, err := Decide(Object{Name: "lease-k2345-ctr", Labels: labels, Running: true}, true, m, s); err == nil {
+			t.Errorf("a look-alike labelled %v was not refused", labels)
+		}
+	}
+}
