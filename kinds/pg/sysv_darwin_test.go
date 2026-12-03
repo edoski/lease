@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/platform/darwin"
 )
 
 // The riskiest assumption's hard case: another cluster's set already holds a
@@ -40,11 +41,11 @@ func TestSetsSkipAnotherClustersKey(t *testing.T) {
 	var st syscall.Stat_t
 	syscall.Stat(cluster, &st)
 	ino := int64(st.Ino)
-	decoy, ok := semget(ino+1, 1, 0o1000|0o2000|0o600) // IPC_CREAT|IPC_EXCL, as another cluster's set
+	decoy, ok := darwin.Semget(ino+1, 1, 0o1000|0o2000|0o600) // IPC_CREAT|IPC_EXCL, as another cluster's set
 	if !ok {
 		t.Skipf("key %#x is taken", ino+1)
 	}
-	defer semctl(decoy, 0, ipcRmID)
+	defer darwin.Semctl(decoy, 0, ipcRmID)
 
 	pm := exec.Command(bin+"/postgres", "-D", cluster, "-p", "19977", "-k", dir, "-c", "listen_addresses=")
 	if err := pm.Start(); err != nil {
@@ -87,12 +88,12 @@ func TestSetsSkipAnotherClustersKey(t *testing.T) {
 	if err != nil || n != 8 {
 		t.Fatalf("reclaimed %d of 8: %v", n, err)
 	}
-	if id, ok := semget(ino+1, 0, 0); !ok || id != decoy {
+	if id, ok := darwin.Semget(ino+1, 0, 0); !ok || id != decoy {
 		t.Fatal("the delete removed the other cluster's set")
 	}
 	for _, id := range ids {
 		if id.Kind == 's' {
-			if _, ok := semget(id.Key, 0, 0); ok {
+			if _, ok := darwin.Semget(id.Key, 0, 0); ok {
 				t.Fatalf("set %#x left", id.Key)
 			}
 		}

@@ -12,7 +12,7 @@
 | P5 under the test label `dev.lease.test.l3`: 3 × 40 calls, a 300-call burst, zero processes after the idle exit, a `SIGKILL`ed daemon's child adopted 3/3. It loads its own agent from `~/.lx/l3d`, then unloads and deletes it | `LEASE_LAUNCHD_TEST=1 CGO_ENABLED=0 go test ./platform/darwin -run Launchd -v` |
 | The darwin code vets and compiles on Linux | CI: `GOOS=darwin CGO_ENABLED=0 go vet ./platform/...` |
 
-The backend uses no cgo. libproc and `launch_activate_socket` are called through libSystem trampolines, the way Go's `syscall` and `x/sys/unix` call libSystem, so the build needs no C toolchain. On this Mac, cgo links only against SDK 26.5; P1 hit the same `tapi` error with SDK 27.
+The backend uses no cgo. libproc, `launch_activate_socket` and, for the pg kind, `semget` and `semctl` (`darwin.Semget`, `darwin.Semctl`) are called through libSystem trampolines, the way Go's `syscall` and `x/sys/unix` call libSystem, so the build needs no C toolchain. On this Mac, cgo links only against SDK 26.5; P1 hit the same `tapi` error with SDK 27.
 
 ## Measured (Mac, macOS 27.0, 12 cores, load 5.2 to 13.4 with other agents running; the last run at the PR head)
 
