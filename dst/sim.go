@@ -586,7 +586,7 @@ func kindOf(st core.LeaseState) string {
 	case core.Deleting:
 		return fmt.Sprintf("deleting%d", st.Next)
 	case core.Removing:
-		return "removing"
+		return "deleting-removing" // still Deleting for the oracle (I6)
 	}
 	return "?"
 }
