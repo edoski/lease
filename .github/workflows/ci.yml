@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
 
-# Four jobs run in parallel, so a run takes as long as its slowest job (the
+# The jobs run in parallel, so a run takes as long as its slowest job (the
 # real-OS suites), not the sum of all of them.
 jobs:
   core:
@@ -76,16 +76,23 @@ jobs:
           systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" -E GOCACHE="$(go env GOCACHE)" -E GOMODCACHE="$(go env GOMODCACHE)" \
             "$RUNNER_TEMP/l8check" -legs idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,journal,bench,memory -quiet-for 50s -shadow-want unknown -bench-gate=false
 
+  # 10,000 seeds in five shards of 2,000, side by side: a shard takes as
+  # long as the 2,000 one job ran before.
   simulation:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      matrix:
+        from: [1, 2001, 4001, 6001, 8001]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: 2,000 simulation seeds over the real executor
-        run: go test ./dst/... -count=1 -timeout 15m -v
+      - name: 2,000 simulation seeds from ${{ matrix.from }} over the real executor
+        env:
+          DST_FROM: ${{ matrix.from }}
+        run: go test ./dst/... -count=1 -timeout 15m -v ${{ matrix.from != 1 && '-run TestSeeds' || '' }}
 
   guards:
     runs-on: ubuntu-latest
@@ -95,5 +102,5 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: each guard of I1 to I20 and L1 removed fails a seed or a daemon test
+      - name: each guard of I1 to I21 and L1 removed fails a seed or a daemon test
         run: go run ./scripts/guards
