@@ -107,7 +107,11 @@ func (s *Sim) requestFrom(cliProc *wproc, kind string, max core.Instant, build f
 	if s.st == nil {
 		return
 	}
-	s.deliver(build(id))
+	in := build(id)
+	if _, open := in.(core.Open); open {
+		s.deliver(s.reading()) // the daemon reads the machine's memory before each open
+	}
+	s.deliver(in)
 	if _, pending := s.reqs[id]; !pending {
 		return
 	}

@@ -69,6 +69,17 @@ type Platform interface {
 	// CallCPU is, for each call, the CPU time its marked processes used,
 	// with what the children they reaped used, from one scan (§4.4).
 	CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error)
+	// Memory is the machine's memory now: what is available for new work
+	// without swapping, and its total (§4.4). Linux reads MemAvailable;
+	// macOS reads free and file-backed pages, the kernel's own count of
+	// available memory for jetsam.
+	Memory() (Mem, error)
+}
+
+// Mem is one reading of the machine's memory. Swap is in neither: it is
+// where running work overflows, not room for new work.
+type Mem struct {
+	Avail, Total core.Bytes
 }
 
 // CPUTimes is one reading of the machine's CPU: its cores, and its busy and

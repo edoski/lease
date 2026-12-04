@@ -10,7 +10,7 @@ import (
 	"github.com/edoski/lease/core"
 )
 
-// oracle checks I1 to I16 after every step, from the core's state, the fake
+// oracle checks I1 to I21 after every step, from the core's state, the fake
 // world's truth and its own record of what happened. It reimplements the
 // rules it checks rather than calling the guards it tests.
 type oracle struct {
@@ -24,9 +24,13 @@ type oracle struct {
 	lastAsked map[core.OwnerURI]uint64 // the last batch delivered that asked this owner
 	flights   map[core.LeaseID]flight
 	rerunBy   map[core.LeaseID]requester
-	stuck     map[core.CallID]bool // calls whose stop failed, until one succeeds
-	drains    map[core.CallID]bool // quiet heads seen draining
-	observed  core.Observed        // what the last restart read of the world
+	stuck     map[core.CallID]bool         // calls whose stop failed, until one succeeds
+	drains    map[core.CallID]bool         // quiet heads seen draining
+	low       bool                         // the floor holds new work: a reading below it, none at Resume since (I21)
+	lowFrom   core.Instant                 // when the current low began
+	lowBefore core.Instant                 // the time spent low before lowFrom
+	openLow   map[core.CallID]core.Instant // lowClock at each call's open
+	observed  core.Observed                // what the last restart read of the world
 }
 
 type requester struct {
@@ -47,6 +51,7 @@ func newOracle(s *Sim) *oracle {
 		batches: map[uint64]core.AskOwners{}, truth: map[uint64]map[core.OwnerURI]bool{}, flights: map[core.LeaseID]flight{},
 		got: map[uint64]map[core.OwnerURI]core.Answer{}, lastAsked: map[core.OwnerURI]uint64{},
 		rerunBy: map[core.LeaseID]requester{}, stuck: map[core.CallID]bool{}, drains: map[core.CallID]bool{},
+		openLow: map[core.CallID]core.Instant{},
 	}
 }
 
@@ -57,11 +62,12 @@ type snap struct {
 	calls   map[core.CallID]bool
 	held    map[core.CallID]core.QuietHeld // each held quiet
 	waits   map[core.CallID]core.ReqID     // each call's open still waiting
+	parked  []core.CallID                  // execs waiting on memory to use their lease
 }
 
 func (o *oracle) snapshot() snap {
 	sn := snap{kinds: map[core.LeaseID]string{}, holders: map[core.LeaseID][]core.Holder{}, shed: map[core.LeaseID]uint64{}, calls: map[core.CallID]bool{},
-		held: map[core.CallID]core.QuietHeld{}, waits: maps.Clone(o.s.st.CallWaits)}
+		held: map[core.CallID]core.QuietHeld{}, waits: maps.Clone(o.s.st.CallWaits), parked: slices.Clone(o.s.st.Parked)}
 	for id, c := range o.s.st.Calls {
 		sn.calls[id] = true
 		if h, ok := c.Admission.(core.QuietHeld); ok {
@@ -195,6 +201,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 	}
 	o.unique()
 	o.quiet()
+	o.floor(in, effs, before)
 	o.admission(in, effs, before)
 	if e, ok := in.(core.End); ok {
 		o.ended(e.Call)
@@ -629,8 +636,11 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 		if _, light := c.Admission.(core.Light); !light {
 			continue
 		}
-		if now >= c.Opened.Add(core.QuietDrainMax+core.QuietHoldMax) {
-			s.violate("I20", "light %s still waits on quiet %v after its open, past a drain and its hold", id, time.Duration(now-c.Opened)*time.Microsecond)
+		if o.low {
+			continue // it waits on memory, which only its --max bounds (I21)
+		}
+		if waited := now - c.Opened - o.lowSince(id); waited >= core.Instant(core.QuietDrainMax+core.QuietHoldMax)*1_000_000 {
+			s.violate("I20", "light %s still waits on quiet %v after its open, past a drain and its hold, not counting its wait on memory", id, time.Duration(waited)*time.Microsecond)
 			return
 		}
 		if drain || drained {
@@ -683,7 +693,7 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 			return
 		}
 	}
-	if head != nil && headSince != 0 && now >= headSince.Add(core.QuietDrainAfter+core.QuietDrainMax) && asked(st, head.ID) {
+	if head != nil && headSince != 0 && now >= headSince.Add(core.QuietDrainAfter+core.QuietDrainMax) && asked(st, head.ID) && !o.low {
 		s.violate("I20", "quiet %s still waits at the head %v after it got there", head.ID, time.Duration(now-headSince)*time.Microsecond)
 		return
 	}
@@ -711,8 +721,8 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 			s.violate("I18", "%s is queued, held or light", head.ID)
 			return
 		}
-		if !o.outsideWork(st, head) {
-			s.violate("I18", "quiet %s waits at the head with nothing outside its tree running", head.ID)
+		if !o.outsideWork(st, head) && !o.low {
+			s.violate("I18", "quiet %s waits at the head with nothing outside its tree running, and memory above its floor", head.ID)
 			return
 		}
 	}
@@ -749,6 +759,98 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 			}
 		}
 	}
+}
+
+// floor checks I21: while a reading is below the floor, and until one
+// reaches the floor's resume level, no call from outside every running
+// call's tree is let in: no open answered, no quiet held, no new exec let
+// use its lease. An exec let in before the hold may start its command
+// during it, as a run let in before it runs on; one a restart rebuilt
+// re-attaches as it was.
+func (o *oracle) floor(in core.Input, effs []core.Effect, before snap) {
+	s, st := o.s, o.s.st
+	now := st.Now()
+	if m, ok := in.(core.Memory); ok {
+		was := o.low
+		switch {
+		case m.Floor == 0:
+			o.low = false
+		case m.Avail < m.Floor:
+			o.low = true
+		case m.Avail >= m.Floor+m.Floor/4:
+			o.low = false
+		}
+		switch {
+		case o.low && !was:
+			o.lowFrom = now
+		case !o.low && was:
+			o.lowBefore += now - o.lowFrom
+		}
+	}
+	if op, ok := in.(core.Open); ok && !before.calls[op.Call.ID] {
+		o.openLow[op.Call.ID] = o.lowClock(now)
+	}
+	if !o.low {
+		return
+	}
+	s.Stats.LowSteps++
+	waits := before.waits
+	if op, ok := in.(core.Open); ok && !before.calls[op.Call.ID] {
+		waits = maps.Clone(waits)
+		waits[op.Call.ID] = op.Req // a new call; a re-attaching one was let in before, or waited
+	}
+	if op, ok := in.(core.Open); ok && op.Call.Exec != "" && !before.calls[op.Call.ID] {
+		if c := st.Calls[op.Call.ID]; c != nil && asked(st, c.ID) && !o.inRunningTree(c) && !slices.Contains(st.Parked, c.ID) {
+			s.violate("I21", "exec %s from outside any running tree opened with memory below its floor (%s) and was not held", c.ID, core.GiB(st.Mem.Avail))
+			return
+		}
+	}
+	for _, id := range before.parked {
+		if c := st.Calls[id]; c != nil && asked(st, id) && !slices.Contains(st.Parked, id) {
+			s.violate("I21", "exec %s let go to its lease with memory below its floor (%s)", id, core.GiB(st.Mem.Avail))
+			return
+		}
+	}
+	for _, e := range effs {
+		r, ok := e.(core.Reply)
+		if !ok || r.Refusal != nil {
+			continue
+		}
+		for _, id := range slices.Sorted(maps.Keys(waits)) {
+			if c := st.Calls[id]; waits[id] == r.Req && c != nil && c.Exec == "" && !o.inRunningTree(c) {
+				s.violate("I21", "call %s from outside any running tree let in with memory below its floor (%s)", id, core.GiB(st.Mem.Avail))
+				return
+			}
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
+		if _, held := st.Calls[id].Admission.(core.QuietHeld); held {
+			if _, was := before.held[id]; !was {
+				s.violate("I21", "quiet %s held with memory below its floor (%s)", id, core.GiB(st.Mem.Avail))
+				return
+			}
+		}
+	}
+	for id := range waits {
+		if c := st.Calls[id]; c != nil && !o.inRunningTree(c) && asked(st, id) {
+			s.Stats.MemoryWaits++
+			break
+		}
+	}
+}
+
+// lowClock is the time spent low up to now.
+func (o *oracle) lowClock(now core.Instant) core.Instant {
+	if o.low {
+		return o.lowBefore + now - o.lowFrom
+	}
+	return o.lowBefore
+}
+
+// lowSince is the time spent low since call id opened: an upper bound on
+// its wait on memory.
+func (o *oracle) lowSince(id core.CallID) core.Instant {
+	return o.lowClock(o.s.st.Now()) - o.openLow[id]
 }
 
 // asked: call id's CLI waits on its open's answer.
@@ -1055,6 +1157,10 @@ func servedPorts(exports []core.EnvVar) []uint16 {
 // afterRecover checks I12 and I13: calls live exactly as long as their CLI,
 // and journal and world agree on every process.
 func (o *oracle) afterRecover() {
+	if o.low { // a restart forgets the floor's hold: the next reading decides by the floor alone (I21)
+		o.lowBefore += o.s.now - o.lowFrom
+		o.low = false
+	}
 	s := o.s
 	for id := range s.st.Calls {
 		c := s.calls[id]

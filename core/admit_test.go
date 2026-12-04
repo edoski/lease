@@ -302,3 +302,103 @@ func TestARunningLightCallReattachesAtOnce(t *testing.T) {
 		t.Error("violates I18: quiet held beside a light call whose command runs")
 	}
 }
+
+// Below the memory floor a new call from outside every running tree waits,
+// with the numbers in its --max line; a call inside a running tree runs at
+// once; a reading between the floor and its resume level holds the wait,
+// and one at the resume level lets the call in (I21).
+func TestMemoryFloorHoldsNewWork(t *testing.T) {
+	const gib = Bytes(1 << 30)
+	a := newAdmission(t)
+	a.open("1@1", "", Light{})
+	a.deliver(Memory{Now: a.now, Reading: Reading{Avail: 2 * gib, Floor: 4 * gib}})
+	a.open("2@1", "", Light{})
+	a.open("3@1", "1@1", Light{})
+	a.open("4@1", "", QuietWaiting{})
+	a.is(map[CallID]string{"1@1": "Light", "2@1": "Light", "3@1": "Light", "4@1": "QuietWaiting"})
+	if a.ans["2@1"] || !a.ans["3@1"] {
+		t.Fatalf("below the floor: outside call let in %v, nested call let in %v", a.ans["2@1"], a.ans["3@1"])
+	}
+	effs := drive(t, a.s, Expired{Req: 2, Now: a.now})
+	if r := effs[len(effs)-1].(Reply); r.Refusal == nil || r.Refusal.Error() != "waiting: memory: 2.0 GiB available, floor 4.0 GiB; new work waits until 5.0 GiB is; next: rerun with run_in_background and --max 3600" {
+		t.Fatalf("--max line: %v", r.Refusal)
+	}
+	a.end("2@1") // its CLI exits 3
+	a.open("5@1", "", Light{})
+	a.deliver(Memory{Now: a.now, Reading: Reading{Avail: 4*gib + gib/2, Floor: 4 * gib}})
+	if a.ans["5@1"] {
+		t.Fatal("let in between the floor and its resume level")
+	}
+	a.end("1@1")
+	a.end("3@1")
+	a.is(map[CallID]string{"4@1": "QuietWaiting"}) // nothing runs, but memory holds the head
+	a.deliver(Memory{Now: a.now, Reading: Reading{Avail: 5 * gib, Floor: 4 * gib}})
+	a.is(map[CallID]string{"4@1": "QuietHeld", "5@1": "Light"}) // 5@1 now waits on the hold, at most LightWaitMax
+	a.end("4@1")
+	if !a.ans["5@1"] {
+		t.Fatal("still waits at the resume level")
+	}
+}
+
+// A new exec opened below the floor holds its lease but neither uses it nor
+// starts its command; the reading that ends the hold makes its use, whose
+// listener check comes first (I8), so an exec on a lease whose port a
+// foreign process took is refused, never started (I21).
+func TestAnExecBelowTheFloorWaitsThenChecksItsLease(t *testing.T) {
+	const gib = Bytes(1 << 30)
+	s, l := readyLauncher(t, true)
+	Reduce(s, Memory{Reading: Reading{Avail: gib, Floor: 4 * gib}})
+	open := Reduce(s, Open{Req: 9, Call: Call{ID: "50@1", CLI: ProcHandle{Pid: 50, StartUs: 1}, Owner: testOwner, Exec: l.ID}})
+	for _, e := range open {
+		switch e.(type) {
+		case CheckListeners, StartExec:
+			t.Fatalf("below the floor the exec went on: %T", e)
+		}
+	}
+	if _, held := s.Leases[l.ID].Holds[HeldByCall{"50@1"}]; !held {
+		t.Fatal("the waiting exec does not hold its lease")
+	}
+	freed := Reduce(s, Memory{Reading: Reading{Avail: 8 * gib, Floor: 4 * gib}})
+	var check *CheckListeners
+	for _, e := range freed {
+		switch e := e.(type) {
+		case CheckListeners:
+			check = &e
+		case StartExec:
+			t.Fatal("the exec started before its lease's listener check")
+		}
+	}
+	if check == nil {
+		t.Fatalf("memory freed and the exec did not use its lease: %v", freed)
+	}
+	var ls []Listener
+	for _, p := range check.Ports {
+		ls = append(ls, Listener{Port: p, Found: true, Owner: LeaseMark{ID: "other-k9999", Step: "web"}})
+	}
+	out := Reduce(s, Checked{ID: l.ID, Listeners: ls})
+	for _, e := range out {
+		if _, ok := e.(StartExec); ok {
+			t.Fatal("the exec started on a lease a foreign process serves")
+		}
+	}
+	if r := replyTo(out, 9); r == nil || r.Refusal == nil {
+		t.Fatalf("the exec was not refused: %v", out)
+	}
+}
+
+// An exec re-attaching after a daemon restart is not held below the floor:
+// its command may already run, and holding it to its --max would end the
+// call and stop that command (I13).
+func TestAReattachingExecIsNotHeldBelowTheFloor(t *testing.T) {
+	_, l := readyLauncher(t, true)
+	call := Call{ID: "42@7", CLI: ProcHandle{Pid: 42, StartUs: 7}, Owner: testOwner, Exec: l.ID, Admission: Light{}}
+	s, _ := Recover([]Lease{l.Clone()}, []Call{call}, Observed{Alive: map[ProcHandle]bool{}, CLIs: map[CallID]bool{call.ID: true}})
+	Reduce(s, Memory{Reading: Reading{Avail: 1 << 30, Floor: 4 << 30}})
+	out := drive(t, s, Open{Req: 9, Call: call})
+	for _, e := range out {
+		if x, ok := e.(StartExec); ok && x.Call == call.ID {
+			return
+		}
+	}
+	t.Fatalf("the re-attaching exec was held: %v", out)
+}

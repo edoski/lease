@@ -13,6 +13,26 @@ import (
 // is preempted (I19). A head that has waited QuietDrainAfter drains the
 // machine: light work from outside its tree waits until the drain ends,
 // with the head refused at QuietDrainMax, or the hold it gets ends (I20).
+// While the machine's memory is below its floor, and until a reading
+// reaches the floor's Resume, no call from outside every running call's
+// tree is let in: no open answered, no quiet held, no new exec's use of
+// its lease. What runs is never stopped, and calls inside a running tree
+// still run at once (I15). An exec re-attaching after a restart is not
+// held: its command may already run (I13).
+
+// memory takes a reading of the machine's memory (I21).
+func (r *red) memory(m Reading) {
+	s := r.s
+	s.Mem = m
+	switch {
+	case m.Floor == 0:
+		s.Low = false
+	case m.Avail < m.Floor:
+		s.Low = true
+	case m.Avail >= m.Resume():
+		s.Low = false
+	}
+}
 
 // queue queues a quiet call for admission, behind every call that goes
 // ahead of it. A call inside a running call's tree is that call's work,
@@ -76,6 +96,9 @@ func urgency(c *Call) string {
 // without that, then answers every call it lets in.
 func (r *red) admit() {
 	s := r.s
+	if !s.Low {
+		r.unpark() // first: a lease its use resumes is work a quiet hold below must see (I18)
+	}
 	for _, id := range sortedCalls(s) {
 		c := s.Calls[id]
 		if h, held := c.Admission.(QuietHeld); held {
@@ -102,6 +125,9 @@ func (r *red) admit() {
 				continue
 			}
 			break
+		}
+		if s.Low { // guard:I21
+			break // the head waits for memory as all new work does; its --max bounds the wait (I12)
 		}
 		c.Admission = QuietHeld{Since: s.now, Urgent: w.Urgent, Drained: s.now >= w.Head.Add(QuietDrainAfter)}
 		s.Queue = s.Queue[1:]
@@ -133,6 +159,30 @@ func (r *red) admit() {
 	}
 }
 
+// unpark lets in each exec that opened while the floor held: it uses its
+// lease now, with the listener check a use of a ready lease runs (I8), and
+// its command starts once that is done. One whose CLI no longer waits is
+// dropped; its exit ends the call.
+func (r *red) unpark() {
+	s := r.s
+	parked := s.Parked
+	s.Parked = nil
+	for _, id := range parked {
+		c := s.Calls[id]
+		req, asked := s.CallWaits[id]
+		if c == nil || !asked {
+			continue
+		}
+		l := s.Leases[c.Exec]
+		if l == nil || isDeleting(l) {
+			r.end(id)
+			r.refuse(req, c.Exec, ClassGone, "%s", c.Exec)
+			continue
+		}
+		r.use(l, ExecWait{id}, nil, c.Owner, id)
+	}
+}
+
 // lightAdmitted: light work runs unless quiet work holds it back. A drain,
 // and the drained hold after it, hold it back until they end (I20).
 // Otherwise it waits at most LightWaitMax from its open: a held quiet
@@ -144,6 +194,9 @@ func (r *red) admit() {
 func (r *red) lightAdmitted(c *Call, held *Call, window, drain bool) bool {
 	if r.inRunningTree(c) { // guard:I15
 		return true
+	}
+	if r.s.Low { // guard:I21
+		return false
 	}
 	if drain { // guard:I20
 		return false
@@ -346,6 +399,9 @@ func (r *red) quietWaiting(c *Call, w QuietWaiting) *Refusal {
 			cause += r.drainText(w)
 		}
 	}
+	if s.Low {
+		cause += "; " + MemText(s.Mem)
+	}
 	return &Refusal{Class: ClassWaiting, Cause: cause, Next: "rerun with run_in_background and --max 3600"}
 }
 
@@ -364,10 +420,16 @@ func (r *red) drainText(w QuietWaiting) string {
 // LightWaitMax; for an exec, its lease's state.
 func (r *red) lightWaiting(c *Call) *Refusal {
 	s := r.s
+	next := "rerun with run_in_background and --max 3600"
 	if l := s.Leases[c.Exec]; l != nil {
+		if slices.Contains(s.Parked, c.ID) {
+			return &Refusal{Class: ClassWaiting, Cause: MemText(s.Mem), Lease: l.ID, Next: next}
+		}
 		return &Refusal{Class: ClassWaiting, Cause: kindOf(l.State), Lease: l.ID} // an exec waits for its lease, never on quiet
 	}
-	next := "rerun with run_in_background and --max 3600"
+	if s.Low {
+		return &Refusal{Class: ClassWaiting, Cause: MemText(s.Mem), Next: next}
+	}
 	if head, on := Drain(s, s.now); on {
 		calls, leases := Outside(s, head)
 		return &Refusal{Class: ClassWaiting, Next: "lease why " + string(head.ID) + ", or " + next,
@@ -381,6 +443,16 @@ func (r *red) lightWaiting(c *Call) *Refusal {
 	}
 	return Refuse(ClassWaiting, "quiet")
 }
+
+// MemText is a wait on memory in a waiting line, with its numbers:
+// "memory: 2.9 GiB available, floor 3.2 GiB; new work waits until 4.0 GiB
+// is" (I21).
+func MemText(m Reading) string {
+	return fmt.Sprintf("memory: %s available, floor %s; new work waits until %s is", GiB(m.Avail), GiB(m.Floor), GiB(m.Resume()))
+}
+
+// GiB is b in GiB, to a tenth: "2.9 GiB".
+func GiB(b Bytes) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }
 
 // since is the whole seconds from b to a, 0 if a is not later.
 func since(a, b Instant) Seconds { return Seconds(max(0, a-b) / 1_000_000) }

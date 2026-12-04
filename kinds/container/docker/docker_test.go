@@ -107,6 +107,25 @@ func TestBuild(t *testing.T) {
 	checkPlatform(t, tr)
 }
 
+// TestOOMScore: a container lease starts runs at [memory] oom_score_adj,
+// which dockerd sets on its processes, so the kernel kills it before an
+// agent, as it does lease's own processes.
+func TestOOMScore(t *testing.T) {
+	engine(t)
+	k := kind(New(Config{OOMScoreAdj: 1000}))
+	l := drivertest.Lower(t, k, map[string]any{"image": image, "cmd": []any{"sleep", "600"}})
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	if _, err := k.StartObject(ctx, l.Key, l.Mark, l.Spec); err != nil {
+		t.Fatal(err)
+	}
+	defer k.DestroyObject(ctx, l.Key, l.Mark)
+	out, err := raw("exec", container.Name(l.Key, l.Mark.Step), "cat", "/proc/1/oom_score_adj")
+	if err != nil || strings.TrimSpace(string(out)) != "1000" {
+		t.Fatalf("the container's oom_score_adj: %q %v, want 1000", out, err)
+	}
+}
+
 func TestParse(t *testing.T) {
 	out := `[{"Name":"/lease-abcde-ctr","Config":{"Image":"busybox@sha256:1","Labels":{"lease.mark":"s3-abcde/ctr"}},
 	"State":{"Status":"running","Running":true},

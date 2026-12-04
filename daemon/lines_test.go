@@ -481,6 +481,9 @@ func (p *linesPlatform) Watch(core.ProcHandle) <-chan core.ExitInfo {
 	return make(chan core.ExitInfo)
 }
 func (p *linesPlatform) Same(core.ProcHandle) bool { return true }
+func (p *linesPlatform) Memory() (platform.Mem, error) {
+	return platform.Mem{Avail: 16 << 30, Total: 32 << 30}, nil
+}
 func (p *linesPlatform) CPU() (platform.CPUTimes, error) {
 	return platform.CPUTimes{}, errors.New("these cases deliver their samples")
 }

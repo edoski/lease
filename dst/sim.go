@@ -123,6 +123,8 @@ type Stats struct {
 	Drains         int // quiet heads the machine drained for
 	DrainedHolds   int // holds that began in a drain
 	Undrained      int // heads refused at the drain's end
+	LowSteps       int // steps taken with memory below its floor
+	MemoryWaits    int // of them, steps where a call from outside any running tree waited on memory
 }
 
 func (a *Stats) Add(b Stats) {
@@ -141,6 +143,8 @@ func (a *Stats) Add(b Stats) {
 	a.Drains += b.Drains
 	a.DrainedHolds += b.DrainedHolds
 	a.Undrained += b.Undrained
+	a.LowSteps += b.LowSteps
+	a.MemoryWaits += b.MemoryWaits
 }
 
 // Config shapes one run.
@@ -158,6 +162,7 @@ func New(seed uint64, cfg Config) *Sim {
 		reqs:   map[core.ReqID]*req{}, calls: map[core.CallID]*cli{},
 	}
 	s.w = newWorld(s)
+	s.w.mem = memTotal / 2
 	s.kinds, _ = kind.New(fakePG{s}, fakeContainer{}) // two names: it cannot fail
 	s.disk = &disk{s: s}
 	s.launcherWaits = map[core.LeaseID]core.Instant{}
@@ -547,6 +552,7 @@ func (s *Sim) restart() {
 	}
 	s.o.afterRecover()
 	s.wake()
+	s.at(s.dur(0, 1000), true, func() { s.deliver(s.reading()) }) // the sampler's first tick
 	// CLIs that were waiting retry; calls re-attach.
 	for _, id := range sortedReqs(s.reqs) {
 		r := s.reqs[id]
@@ -625,6 +631,8 @@ func brief(in core.Input) string {
 		return string(in.Call)
 	case core.Tick:
 		return fmt.Sprint(in.Now)
+	case core.Memory:
+		return fmt.Sprintf("%s of %s", core.GiB(in.Avail), core.GiB(in.Floor))
 	case core.Exited:
 		return fmt.Sprintf("%s %s", in.ID, in.Step)
 	case core.StartFailed:

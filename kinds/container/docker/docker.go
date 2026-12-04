@@ -24,6 +24,10 @@ import (
 type Config struct {
 	Bin   string              // the `docker` CLI; "" is the one on PATH
 	Trace func(args []string) // called with every invocation's arguments, before it runs
+	// OOMScoreAdj is each container's --oom-score-adj ([memory]
+	// oom_score_adj): dockerd, as root, sets it on the container's
+	// processes. 0 passes none.
+	OOMScoreAdj int
 }
 
 type Driver struct {
@@ -104,6 +108,9 @@ func (d *Driver) Create(ctx context.Context, k core.Key, m core.LeaseMark, s con
 	}
 	if s.MemoryMiB > 0 {
 		args = append(args, "--memory", strconv.FormatInt(s.MemoryMiB, 10)+"m")
+	}
+	if d.cfg.OOMScoreAdj != 0 {
+		args = append(args, "--oom-score-adj", strconv.Itoa(d.cfg.OOMScoreAdj))
 	}
 	for _, p := range s.Ports {
 		hp, err := p.HostPort()

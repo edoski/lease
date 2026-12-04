@@ -27,9 +27,10 @@ type shimMsg struct {
 	Argv []string
 }
 
-// Spawn starts `<shim> shim` blocked on a pipe, puts it in the step's scope
-// through the user manager, then lets it execve: the program is in its
-// scope before its first instruction (E2).
+// Spawn starts `<shim> shim` blocked on a pipe, raises its oom_score_adj,
+// puts it in the step's scope through the user manager, then lets it
+// execve: the program is in its scope, at its score, before its first
+// instruction (E2).
 func (p *Linux) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.ProcHandle, error) {
 	if err := platform.CheckStep(k, step); err != nil {
 		return core.ProcHandle{}, err
@@ -77,6 +78,13 @@ func (p *Linux) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.ProcH
 	st, ok := readStat(proc.Pid)
 	if !ok {
 		return fail(fmt.Errorf("spawn %s: shim gone", s.Exe))
+	}
+	if a := p.cfg.OOMScoreAdj; a != 0 {
+		// the shim waits on its pipe, so the program and all it forks
+		// inherit the score from their first instruction
+		if err := RaiseOOMScore(proc.Pid, a); err != nil {
+			return fail(fmt.Errorf("spawn %s: oom_score_adj: %w", s.Exe, err))
+		}
 	}
 	scope := p.scopeName(k, step)
 	if err := p.sd.startScope(scope, p.sliceName(k), proc.Pid); err != nil {

@@ -1,4 +1,4 @@
-// Command guards removes each guard of I1 to I20, and of the liveness rules
+// Command guards removes each guard of I1 to I21, and of the liveness rules
 // L1 and L2, one at a time, and shows a run that fails without it.
 //
 // A guard is an `if` line tagged `// guard:I<n>` or `// guard:L<n>`: in
@@ -69,7 +69,7 @@ func main() {
 	check.Must(err)
 
 	missing := false
-	for n := 1; n <= 20; n++ {
+	for n := 1; n <= 21; n++ {
 		inv := "I" + strconv.Itoa(n)
 		found := false
 		for _, s := range sites {
@@ -102,7 +102,7 @@ func main() {
 		fmt.Printf("\n%d guard removals not caught by their own invariant\n", uncaught)
 		os.Exit(1)
 	}
-	fmt.Printf("\nevery guard's removal fails a run on its own invariant (%d guards, I1 to I20 and L1)\n", len(sites))
+	fmt.Printf("\nevery guard's removal fails a run on its own invariant (%d guards, I1 to I21 and L1)\n", len(sites))
 }
 
 func findSites(root string) ([]site, error) {

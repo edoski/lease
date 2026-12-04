@@ -589,6 +589,23 @@ type Call struct {
 // daemon records each call's use in it (§4.4); nothing in the core reads it.
 type Milli int
 
+// Bytes is an amount of memory.
+type Bytes int64
+
+// Reading is the machine's memory as the daemon last read it (§4.4): what is
+// available for new work without swapping, and the floor below which new
+// work from outside every running call's tree waits (I21). Floor 0 is no
+// floor.
+type Reading struct {
+	Avail Bytes
+	Floor Bytes
+}
+
+// Resume is where a wait on memory ends once a reading fell below the
+// floor: a quarter above it, so admission does not flap on readings that
+// hover at the floor (I21).
+func (m Reading) Resume() Bytes { return m.Floor + m.Floor/4 }
+
 // The bounds of quiet work (§4.4). Each bounds one operation, as
 // ready_within does, and is no lifecycle timer (§0).
 const (
@@ -718,8 +735,11 @@ type State struct {
 
 	// Not journaled: they die with the daemon's connections and sources.
 	Queue      []CallID // quiet calls waiting for admission: urgent first, then by Opened (I19)
+	Parked     []CallID // new execs from outside every running tree, opened while the floor held: their use waits for memory (I21)
 	Waits      map[LeaseID][]Waiter
-	CallWaits  map[CallID]ReqID    // an open waiting for quiet or its exec lease
+	CallWaits  map[CallID]ReqID    // an open waiting for quiet, memory or its exec lease
+	Mem        Reading             // the latest memory reading (§4.4)
+	Low        bool                // a reading fell below Mem's floor, and none has reached Resume since: new work from outside every running tree waits (I21)
 	ending     map[CallID]Call     // an ended call's record while its StopCall runs or after it failed (Stuck)
 	now        Instant             // the latest clock reading an input carried
 	heard      map[OwnerURI]uint64 // the last batch sent before the owner's latest request

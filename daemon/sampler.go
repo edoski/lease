@@ -17,6 +17,9 @@ import (
 	"github.com/edoski/lease/platform"
 )
 
+// The sampler also reads the machine's memory each tick, for the floor
+// (I21): a call waiting on memory needs a reading to be let in.
+//
 // Every run's CPU use is recorded (§4.4); nothing admits by it. No OS event
 // says what a call used, so while any call is open, and only then, the
 // sampler reads the machine's CPU and each running call's tree once a
@@ -104,6 +107,7 @@ func (d *Daemon) tick(gen uint64) {
 	all := slices.Sorted(maps.Keys(members))
 	go func() {
 		now := d.clock()
+		mem, merr := d.p.Memory()
 		cpu, err := d.p.CPU()
 		var used map[core.CallID]time.Duration
 		if err == nil && len(all) > 0 {
@@ -113,6 +117,7 @@ func (d *Daemon) tick(gen uint64) {
 			if !s.on || gen != s.gen {
 				return
 			}
+			d.memory(mem, merr) // a call waiting on memory is let in by the reading that ends the hold (I21)
 			s.last = view.CPU{} // a tick that reads no interval leaves no reading
 			if err != nil {
 				d.logf("sample: %v", err)
@@ -123,6 +128,26 @@ func (d *Daemon) tick(gen uint64) {
 			s.timer = time.AfterFunc(sampleEvery, func() { d.post(func() { d.tick(gen) }) })
 		})
 	}()
+}
+
+// readMemory reads the machine's memory and gives the reading to the core.
+// On the loop: one read of /proc/meminfo, or three sysctls on macOS.
+func (d *Daemon) readMemory() {
+	m, err := d.p.Memory()
+	d.memory(m, err)
+}
+
+// memory gives the core a reading, with the floor [memory] floor sets for
+// this machine. A reading that failed gives no floor: the core then holds
+// nothing back, as it would with no reading at all.
+func (d *Daemon) memory(m platform.Mem, err error) {
+	if err != nil {
+		d.logf("memory: %v", err)
+		d.deliver(core.Memory{Now: d.now()})
+		return
+	}
+	floor, _ := d.cfg.Floor(m.Total) // checked when the config loaded
+	d.deliver(core.Memory{Now: d.now(), Reading: core.Reading{Avail: m.Avail, Floor: floor}})
 }
 
 // sampled turns two readings into the interval's use, by tree, and the

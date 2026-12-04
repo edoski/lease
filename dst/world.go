@@ -56,6 +56,7 @@ type World struct {
 	inputs   map[string]uint64 // a job's inputs content, by job name
 	toolGone map[string]bool
 	plans    map[string][]byte // each lease folder's plan.json, by key
+	mem      core.Bytes        // the machine's available memory (memWalk)
 
 	// a kill fails: the next killFails ones, and every one before killFailsUntil
 	killFails      int

@@ -58,6 +58,9 @@ func (r *red) apply(in Input) {
 		r.end(in.Call)
 	case Tick:
 		r.clock(in.Now)
+	case Memory:
+		r.clock(in.Now)
+		r.memory(in.Reading)
 	case Hint:
 		r.outside()
 	case Busy:

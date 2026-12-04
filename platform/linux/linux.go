@@ -24,6 +24,10 @@ type Config struct {
 	Prefix  string         // unit names; default "lease": lease.slice, lease-<key>.slice
 	DropEnv []string       // [spawn] drop_env
 	Skip    []core.AbsPath // [members] skip: no member, nor its descendants
+	// OOMScoreAdj is the oom_score_adj every spawned process gets, at
+	// least, before its first instruction ([memory] oom_score_adj); 0
+	// leaves what it inherits.
+	OOMScoreAdj int
 	// IDOf names the lease a key belongs to; MemberOf answers only for
 	// known keys. The daemon reads it from its state, then plan.json.
 	IDOf func(core.Key) (core.LeaseID, bool)

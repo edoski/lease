@@ -223,6 +223,7 @@ func run(args []string) int {
 		c.conn.Close() // the call lives with this process, not its connection (I12)
 		c.conn = nil
 	}
+	raiseOOM(c.cfg.OOMScore())
 	code := runChild(cmd, env, rep.Tmp)
 	end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
 	reportEnd(end)
