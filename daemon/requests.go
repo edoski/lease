@@ -339,6 +339,7 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	if len(r.Ports) > 0 {
 		d.probeBusy(len(r.Ports) + 8)
 	}
+	d.readMemory() // the floor reads the machine as the call opens (I21); before recordAs, whose key a reduction without the call would drop
 	d.recordAs(id, r.Work)
 	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Ask: ask, Reattach: r.Reattach})
 	if !known && d.exe.State().Calls[id] != nil {
@@ -634,6 +635,9 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 	if rf != nil && (r.Op == wire.OpLs || r.Op == wire.OpLogs) {
 		refuse(c, r, rf)
 		return
+	}
+	if r.Op == wire.OpLs && r.All {
+		d.readMemory() // ls --all shows the machine now
 	}
 	st, cpu, works := view.CopyState(d.exe.State()), d.samp.last, maps.Clone(d.samp.works)
 	d.offLoop(func() func() { // the idle exit waits for the reply

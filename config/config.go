@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -48,7 +49,32 @@ type Config struct {
 	Linux struct {
 		SliceWeight int `toml:"slice_weight"`
 	} `toml:"linux"`
+	Memory struct {
+		// Floor is the available memory below which new work from outside
+		// every running call's tree waits (§4.4, I21): a percentage of the
+		// machine's memory ("10%"), a size ("4G"), or "0" for none. ""
+		// is DefaultFloor.
+		Floor string `toml:"floor"`
+		// OOMScoreAdj is the oom_score_adj, at least, of everything lease
+		// starts on Linux: leased processes, exec's and run's commands and
+		// lease's containers; 1 to 1000, never lowering a score. 0 is
+		// DefaultOOMScoreAdj.
+		OOMScoreAdj int `toml:"oom_score_adj"`
+	} `toml:"memory"`
 }
+
+// DefaultFloor is [memory] floor when the config names none: 10% of the
+// machine's memory, the available memory below which earlyoom, a standard
+// userspace OOM preventer, judges a Linux machine out of memory (its -m
+// default, measured against MemAvailable). Agents alone leave both agent
+// machines measured far above it (docs/design.md §4.4), so it holds nothing
+// back on a machine that is not filling.
+const DefaultFloor = "10%"
+
+// DefaultOOMScoreAdj is [memory] oom_score_adj when the config names none:
+// the kernel's largest, an absolute value, so lease's work is killed
+// before any agent whatever score the agent's tree inherited (docs/linux.md).
+const DefaultOOMScoreAdj = 1000
 
 // DefaultFrom is [owner] from when the config names none.
 var DefaultFrom = []string{"$LEASE_OWNER"}
@@ -140,7 +166,44 @@ func (c *Config) checkSizes() error {
 	if w := c.Linux.SliceWeight; w < 0 || w > MaxSliceWeight {
 		return fmt.Errorf("[linux] slice_weight = %d: want 1 to %d", w, MaxSliceWeight)
 	}
+	if _, err := c.Floor(1 << 30); err != nil {
+		return err
+	}
+	if a := c.Memory.OOMScoreAdj; a < 0 || a > 1000 {
+		return fmt.Errorf("[memory] oom_score_adj = %d: want 1 to 1000, above the agents'; it only ever raises a score", a)
+	}
 	return nil
+}
+
+// Floor is [memory] floor in bytes on a machine with total bytes of memory.
+func (c *Config) Floor(total core.Bytes) (core.Bytes, error) {
+	f := c.Memory.Floor
+	if f == "" {
+		f = DefaultFloor
+	}
+	if f == "0" {
+		return 0, nil
+	}
+	if pct, ok := strings.CutSuffix(f, "%"); ok {
+		n, err := strconv.Atoi(pct)
+		if err != nil || n < 0 || n > 90 {
+			return 0, fmt.Errorf("[memory] floor = %q: want a whole percentage from 0%% to 90%%, a size such as 4G, or 0", f)
+		}
+		return total / 100 * core.Bytes(n), nil
+	}
+	mib, err := core.MiB(f)
+	if err != nil {
+		return 0, fmt.Errorf("[memory] floor = %q: %v", f, err)
+	}
+	return core.Bytes(mib) << 20, nil
+}
+
+// OOMScore is [memory] oom_score_adj, or its default.
+func (c *Config) OOMScore() int {
+	if c.Memory.OOMScoreAdj == 0 {
+		return DefaultOOMScoreAdj
+	}
+	return c.Memory.OOMScoreAdj
 }
 
 // Skip is [members] skip as the platforms take it.

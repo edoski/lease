@@ -109,3 +109,33 @@ func TestLoadChecksSizes(t *testing.T) {
 		}
 	}
 }
+
+// [memory] floor reads as a percentage of the machine's memory or a size,
+// 10% by default, and 0 turns it off; oom_score_adj defaults to the
+// kernel's largest.
+func TestMemoryFloorAndOOMScore(t *testing.T) {
+	const total = core.Bytes(32 << 30)
+	for _, c := range []struct {
+		floor string
+		want  core.Bytes
+	}{{"", total / 100 * 10}, {"15%", total / 100 * 15}, {"4G", 4 << 30}, {"512M", 512 << 20}, {"0", 0}, {"0%", 0}} {
+		cfg, err := parse([]byte(fmt.Sprintf("[memory]\nfloor = %q\n", c.floor)))
+		if err != nil {
+			t.Fatalf("floor %q: %v", c.floor, err)
+		}
+		if got, _ := cfg.Floor(total); got != c.want {
+			t.Errorf("floor %q = %d, want %d", c.floor, got, c.want)
+		}
+		if cfg.OOMScore() != 1000 {
+			t.Errorf("default oom_score_adj = %d", cfg.OOMScore())
+		}
+	}
+	for _, bad := range []string{"[memory]\nfloor = \"95%\"\n", "[memory]\nfloor = \"ten\"\n", "[memory]\nfloor = \"-1%\"\n", "[memory]\noom_score_adj = 1001\n", "[memory]\noom_score_adj = -900\n"} {
+		if _, err := parse([]byte(bad)); err == nil {
+			t.Errorf("%q parsed", bad)
+		}
+	}
+	if cfg, err := parse([]byte("[memory]\noom_score_adj = 900\n")); err != nil || cfg.OOMScore() != 900 {
+		t.Errorf("oom_score_adj = 900: %v", err)
+	}
+}

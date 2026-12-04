@@ -51,6 +51,7 @@ func CopyState(s *core.State) *core.State {
 		out.Ports[p] = c
 	}
 	out.Queue = slices.Clone(s.Queue)
+	out.Mem, out.Low, out.Parked = s.Mem, s.Low, slices.Clone(s.Parked)
 	maps.Copy(out.CallWaits, s.CallWaits) // which calls wait, so a copy knows which run
 	return out
 }
@@ -119,6 +120,13 @@ func (d View) Ls(st *core.State, all bool, owner core.OwnerURI, cpu CPU) string 
 			fmt.Fprintf(&b, "cpu: %s/%d cores busy\n", cores(cpu.Busy), cpu.Cores)
 		}
 		fmt.Fprintf(&b, "load: %s\n", d.Platform.Load())
+		if m := st.Mem; m.Floor > 0 {
+			fmt.Fprintf(&b, "memory: %s available, floor %s", core.GiB(m.Avail), core.GiB(m.Floor))
+			if st.Low {
+				fmt.Fprintf(&b, "; new work from outside running calls waits until %s is", core.GiB(m.Resume()))
+			}
+			b.WriteString("\n")
+		}
 		if d.Torn != "" {
 			fmt.Fprintf(&b, "journal: %s\n", d.Torn)
 		}
@@ -316,6 +324,9 @@ func (d View) whyCall(st *core.State, c *core.Call, works map[core.CallID]string
 		return b.String()
 	case core.QuietWaiting:
 		fmt.Fprintf(&b, "quiet, %s\n", d.quiet(st, c))
+		if st.Low {
+			fmt.Fprintf(&b, "waits on memory: %s\n", core.MemText(st.Mem))
+		}
 		if held != nil {
 			h := held.Admission.(core.QuietHeld)
 			fmt.Fprintf(&b, "waits on the hold of %s by %s, held %s, which lapses in %s\n", held.ID, held.Owner, d.ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
@@ -336,10 +347,17 @@ func (d View) whyCall(st *core.State, c *core.Call, works map[core.CallID]string
 	case core.Light:
 		switch {
 		case waits && c.Exec != "":
+			if slices.Contains(st.Parked, c.ID) {
+				fmt.Fprintf(&b, "exec, waiting to use its lease %s: %s\n", c.Exec, core.MemText(st.Mem))
+				return b.String()
+			}
 			fmt.Fprintf(&b, "exec, waiting for its lease %s; it never waits on quiet\n", c.Exec)
 			return b.String()
 		case !waits:
 			fmt.Fprintf(&b, "light, running\n")
+			return b.String()
+		case st.Low:
+			fmt.Fprintf(&b, "light, waiting: %s\n", core.MemText(st.Mem))
 			return b.String()
 		case drain && head != nil:
 			fmt.Fprintf(&b, "light, waiting: the machine drains for quiet %s by %s\n", head.ID, head.Owner)

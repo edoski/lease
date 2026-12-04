@@ -43,6 +43,7 @@ type Platform struct {
 	busy     meter // the machine's CPU, all 8 cores: what is used
 	idle     meter // and what is not
 	clientAs *Proc // the next connections' peer; nil is Client
+	mem      platform.Mem
 }
 
 // meter is CPU time accruing at a rate, in milli-cores, from a time on.
@@ -452,6 +453,23 @@ func (f *Platform) CPU() (platform.CPUTimes, error) {
 	}
 	now := time.Now()
 	return platform.CPUTimes{Cores: cores, Busy: uint64(f.busy.read(now) / time.Millisecond), Idle: uint64(f.idle.read(now) / time.Millisecond)}, nil
+}
+
+// Memory is what SetMemory set: 16 GiB of 32 until then.
+func (f *Platform) Memory() (platform.Mem, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mem.Total == 0 {
+		return platform.Mem{Avail: 16 << 30, Total: 32 << 30}, nil
+	}
+	return f.mem, nil
+}
+
+// SetMemory sets what Memory reads from now on.
+func (f *Platform) SetMemory(m platform.Mem) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mem = m
 }
 
 // CallCPU sums the CPU time of each call's live marked processes.

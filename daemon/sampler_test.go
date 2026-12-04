@@ -55,7 +55,10 @@ func (r *rig) call(open wire.Request) *cliCall {
 	}()
 	k.send(wire.Request{ID: 1, Op: wire.OpLs}) // served: the peer is read
 	k.reply(time.Second, "ls")
-	open.ID, open.Op, open.Owner, open.Max = 2, wire.OpOpen, r.owner, 30
+	open.ID, open.Op, open.Owner = 2, wire.OpOpen, r.owner
+	if open.Max == 0 {
+		open.Max = 30
+	}
 	k.send(open)
 	return k
 }
