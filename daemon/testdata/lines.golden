@@ -434,7 +434,7 @@ exit 2
 $ lease api port {"name":"p"}
 exit 0
 $ lease api spawn {"name":"p","argv":["/bin/sleep"]}
-lease: conflict: p is not a proc; next: lease get <recipe> name=<another name>
+lease: conflict: p is not a proc; next: call it with another name
 exit 2
 $ lease api spawn {"name":"bad","argv":["/bin/sleep"]}
 lease: start-failed: exit: exited before ready; next: lease logs dev-k0001

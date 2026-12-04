@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -70,6 +71,25 @@ func TestARefusalsLine(t *testing.T) {
 	} {
 		if got := c.r.Error(); got != c.want {
 			t.Errorf("%+v:\n got %s\nwant %s", c.r, got, c.want)
+		}
+	}
+}
+
+// A refusal read back from its JSON renders the line it was written with,
+// for every class: the default next goes out resolved, so a client prints
+// the CLI's line from the wire alone (§5.4).
+func TestARefusalsJSONRendersItsLine(t *testing.T) {
+	for c := range designExits {
+		for _, next := range []string{"", "do this"} {
+			rf := &Refusal{Class: c, Cause: "c", Next: next, Lease: "dev-abcde", Step: "web", Port: 20001}
+			b, err := json.Marshal(rf)
+			var back Refusal
+			if err == nil {
+				err = json.Unmarshal(b, &back)
+			}
+			if err != nil || back.Error() != rf.Error() {
+				t.Errorf("%s: %s reads back as %q, want %q (%v)", c, b, back.Error(), rf.Error(), err)
+			}
 		}
 	}
 }

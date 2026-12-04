@@ -196,7 +196,7 @@ func TestTheCLIsPrintedRepliesKeepTheirBytes(t *testing.T) {
 	out, _ = h.output("get", "--json", "dev")
 	check("get --json", out, `^\{"id":1,"lease":"dev-[a-z2-7]{5}","exports":\[\["LEASE","dev-[a-z2-7]{5}"\],\["WEB","http://127\.0\.0\.1:\d+"\]\],"ready":"started \d+\.\ds","load":"1\.0/8"\}\n$`)
 	out, _ = h.output("get", "--json", "dev", "flavour=x")
-	check("a refused get --json", out, `^\{"id":1,"refusal":\{"class":"conflict","cause":"dev-[a-z2-7]{5} was made with \\"dev flavour=plain\\"","lease":"dev-[a-z2-7]{5}"\},"lease":"dev-[a-z2-7]{5}"\}\n$`)
+	check("a refused get --json", out, `^\{"id":1,"refusal":\{"class":"conflict","cause":"dev-[a-z2-7]{5} was made with \\"dev flavour=plain\\"","next":"lease get \\u003crecipe\\u003e name=\\u003canother name\\u003e","lease":"dev-[a-z2-7]{5}"\},"lease":"dev-[a-z2-7]{5}"\}\n$`)
 	memberOf("dev")(h)
 	out, _ = h.output("owns", "4242", "1")
 	check("owns", out, `^4242 dev-[a-z2-7]{5} test:o1\n1 dev-[a-z2-7]{5} test:o1\n$`)
@@ -207,7 +207,8 @@ func TestTheCLIsPrintedRepliesKeepTheirBytes(t *testing.T) {
 // lease-client/1's envelope is what eve's and gtm's clients read off the
 // socket (design §5.4): a request {id, op: "api", method, body}, a success
 // {id, body} and a refusal {id, refusal: {class, cause, next?, lease?,
-// step?, port?}} with no body; lease and ports beside them are the CLI's.
+// step?, port?}} with no body, next resolved to the CLI's; lease and ports
+// beside them are the CLI's.
 // #14 replaced the reply's code and line with refusal, and both sandboxes
 // read every refusal as a success. The whole lines are pinned, so any
 // change to them is decided against the versioning rule: a change to the
@@ -265,4 +266,17 @@ func TestTheClientEnvelopeIsLeaseClient1(t *testing.T) {
 	if port.Body.Port == 0 {
 		t.Errorf("%s: no port in %s", req, got)
 	}
+	// a spawn that fails to start carries its default next, the one the CLI's
+	// line names: clients print that line from the wire alone
+	script(func(_ *lines, e core.Effect) (core.Input, bool) {
+		if s, ok := e.(core.StartAdded); ok {
+			return core.AddedFailed{ID: s.ID, Name: s.Name, Cause: core.Cause{Kind: core.KindExit, Line: "exit 1"}}, true
+		}
+		return nil, false
+	})(h)
+	req = `{"id":5,"op":"api","method":"spawn","body":{"name":"svc","argv":["/bin/false"]}}`
+	check(req, call(req), `{"id":5,"refusal":{"class":"start-failed","cause":"exit: exit 1","next":"lease logs `+id+`","lease":"`+id+`"},"lease":"`+id+`"}`)
+	// a conflict over a name the lease added says to use another
+	req = `{"id":6,"op":"api","method":"spawn","body":{"name":"api","argv":["/bin/false"]}}`
+	check(req, call(req), `{"id":6,"refusal":{"class":"conflict","cause":"api is not a proc","next":"call it with another name","lease":"`+id+`"},"lease":"`+id+`"}`)
 }
