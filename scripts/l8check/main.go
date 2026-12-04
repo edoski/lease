@@ -5,7 +5,7 @@
 // everything it made. It touches no process, cluster, container or port it
 // did not start.
 //
-//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,bench,eve,gtm] [-eve DIR] [-gtm DIR]
+//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,journal,bench,eve,gtm] [-eve DIR] [-gtm DIR]
 //
 // Legs:
 //   - idle: with nothing leased, an activation exits and leaves zero processes.
@@ -22,6 +22,9 @@
 //     itself; a plain lease run waits on it at most LightWaitMax, then
 //     runs beside it, and the quiet call's end counts it; a process outside
 //     lease does not wait.
+//   - journal: a journal whose tail is zeros, as ext4 leaves it after a
+//     hard reboot, starts and keeps the cut beside it; one holding a record
+//     a newer release wrote cannot start, and lease run hears why at once.
 //   - bench: the ready get, p50 ≤ 10 ms and p99 ≤ 20 ms (eve's sandbox with
 //     -eve, else a server recipe).
 //   - eve, gtm: their recipes from recipes/, in the scratch checkouts given,
@@ -32,10 +35,13 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"hash/crc32"
 	"net"
 	"os"
 	"os/exec"
@@ -52,7 +58,7 @@ import (
 )
 
 var (
-	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,bench", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
+	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,journal,bench", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
 	rootFlag  = flag.String("root", "", "the test root; default ~/.lx/l8c (short, for socket paths)")
 	labelFlag = flag.String("label", "", "the activation's label; default dev.lease.test.l8c (Mac), leasel8c (Linux)")
 	eveDir    = flag.String("eve", "", "a scratch checkout of amoreg-eve with apps/server installed")
@@ -133,6 +139,7 @@ var legs = map[string]func(*h) error{
 	"e3":       legE3,
 	"faults":   legFaults,
 	"quiet":    legQuiet,
+	"journal":  legJournal,
 	"bench":    legBench,
 	"eve":      legEve,
 	"shadow":   legShadow,
@@ -780,6 +787,74 @@ func legFaults(t *h) error {
 		return fmt.Errorf("the daemon was killed and relaunched in only %d of %d runs: fault injection did not fire", killed, runs)
 	}
 	fmt.Printf("  %d runs, the daemon killed and relaunched in %d; points by kind: %v; every CLI succeeded, every command ran to its end, nothing left\n", to-*faultFrom+1, killed, kinds)
+	return nil
+}
+
+// legJournal: the 4 Dec shape, and a start that truly fails. Before, the
+// first crash-looped the daemon, and every lease run waited on a socket no
+// activation accepted.
+func legJournal(t *h) error {
+	if err := t.zero(); err != nil {
+		return err // the next call activates a daemon over the journal written here
+	}
+	path := filepath.Join(t.root, "journal")
+	good, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	defer os.WriteFile(path, good, 0o600)
+	run := func() (string, int, time.Duration) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, t.bin, "run", "--", "true")
+		cmd.Env, cmd.Dir = t.env, t.co
+		t0 := time.Now()
+		out, _ := cmd.CombinedOutput()
+		return string(out), cmd.ProcessState.ExitCode(), time.Since(t0)
+	}
+
+	if err := os.WriteFile(path, append(bytes.Clone(good), make([]byte, 4096)...), 0o600); err != nil {
+		return err
+	}
+	if out, code, took := run(); code != 0 {
+		return fmt.Errorf("a zero tail: lease run exited %d after %v: %s", code, took.Round(time.Millisecond), out)
+	}
+	copies, _ := filepath.Glob(path + ".torn-*")
+	if len(copies) != 1 {
+		return fmt.Errorf("a zero tail: copies of the cut %v, want one", copies)
+	}
+	if kept, _ := os.ReadFile(copies[0]); !bytes.Equal(kept, make([]byte, 4096)) {
+		return fmt.Errorf("%s holds %d bytes, want the 4096 zeros", copies[0], len(kept))
+	}
+	if after, _ := os.ReadFile(path); !bytes.HasPrefix(after, good) || bytes.Contains(after, make([]byte, 64)) {
+		return fmt.Errorf("the journal after the cut is not its %d valid bytes and the run's records: %q", len(good), after)
+	}
+	os.Remove(copies[0])
+	if err := t.zero(); err != nil {
+		return err
+	}
+
+	newer := []byte(`{"l":{"State":{"t":"hibernating"}}}`)
+	bad := bytes.Clone(good)
+	if len(bad) == 0 {
+		bad = []byte("lease-journal/2\n") // no record yet: the first activation wrote nothing
+	}
+	bad = binary.LittleEndian.AppendUint32(bad, uint32(len(newer)))
+	bad = binary.LittleEndian.AppendUint32(bad, crc32.Checksum(newer, crc32.MakeTable(crc32.Castagnoli)))
+	if err := os.WriteFile(path, append(bad, newer...), 0o600); err != nil {
+		return err
+	}
+	out, code, took := run()
+	if code != 7 || !strings.Contains(out, "lease: unavailable: the daemon cannot start: ") || !strings.Contains(out, "does not decode") || took > 5*time.Second {
+		return fmt.Errorf("a record a newer release wrote: lease run exited %d after %v, want 7 at once with why: %s", code, took.Round(time.Millisecond), out)
+	}
+	fmt.Printf("  a zero tail started and was kept beside the journal; a start that failed answered lease run in %v: %s", took.Round(time.Millisecond), out)
+	if err := os.WriteFile(path, good, 0o600); err != nil {
+		return err
+	}
+	if out, err := t.lease("ls"); err != nil {
+		return fmt.Errorf("ls once the journal was mended: %v: %s", err, out)
+	}
 	return nil
 }
 

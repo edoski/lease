@@ -74,7 +74,7 @@ jobs:
           go build -o "$RUNNER_TEMP/l8check" ./scripts/l8check
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" -E GOCACHE="$(go env GOCACHE)" -E GOMODCACHE="$(go env GOMODCACHE)" \
-            "$RUNNER_TEMP/l8check" -legs idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,bench -quiet-for 50s -shadow-want unknown -bench-gate=false
+            "$RUNNER_TEMP/l8check" -legs idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,journal,bench -quiet-for 50s -shadow-want unknown -bench-gate=false
 
   simulation:
     runs-on: ubuntu-latest
