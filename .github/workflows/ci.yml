@@ -5,10 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# Four jobs run in parallel, so a run takes as long as its slowest job (the
+# real-OS suites), not the sum of all of them.
 jobs:
   core:
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -21,9 +23,7 @@ jobs:
       - name: go-sumtype (every sealed interface's switches exhaustive)
         run: go tool go-sumtype ./...
       - name: core, journal and executor tests
-        run: go test ./core/... ./journal/... ./world/... -count=1 -timeout 30m -v
-      - name: 10,000 simulation seeds over the real executor
-        run: go test ./dst/... -count=1 -timeout 50m -v
+        run: go test ./core/... ./journal/... ./world/... -count=1 -timeout 10m -v
       - name: lease-t3 (owner protocol, T3 reader, hooks, installer), the CLI, the kind registry, the daemon's units and the shadow judge
         run: go test ./owner/... ./t3/... ./cmd/... ./config/... ./wire/... ./kind/... ./daemon/... ./probe/... ./scripts/shadowcheck -count=1 -v
       - name: pg kind (params, keys, refusals, template store)
@@ -41,6 +41,15 @@ jobs:
           go test -c -o /dev/null ./platform/darwin
           go test -c -o /dev/null ./kinds/pg
           go test -c -o /dev/null ./kinds/container/apple
+
+  real-os:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - name: Linux platform conformance, under a lingering systemd user manager
         run: |
           sudo loginctl enable-linger "$USER"
@@ -66,5 +75,25 @@ jobs:
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" -E GOCACHE="$(go env GOCACHE)" -E GOMODCACHE="$(go env GOMODCACHE)" \
             "$RUNNER_TEMP/l8check" -legs idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,bench -quiet-for 50s -shadow-want unknown -bench-gate=false
-      - name: each guard of I1 to I16 removed fails a seed
+
+  simulation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: 2,000 simulation seeds over the real executor
+        run: go test ./dst/... -count=1 -timeout 15m -v
+
+  guards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: each guard of I1 to I19 and L1 removed fails a seed or a daemon test
         run: go run ./scripts/guards

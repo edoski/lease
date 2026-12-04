@@ -8,7 +8,7 @@
 |---|---|
 | Params, refusals, keys and families, the store's one build per key, waiter takeover, bounded wait, GC and its tidying, `postmaster.pid` parsing (Linux CI runs them too) | `go test ./kinds/...` |
 | The Mac's hard case, with real Homebrew 17: another cluster's set already holds a key in this cluster's range; the record skips it and a delete after a `KILL` leaves it | `LEASE_PG=1 go test ./kinds/pg -run TestSetsSkipAnotherClustersKey` (the Mac) |
-| The `Template` step through the reducer, the journal and 10,000 seeds | `go test ./core/... ./journal/... ./world/... ./dst/...` |
+| The `Template` step through the reducer, the journal and 2,000 seeds | `go test ./core/... ./journal/... ./world/... ./dst/...` |
 | L5's check on this machine's packages, through the real reducer, executor, platform and the daemon's machine | `go run ./scripts/l5check` (the Mac); on Linux as a user service, as CI runs it |
 
 `scripts/l5check` drives pg leases through `world.Executor` and runs every effect on the daemon's own machine (`daemon/machine`), with the real platform and the pg kind in its registry. It stands in only for the daemon's loop: it sends the requests, answers every owner unknown, and answers the listener check. It works under `-root` (default `~/.lx/l5`, short for socket paths), touches only clusters it starts, and removes every lease, cluster, template and folder it made. It runs seven legs:

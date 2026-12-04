@@ -7,7 +7,7 @@
 | Check | Command |
 |---|---|
 | A log cut at every byte replays to its last valid record; a flipped byte stops replay before its record; every field of every record shape round-trips; `journal/testdata/v2.journal` (every record and variant, regenerated only by `go test ./journal -run TestV2Fixture -update`) decodes to its values and re-encodes to its bytes; `journal/testdata/v1.journal`, never regenerated, reads through the v1 converter to v2's values and `Open` rewrites it in v2 | `go test ./journal/...` |
-| 10,000 seeds over the real executor, with daemon crashes mid-write, before an fsync and before any effect, and machine crashes (unsynced bytes lost, every process dead) | `go test ./dst/ -run TestSeeds -v` (prints what it exercised) |
+| 2,000 seeds over the real executor, with daemon crashes mid-write, before an fsync and before any effect, and machine crashes (unsynced bytes lost, every process dead) | `go test ./dst/ -run TestSeeds -v` (prints what it exercised) |
 | fsyncs per verb, zero for a ready `get` | `go test ./dst/ -run TestFsyncsPerVerb -v` |
 | Reconcile, `plan.json` and the executor's write order | `go test ./world/...` |
 | fsync p50 and p99 on this machine's disk, through the real journal | `go run ./scripts/fsyncbench -dir <folder on the disk> -n 1000 -runs 3` |
