@@ -38,7 +38,7 @@ type sampler struct {
 	timer *time.Timer
 	at    time.Time
 	cpu   platform.CPUTimes
-	last  view.CPU                      // the last interval's machine reading, for ls --all
+	last  view.CPU                      // the machine over the last tick's interval, for ls --all; zero if it read none
 	trees map[core.CallID]time.Duration // the last reading of each tree
 	uses  map[core.CallID][]core.Milli  // each interval's use, by call
 	works map[core.CallID]string        // each open run's work key
@@ -113,8 +113,10 @@ func (d *Daemon) tick(gen uint64) {
 			if !s.on || gen != s.gen {
 				return
 			}
+			s.last = view.CPU{} // a tick that reads no interval leaves no reading
 			if err != nil {
 				d.logf("sample: %v", err)
+				s.at = time.Time{} // the next reading only sets a base: no interval spans the gap
 			} else {
 				d.sampled(now, cpu, trees, used)
 			}

@@ -37,6 +37,7 @@ type Platform struct {
 	ports    map[uint16]int // a listener's port, and its pid
 	programs map[core.AbsPath]func(*Proc)
 	failKill func(k core.Key, step string, call core.CallID) error
+	failCPU  error // what CPU returns instead of a reading
 	kills    []string
 	client   *Proc
 	busy     meter // the machine's CPU, all 8 cores: what is used
@@ -94,6 +95,14 @@ func (f *Platform) FailKills(fail func(k core.Key, step string, call core.CallID
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failKill = fail
+}
+
+// FailCPU makes every CPU reading fail with err, as an unreadable
+// /proc/stat does; nil makes it read again.
+func (f *Platform) FailCPU(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failCPU = err
 }
 
 // Kills is every Kill asked so far: "<key>/<step> <signal> <grace>", step
@@ -438,6 +447,9 @@ func (p *Proc) Burn(m core.Milli) {
 func (f *Platform) CPU() (platform.CPUTimes, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failCPU != nil {
+		return platform.CPUTimes{}, f.failCPU
+	}
 	now := time.Now()
 	return platform.CPUTimes{Cores: cores, Busy: uint64(f.busy.read(now) / time.Millisecond), Idle: uint64(f.idle.read(now) / time.Millisecond)}, nil
 }
