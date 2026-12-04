@@ -1,12 +1,13 @@
 # lease-t3, the T3 owner source (unit L7)
 
-`lease-t3` answers `lease-owner/1` (`docs/design.md` §5.3) for T3 Code's owners. It is its own binary (`cmd/lease-t3`), outside the core: `owner/` holds the protocol, its envelope (`Request`, `Response`, `Notification`, and `Incoming`, a line the daemon reads) and method names used on both sides, `t3/` the owner source (the reader and the classifier), `t3/hooks` the Claude Code hooks, and `t3/install` the installer. This note is what the CLI and daemon (L8) and the skill (L9) must hold to.
+`lease-t3` answers `lease-owner/1` (`docs/design.md` §5.3) for T3 Code's owners. It is its own binary (`cmd/lease-t3`), outside the core: `owner/` holds the protocol, its envelope (`Request`, `Response`, `Notification`, and `Incoming`, a line the daemon reads) and method names used on both sides, `t3/` the owner source (the reader and the classifier), `t3/hooks` the Claude Code hooks (the stamper, the kill guard and the heavy guard), and `t3/install` the installer. This note is what the CLI and daemon (L8) and the skill (L9) must hold to.
 
 ## Checks
 
 | Check | Command |
 |---|---|
-| Unit tests: phases from a fixture built from T3's own `CREATE` statements, every altered schema `unknown`, the protocol, the hooks on real processes, the installer on scratch configs | `go test ./owner/ ./t3/... ./cmd/lease-t3/` |
+| Unit tests: phases from a fixture built from T3's own `CREATE` statements, every altered schema `unknown`, the protocol, the hooks on real processes, the heavy guard on the past misses, the installer on scratch configs | `lease run -- go test ./owner/ ./t3/... ./cmd/lease-t3/` |
+| The heavy guard over the last week's transcripts | `go run ./scripts/heavycheck` |
 | On a machine with T3: the replay of T3's history, the live projection through the batch path, altered schemas on real rows, batch read time | `go run ./scripts/t3check` (`--db PATH`) |
 | One owner by hand | `lease-t3 phase t3:thread/<id>[/agent/<agent-id>]` |
 
@@ -73,13 +74,21 @@ One JSON object per line each way. The §5.3 sketch plus a request `id`, echoed 
 ```json
 {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
   {"type": "command", "command": "lease-t3 hook stamp"},
-  {"type": "command", "command": "lease-t3 hook kill-guard"}
+  {"type": "command", "command": "lease-t3 hook kill-guard"},
+  {"type": "command", "command": "lease-t3 hook heavy-guard"}
 ]}]}}
 ```
 
 - **Stamper.** A subagent's Bash command (the input has `agent_id`) that mentions `lease` as a word becomes `export LEASE_OWNER='t3:thread/<T3CODE_THREAD_ID>/agent/<agent_id>'; <command>`, through `updatedInput` with no permission decision, so the normal permission flow still runs. The export covers every command of a compound line; an explicit `LEASE_OWNER=` later in the command wins. The thread's own agent is not stamped: machine config names its owner.
-- **Kill guard.** Resolves the pids of `kill` (pids, `-<pgid>`, `-1`, `$(…)` and backticks), `pkill` (as `pgrep` with the same matching), `killall` (`pgrep -x`, or a pattern with `-m`/`-r`) and `… | xargs kill`; a signal 0 (`kill -0`, `kill -s 0`, `pkill -0`) sends nothing and passes. It runs a pipeline or substitution ahead of the agent only when every stage is a bare tool on `PATH` that only reads (`lsof`, `pgrep`, `pidof`, `ps`, `grep`, `cut`, `head`, `tail`, `tr`, and `awk` with no program file, `system`, `getline`, pipe or `@` directive), with no assignment prefix, no substitution or backtick, and no redirect to a file. The run is bounded to 2 s and killed as a process group. A heredoc ends what it reads: the body is data. It denies with `lease: refused: this kill would hit pid <pid> of lease <id>, owned by <owner>; next: lease why <pid>, or leave it to its owner` only when a target belongs to another owner. A thread and its helpers count as one owner. Anything it cannot resolve passes.
-- Either hook prints nothing and exits 0 on any failure of its own, a misconfigured hook name included, since exit 2 would block every Bash call.
+- **Kill guard.** Resolves the pids of `kill` (pids, `-<pgid>`, `-1`, `$(…)` and backticks), `pkill` (as `pgrep` with the same matching), `killall` (`pgrep -x`, or a pattern with `-m`/`-r`) and `… | xargs kill`; a signal 0 (`kill -0`, `kill -s 0`, `pkill -0`) sends nothing and passes. It runs a pipeline or substitution ahead of the agent only when every stage is a bare tool on `PATH` that only reads (`lsof`, `pgrep`, `pidof`, `ps`, `grep`, `cut`, `head`, `tail`, `tr`, and `awk` with no program file, `system`, `getline`, pipe or `@` directive), with no assignment prefix, no substitution or backtick, and no redirect to a file. The run is bounded to 2 s and killed as a process group. A heredoc's body is data and is skipped; the commands after it are read. A subshell's parentheses separate commands, and a substitution inside single quotes is text. It denies with `lease: refused: this kill would hit pid <pid> of lease <id>, owned by <owner>; next: lease why <pid>, or leave it to its owner` only when a target belongs to another owner. A thread and its helpers count as one owner. Anything it cannot resolve passes.
+- **Heavy guard.** Refuses a command that runs heavy work outside `lease run`, so that every build, suite, render and encode is seen by admission. Which commands are heavy is the user's, never lease's: `heavy.toml` beside the machine config (`~/.lease/heavy.toml`, `$LEASE_ROOT/heavy.toml` for a test install). `commands` lists command lines: the program first, then words that must follow it in order with only flags and their values between them (`pnpm test` matches `pnpm --filter web test`, not `pnpm build test`); each word is a glob matched against the whole word or its base name (`*.test` matches `./dst.test`). A command with any word of `light` (`--help`, `--version`, `--dry-run`) only asks and passes. `docs/heavy.example.toml` is a generic start. The guard reads the line's structure with the kill guard's parser: lists, pipelines, subshells, `{ …; }`, loop bodies, `sh -c`/`bash -lc` scripts and a shell's heredoc or here-string, `eval`, substitutions the shell runs (`$(…)`, backticks, `<(…)`, never inside single quotes), line continuations, leading redirects, wrappers (`env`, `timeout`, `nice`, `nohup`, `time`, `command`, `exec`, `sudo`, `caffeinate`, `stdbuf`, `xargs`), and skips other heredoc bodies, also inside `$(…)`. `lease run … --` covers only the command it wraps and any script that command runs; `lease exec … --` does not, since exec is not admitted; `ssh` and `docker exec` scripts run elsewhere and are not read. It also refuses any line that sets lease's own environment, `LEASE_ROOT`, `LEASE_FAULT_CTL` or `LEASE_UNIT_PREFIX` (`hooks.LeaseEnv`, kept complete by a test), as a prefix, through `env` or with `export`/`declare`; unsetting one passes. The refusal names the fixed line, for `go test ./dst -run TestSeeds | head`:
+
+  ```
+  lease: refused: heavy work outside lease run: go test ./dst -run TestSeeds; next: run `lease run -- go test ./dst -run TestSeeds | head`; for a timing run, `lease run --quiet --` instead
+  ```
+
+  The fix goes after a command's variable prefix and after `exec`, `command` or `eval` (lease runs a program, not a builtin), before its other wrappers; on a line too long or of several lines, the refusal names the command to put `lease run --` before. **Escape hatch:** a comment `# lease:light <reason>` on the offending command's line lets it through; with no reason it does not. `go run ./scripts/heavycheck` runs the guard over the last week's Claude Code transcripts and prints what it would refuse, by program, so a change to `heavy.toml` is checked against real work first (`-cmd '<line>'` checks one line, `-dump FILE` writes every refusal).
+- Each hook prints nothing and exits 0 on any failure of its own, a misconfigured hook name included, since exit 2 would block every Bash call. The heavy guard with `heavy.toml` missing or unreadable lets the call through and prints one line on stderr, `lease-t3: heavy-guard is off, the call goes ahead: <why>`.
 
 ## Measured (Mac, 30 Nov 2026)
 

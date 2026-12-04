@@ -152,3 +152,42 @@ func TestMisconfiguredHookPasses(t *testing.T) {
 		}
 	}
 }
+
+// The heavy guard reads heavy.toml under lease's root. It refuses a bare
+// heavy command, passes its lease run form, and with the file missing or
+// broken lets every call through with one warning line on stderr.
+func TestHeavyGuardBinary(t *testing.T) {
+	bin, _ := build(t, 0)
+	root := t.TempDir()
+	call := func(cmd string) (stdout, stderr string) {
+		t.Helper()
+		in, _ := json.Marshal(map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": cmd}})
+		c := exec.Command(bin, "hook", "heavy-guard")
+		c.Stdin = strings.NewReader(string(in))
+		c.Env = append(os.Environ(), "LEASE_ROOT="+root)
+		var errb strings.Builder
+		c.Stderr = &errb
+		out, err := c.Output()
+		if err != nil {
+			t.Fatalf("%q: %v", cmd, err)
+		}
+		return string(out), errb.String()
+	}
+	for _, body := range []string{"", `commands = ["[go"]`, `commands = "go test"`} {
+		if body != "" {
+			os.WriteFile(filepath.Join(root, "heavy.toml"), []byte(body), 0o600)
+		}
+		out, errs := call("go test ./...")
+		if out != "" || strings.Count(errs, "\n") != 1 || !strings.HasPrefix(errs, "lease-t3: heavy-guard is off, the call goes ahead: ") {
+			t.Errorf("config %q: stdout %q, stderr %q", body, out, errs)
+		}
+	}
+	os.WriteFile(filepath.Join(root, "heavy.toml"), []byte(`commands = ["go test"]`), 0o600)
+	out, errs := call("go version && go test ./core/... -run XXX")
+	if !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "run `go version \\u0026\\u0026 lease run -- go test ./core/... -run XXX`") || errs != "" {
+		t.Errorf("bare: stdout %q, stderr %q", out, errs)
+	}
+	if out, errs := call("lease run -- sh -c 'go version && go test ./core/... -run XXX'"); out != "" || errs != "" {
+		t.Errorf("wrapped: stdout %q, stderr %q", out, errs)
+	}
+}

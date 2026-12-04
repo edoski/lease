@@ -152,6 +152,13 @@ func TestKillGuard(t *testing.T) {
 		{"kill -9 -4400", true}, // a process group with a leased member
 		{"kill -9 -1", true},    // every process
 		{"cd x && sudo kill 600; echo done", true},
+		{"(kill 600)", true},
+		{"timeout 5 kill 600", true},
+		{"sudo -u root kill 600", true},
+		{"{ kill 600; }", true},
+		{"for p in 600; do kill $p; done", false},          // $p: nothing to resolve
+		{"cat > x <<'EOF'\nkill 600\nEOF\nkill 600", true}, // after the heredoc's body
+		{"echo '$(kill 600)'", false},
 		{"echo kill 600", false},
 		{"grep -r 'kill 600' .", false},
 		{"rm -rf x | xargs kill", false}, // not read-only: never run

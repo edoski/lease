@@ -1,0 +1,40 @@
+# lease-t3 hook heavy-guard: commands that run only under `lease run`.
+# Copy to ~/.lease/heavy.toml (beside config.toml) and edit; see
+# docs/lease-t3.md. Each entry is one command's words: its program first,
+# then words that must follow it in that order, with only flags and their
+# values between them: `pnpm test` matches `pnpm --filter web test`, not
+# `pnpm build test`. A word is a glob and matches a whole word or its base
+# name (`*.test` matches `./pkg.test`).
+#
+# A command with any word of `light` only asks, and passes. A truly light
+# line passes with a trailing `# lease:light <reason>`.
+light = ["--help", "-help", "--version", "-version", "--dry-run", "--dry"]
+
+commands = [
+  "go test",
+  "*.test",
+  "cargo test",
+  "pytest",
+  "vitest",
+  "npx vitest",
+  "pnpm vitest",
+  "pnpm exec vitest",
+  "jest",
+  "npx jest",
+  "playwright",
+  "npx playwright",
+  "pnpm exec playwright",
+  "pnpm test",
+  "pnpm test:*",
+  "pnpm run test",
+  "pnpm run test:*",
+  "npm test",
+  "npm run test",
+  "npm run test:*",
+  "yarn test",
+  "bun test",
+  "ffmpeg",
+  "chromium",
+  "Chromium",
+  "chrome-headless-shell",
+]
