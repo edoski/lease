@@ -34,7 +34,7 @@ func (r *red) client(in Client) {
 				r.reply(Reply{Req: in.Req, Lease: l.ID, Ports: []uint16{p.Port}})
 				return
 			}
-			r.refuse(in.Req, l.ID, ClassConflict, "%s is not a port", c.Name)
+			r.refuseWith(in.Req, &Refusal{Class: ClassConflict, Cause: c.Name + " is not a port", Next: anotherName, Lease: l.ID})
 			return
 		}
 		p, ok := r.claim(ClaimedByLease{l.ID})
@@ -57,7 +57,7 @@ func (r *red) client(in Client) {
 		name := c.Proc.Name
 		if a, ok := l.Added[name]; ok {
 			if _, proc := a.Step.(Proc); !proc {
-				r.refuse(in.Req, l.ID, ClassConflict, "%s is not a proc", name)
+				r.refuseWith(in.Req, &Refusal{Class: ClassConflict, Cause: name + " is not a proc", Next: anotherName, Lease: l.ID})
 				return
 			}
 			if _, up := a.Run.(ProcUp); up {
@@ -288,7 +288,7 @@ func (r *red) clientNeed(l *Lease, req ReqID, n Need) {
 	if a, ok := l.Added[n.Name]; ok {
 		old, isNeed := a.Step.(Need)
 		if !isNeed || !sameNeed(old, n) {
-			r.refuse(req, l.ID, ClassConflict, "%s was added with other params", n.Name)
+			r.refuseWith(req, &Refusal{Class: ClassConflict, Cause: n.Name + " was added with other params", Next: anotherName, Lease: l.ID})
 			return
 		}
 		if h, held := a.Run.(NeedHeld); held {
@@ -363,7 +363,7 @@ func (r *red) addedLowered(l *Lease, f ForAdded, in Lowered) {
 	} else if c.Ident != in.Ident {
 		delete(l.Added, f.Name)
 		r.touch(l)
-		r.refuse(f.Req, l.ID, ClassConflict, "%s was made with %q", c.ID, c.Ident)
+		r.refuseWith(f.Req, &Refusal{Class: ClassConflict, Cause: fmt.Sprintf("%s was made with %q", c.ID, c.Ident), Next: anotherName, Lease: l.ID})
 		return
 	}
 	l.Added[f.Name] = Added{Step: a.Step, Run: NeedHeld{ID: c.ID}}

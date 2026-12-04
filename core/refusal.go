@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 )
@@ -69,6 +70,20 @@ func (r *Refusal) Error() string {
 	}
 	return line
 }
+
+// MarshalJSON writes r with Next resolved, its class's default filled in
+// when none was set, so whoever reads it renders Error() from the JSON
+// alone and copies none of next's rules (design §5.4).
+func (r Refusal) MarshalJSON() ([]byte, error) {
+	type plain Refusal // no MarshalJSON: no recursion
+	p := plain(r)
+	p.Next = r.next()
+	return json.Marshal(p)
+}
+
+// anotherName is a client conflict's next: the clash is a name the lease
+// added, which the client's next call names differently (§5.4).
+const anotherName = "call it with another name"
 
 func (r *Refusal) next() string {
 	if r.Next != "" {
