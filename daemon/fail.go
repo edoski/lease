@@ -1,8 +1,10 @@
 package daemon
 
 import (
+	"errors"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/edoski/lease/core"
@@ -21,6 +23,9 @@ func Fail(ln *net.UnixListener, rf *core.Refusal) {
 	defer answers.Wait()
 	for {
 		c, err := platform.AcceptNow(ln)
+		if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.ECONNABORTED) {
+			continue // a signal, or a client that gave up: the next may wait
+		}
 		if err != nil || c == nil {
 			return
 		}

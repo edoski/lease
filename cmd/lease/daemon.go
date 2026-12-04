@@ -71,21 +71,31 @@ func startDaemon(ln *net.UnixListener) (*daemon.Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
+	failed := func(err error) error {
+		log.Close()
+		if t := log.Torn(); t.Bytes > 0 {
+			return fmt.Errorf("%w (before that, the journal %s)", err, t) // daemon.New logs a cut only once it starts
+		}
+		return err
+	}
 	ids := machine.NewIDs(root)
 	p, err := newPlatform(root, cfg, ids.Of)
 	if err != nil {
-		log.Close()
-		return nil, err
+		return nil, failed(err)
 	}
 	var j world.Journal = log
 	var fault func(string)
 	if f := newFaults(); f != nil {
 		fault = f.at
 	}
-	return daemon.New(daemon.Deps{
+	d, err := daemon.New(daemon.Deps{
 		Root: root, Config: cfg, Self: self, Platform: p, IDs: ids, Kinds: kinds(cfg, p, daemon.Logf(os.Stderr)),
 		Journal: j, Leases: leases, Calls: calls, Torn: log.Torn(), Listener: ln, Floor: floor, Log: os.Stderr, Fault: fault,
 	})
+	if err != nil {
+		return nil, failed(err)
+	}
+	return d, nil
 }
 
 type configErr struct {

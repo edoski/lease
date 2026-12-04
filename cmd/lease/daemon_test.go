@@ -48,15 +48,15 @@ func TestAStartThatFailsAnswersRunAtOnce(t *testing.T) {
 	}
 	defer ln.Close()
 
+	r, w, _ := os.Pipe()
+	stderr := os.Stderr
+	os.Stderr = w
 	served := make(chan error, 1)
-	go func() {
+	go func() { // after the swap: the activation logs to the pipe too
 		raw, _ := ln.SyscallConn()
 		raw.Control(func(fd uintptr) { unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 10_000) })
 		served <- serveActivation(ln)
 	}()
-	r, w, _ := os.Pipe()
-	stderr := os.Stderr
-	os.Stderr = w
 	t0 := time.Now()
 	exited := make(chan int, 1)
 	go func() { exited <- run([]string{"--", "true"}) }()
