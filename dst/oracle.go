@@ -25,6 +25,7 @@ type oracle struct {
 	flights   map[core.LeaseID]flight
 	rerunBy   map[core.LeaseID]requester
 	stuck     map[core.CallID]bool // calls whose stop failed, until one succeeds
+	drains    map[core.CallID]bool // quiet heads seen draining
 	observed  core.Observed        // what the last restart read of the world
 }
 
@@ -45,7 +46,7 @@ func newOracle(s *Sim) *oracle {
 		s: s, deleting: map[core.LeaseID]bool{}, stopped: map[core.LeaseID]bool{}, uses: map[core.LeaseID]int{},
 		batches: map[uint64]core.AskOwners{}, truth: map[uint64]map[core.OwnerURI]bool{}, flights: map[core.LeaseID]flight{},
 		got: map[uint64]map[core.OwnerURI]core.Answer{}, lastAsked: map[core.OwnerURI]uint64{},
-		rerunBy: map[core.LeaseID]requester{}, stuck: map[core.CallID]bool{},
+		rerunBy: map[core.LeaseID]requester{}, stuck: map[core.CallID]bool{}, drains: map[core.CallID]bool{},
 	}
 }
 
@@ -579,15 +580,20 @@ func (o *oracle) quiet() {
 	}
 }
 
-// admission checks I17 to I19 after every step (§4.4).
+// admission checks I17 to I20 after every step (§4.4).
 //
-// I17: a light run waits only behind a held quiet or the queue's head in
-// its drain window, and never past LightWaitMax from its open.
+// I17: outside a drain, a light run waits only behind a held quiet or the
+// queue's head in its window, and never past LightWaitMax from its open.
 // I18: a quiet is held only once no run from outside its tree runs and no
 // lease starts, and for at most QuietHoldMax; a run let in beside a hold
 // is counted on it; the queue's head waits only while outside work runs.
 // I19: quiet is held urgent first, then in the order calls opened, and a
 // hold ends only with its call or at QuietHoldMax.
+// I20: the queue's head, its clocks started once nothing held quiet,
+// waits there at most QuietDrainAfter + QuietDrainMax while its CLI asks;
+// from QuietDrainAfter on, and through the hold it then gets, no light run
+// from outside a running tree is let in; and no light run waits past
+// QuietDrainMax + QuietHoldMax from its open.
 func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 	s, st := o.s, o.s.st
 	now := st.Now()
@@ -602,8 +608,16 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 		}
 	}
 	var head *core.Call
+	var headSince core.Instant // when head reached the head
 	if len(st.Queue) > 0 {
 		head = st.Calls[st.Queue[0]]
+		w, _ := head.Admission.(core.QuietWaiting)
+		headSince = w.Head
+	}
+	drain := head != nil && headSince != 0 && now >= headSince.Add(core.QuietDrainAfter) && now < headSince.Add(core.QuietDrainAfter+core.QuietDrainMax)
+	drained := false
+	if held != nil {
+		drained = held.Admission.(core.QuietHeld).Drained
 	}
 
 	// I17
@@ -615,17 +629,20 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 		if _, light := c.Admission.(core.Light); !light {
 			continue
 		}
+		if now >= c.Opened.Add(core.QuietDrainMax+core.QuietHoldMax) {
+			s.violate("I20", "light %s still waits on quiet %v after its open, past a drain and its hold", id, time.Duration(now-c.Opened)*time.Microsecond)
+			return
+		}
+		if drain || drained {
+			continue // I20 bounds it, above
+		}
 		if now >= c.Opened.Add(core.LightWaitMax) {
 			s.violate("I17", "light %s still waits on quiet %v after its open", id, time.Duration(now-c.Opened)*time.Microsecond)
 			return
 		}
-		draining := false
-		if head != nil {
-			w, _ := head.Admission.(core.QuietWaiting)
-			draining = now < w.Head.Add(core.LightWaitMax)
-		}
-		if held == nil && !draining {
-			s.violate("I17", "light %s waits with no quiet held and no head draining", id)
+		window := head != nil && now < headSince.Add(core.LightWaitMax)
+		if held == nil && !window {
+			s.violate("I17", "light %s waits with no quiet held and no head in its window", id)
 			return
 		}
 	}
@@ -651,27 +668,7 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 				}
 			}
 		} else {
-			let := 0 // light runs let in this step, outside any running tree
-			waits := before.waits
-			if op, ok := in.(core.Open); ok { // a new call, or one re-attaching
-				waits = maps.Clone(waits)
-				waits[op.Call.ID] = op.Req
-			}
-			for _, e := range effs {
-				r, ok := e.(core.Reply)
-				if !ok || r.Refusal != nil {
-					continue
-				}
-				for id, req := range waits {
-					c := st.Calls[id]
-					if req != r.Req || c == nil || c.Exec != "" || o.inRunningTree(c) {
-						continue
-					}
-					if _, light := c.Admission.(core.Light); light {
-						let++
-					}
-				}
-			}
+			let := o.let(in, effs, before)
 			if h.Disturbed-was.Disturbed != let {
 				s.violate("I18", "quiet %s let in %d runs from outside its tree and counts %d", held.ID, let, h.Disturbed-was.Disturbed)
 				return
@@ -679,6 +676,36 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 			s.Stats.Disturbed += let
 		}
 	}
+	// I20
+	if drain || drained {
+		if let := o.let(in, effs, before); let > 0 {
+			s.violate("I20", "%d light runs from outside any running tree let in during a drain or its hold (drain %v, drained hold %v)", let, drain, drained)
+			return
+		}
+	}
+	if head != nil && headSince != 0 && now >= headSince.Add(core.QuietDrainAfter+core.QuietDrainMax) && asked(st, head.ID) {
+		s.violate("I20", "quiet %s still waits at the head %v after it got there", head.ID, time.Duration(now-headSince)*time.Microsecond)
+		return
+	}
+	if held != nil && head != nil && headSince != 0 {
+		s.violate("I20", "quiet %s's clocks run at the head while %s holds quiet", head.ID, held.ID)
+		return
+	}
+	if drain && !o.drains[head.ID] {
+		o.drains[head.ID] = true
+		s.Stats.Drains++
+	}
+	for _, e := range effs {
+		if r, ok := e.(core.Reply); ok && r.Refusal != nil && strings.Contains(r.Refusal.Cause, "did not drain") {
+			s.Stats.Undrained++
+		}
+	}
+	if held != nil && drained {
+		if _, was := before.held[held.ID]; !was {
+			s.Stats.DrainedHolds++
+		}
+	}
+
 	if head != nil {
 		if _, waiting := head.Admission.(core.QuietWaiting); !waiting {
 			s.violate("I18", "%s is queued, held or light", head.ID)
@@ -722,6 +749,40 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 			}
 		}
 	}
+}
+
+// asked: call id's CLI waits on its open's answer.
+func asked(st *core.State, id core.CallID) bool {
+	_, ok := st.CallWaits[id]
+	return ok
+}
+
+// let counts the light runs this step let in from outside any running
+// tree: a call whose open waited, or opened in this step, and was answered.
+func (o *oracle) let(in core.Input, effs []core.Effect, before snap) int {
+	st := o.s.st
+	let := 0
+	waits := before.waits
+	if op, ok := in.(core.Open); ok { // a new call, or one re-attaching
+		waits = maps.Clone(waits)
+		waits[op.Call.ID] = op.Req
+	}
+	for _, e := range effs {
+		r, ok := e.(core.Reply)
+		if !ok || r.Refusal != nil {
+			continue
+		}
+		for id, req := range waits {
+			c := st.Calls[id]
+			if req != r.Req || c == nil || c.Exec != "" || o.inRunningTree(c) {
+				continue
+			}
+			if _, light := c.Admission.(core.Light); light {
+				let++
+			}
+		}
+	}
+	return let
 }
 
 // precedes: quiet call a goes ahead of b, urgent first, then in the order

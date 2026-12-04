@@ -175,30 +175,20 @@ func InTree(s *State, c *Call, root CallID) bool {
 // outsideWork: a running call, or a starting lease, from outside head's
 // tree.
 func (r *red) outsideWork(head *Call) bool {
-	s := r.s
-	for _, id := range sortedCalls(s) {
-		c := s.Calls[id]
-		if Running(s, c) && !r.inTree(c, head.ID) {
-			return true
-		}
-	}
-	for _, l := range sortedLeases(s) {
-		if IsStarting(l.State) && !r.leaseInTree(l, head.ID) {
-			return true
-		}
-	}
-	return false
+	calls, leases := Outside(r.s, head)
+	return len(calls)+len(leases) > 0
 }
 
-func (r *red) leaseInTree(l *Lease, root CallID) bool {
+// leaseInTree: l is owned or held by a call in root's tree.
+func leaseInTree(s *State, l *Lease, root CallID) bool {
 	if l.Owner.scheme == "call" {
-		if c := r.s.Calls[CallID(l.Owner.opaque)]; c != nil && r.inTree(c, root) {
+		if c := s.Calls[CallID(l.Owner.opaque)]; c != nil && InTree(s, c, root) {
 			return true
 		}
 	}
 	for h := range l.Holds {
 		if hc, ok := h.(HeldByCall); ok {
-			if c := r.s.Calls[hc.ID]; c != nil && r.inTree(c, root) {
+			if c := s.Calls[hc.ID]; c != nil && InTree(s, c, root) {
 				return true
 			}
 		}

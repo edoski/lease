@@ -7,8 +7,9 @@
 | Check | Command |
 |---|---|
 | 2,000 seeds, the teardown-race and misread schedules, recipe tests | `go test ./core/... ./dst/...` (`DST_SEEDS`, `DST_FROM`; `DST_SEED=<n>` reruns one with its trace) |
-| Each guard of I1 to I19 and L1 removed fails a run on its own invariant: a seed for the core's and the executor's, the daemon's in-process tests for its own | `go run ./scripts/guards` (`-only I5`) |
+| Each guard of I1 to I20 and L1 removed fails a run on its own invariant: a seed for the core's and the executor's, the daemon's in-process tests for its own | `go run ./scripts/guards` (`-only I5`) |
 | `core` imports no I/O package | `TestCoreImportsNoIO` |
+| No project's name (`daedalus`, `academy`, `amoreg`, `eve`, `gtm`, whole words, any case) in a new line of the non-test Go sources or `skill/SKILL.md`; the lines that named one on 4 Dec are counted per file and the count only shrinks | `go test ./core -run TestNoProjectNames` |
 | Every switch over a sealed interface is exhaustive | `go tool go-sumtype ./core/ ./dst/` |
 
 A guard is an `if` in `core/`, `world/` or `daemon/` tagged `// guard:I<n>` (or `L<n>`, a liveness rule); a new guard gets a tag and a run that fails without it: a seed for `core/` and `world/`, a daemon test that reports `violates I<n>: …` for `daemon/` (`daemon/invariants_test.go`). Outside the core: I1 in the executor (records before effects: the simulation counts the records the reducer emitted against those the journal took), I3 and I14 in the daemon's folder removal and creation, I8 in its listener check, I3 in the group kill.

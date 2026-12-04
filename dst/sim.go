@@ -120,6 +120,9 @@ type Stats struct {
 	UrgentHolds    int // urgent quiet calls held
 	Disturbed      int // light runs let in beside a held quiet after LightWaitMax
 	Lapses         int // quiet holds lapsed at QuietHoldMax
+	Drains         int // quiet heads the machine drained for
+	DrainedHolds   int // holds that began in a drain
+	Undrained      int // heads refused at the drain's end
 }
 
 func (a *Stats) Add(b Stats) {
@@ -135,6 +138,9 @@ func (a *Stats) Add(b Stats) {
 	a.UrgentHolds += b.UrgentHolds
 	a.Disturbed += b.Disturbed
 	a.Lapses += b.Lapses
+	a.Drains += b.Drains
+	a.DrainedHolds += b.DrainedHolds
+	a.Undrained += b.Undrained
 }
 
 // Config shapes one run.

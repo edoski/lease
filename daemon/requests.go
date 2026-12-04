@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -634,14 +635,14 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 		refuse(c, r, rf)
 		return
 	}
-	st, cpu := view.CopyState(d.exe.State()), d.samp.last
+	st, cpu, works := view.CopyState(d.exe.State()), d.samp.last, maps.Clone(d.samp.works)
 	d.offLoop(func() func() { // the idle exit waits for the reply
 		var out wire.Reply
 		switch r.Op {
 		case wire.OpLs:
 			out.Text = d.view.Ls(st, r.All, owner, cpu)
 		case wire.OpWhy:
-			out.Text = d.view.Why(st, r.What)
+			out.Text = d.view.Why(st, r.What, works)
 		case wire.OpLogs:
 			if l := leaseIn(st, r.Target, owner); l != nil {
 				out.Text = d.view.Logs(l, r)

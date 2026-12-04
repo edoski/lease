@@ -379,6 +379,19 @@ func (h *lines) untilHeld() {
 	h.t.Error("no call holds quiet")
 }
 
+// untilQueued waits until some call is queued for quiet.
+func (h *lines) untilQueued() {
+	for range 500 {
+		queued := false
+		h.onLoop(func() { queued = len(h.d.exe.State().Queue) > 0 })
+		if queued {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.t.Error("no call is queued for quiet")
+}
+
 // later moves the core's clock d past its last reading, by a Tick.
 func (h *lines) later(d core.Seconds) {
 	h.onLoop(func() { h.d.deliver(core.Tick{Now: h.d.exe.State().Now().Add(d)}) })
@@ -697,6 +710,24 @@ run = ["${frob}"]
 	{name: "an urgent quiet waits", steps: []func(*lines){
 		func(h *lines) { h.otherQuiet("1@1", ""); h.otherQuiet("2@1", "") },
 		run("run", "--quiet", "--urgent", "prod down", "--max", "0.2", "--", "true"),
+	}},
+	{name: "a plain run waits on a drain", steps: []func(*lines){
+		func(h *lines) {
+			h.deliver(core.Open{Req: 0, Now: h.d.now(), Call: core.Call{ID: "1@1", Owner: mustOwner("test:other")}, Ask: core.Light{}})
+			h.otherQuiet("2@1", "")
+			h.later(core.QuietDrainAfter)
+		},
+		run("run", "--max", "0.2", "--", "true"),
+	}},
+	{name: "a quiet run the machine never drains for", steps: []func(*lines){
+		func(h *lines) {
+			h.deliver(core.Open{Req: 0, Now: h.d.now(), Call: core.Call{ID: "1@1", Owner: mustOwner("test:other")}, Ask: core.Light{}})
+			go func() {
+				h.untilQueued()
+				h.later(core.QuietDrainAfter + core.QuietDrainMax)
+			}()
+		},
+		run("run", "--quiet", "--max", "10", "--", "true"), // --max bounds the case if the drain never ends it
 	}},
 	{name: "--urgent refused", steps: []func(*lines){
 		run("run", "--urgent", "prod down", "--", "true"), run("run", "--quiet", "--urgent=", "--", "true"),

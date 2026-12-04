@@ -346,8 +346,22 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 		call.Admitted = parent.id
 	}
 	life := s.dur(10, 8000)
-	if _, quiet := c.ask.(core.QuietWaiting); quiet && s.rng.IntN(4) == 0 {
+	switch _, quiet := c.ask.(core.QuietWaiting); {
+	case quiet && s.rng.IntN(4) == 0:
 		life = s.dur(20_000, 2_400_000) // past LightWaitMax, and at times past QuietHoldMax
+	case !quiet && s.rng.IntN(8) == 0:
+		// a long plain run: it outlives a quiet head's wait, at times its
+		// drain too, while new runs from outside it, mostly plain, keep
+		// arriving (I20), long after the agents' own actions end. They
+		// come on the run's clock from its open, whatever became of it.
+		life = s.dur(60_000, 5_400_000)
+		for range 1 + s.rng.IntN(3) {
+			s.at(core.Instant(s.rng.Int64N(int64(life))), false, func() {
+				if s.st != nil && s.owners[owner].active {
+					s.runCall(owner, nil)
+				}
+			})
+		}
 	}
 	if s.cfg.Faults && s.rng.IntN(5) == 0 {
 		s.at(s.dur(1, 3000), false, func() { s.cliExit(c) }) // killed mid-call

@@ -592,12 +592,23 @@ type Milli int
 // The bounds of quiet work (§4.4). Each bounds one operation, as
 // ready_within does, and is no lifecycle timer (§0).
 const (
-	// LightWaitMax is the longest a light call waits on quiet work (I17).
+	// LightWaitMax is the longest a light call waits on quiet work outside
+	// a drain (I17).
 	LightWaitMax Seconds = 30
 	// QuietHoldMax is the longest a quiet call holds the machine (I18): a
-	// timing run measured at 4 minutes (Daedalus's quiet check), against
-	// renders that held quiet 54 minutes and over an hour on 3 Dec.
+	// timing run measured at 4 minutes, against long plain work sent to
+	// --quiet that held it 54 minutes and over an hour on 3 Dec.
 	QuietHoldMax Seconds = 30 * 60
+	// QuietDrainAfter is how long the queue's head waits before the machine
+	// drains for it (I20): a quiet call waits for the machine at most as
+	// long as it may then hold it, QuietHoldMax.
+	QuietDrainAfter = QuietHoldMax
+	// QuietDrainMax is the longest a drain lasts (I20): new light work it
+	// holds back then waits at most the drain plus the hold that follows,
+	// each QuietHoldMax. A head the machine has not drained for by then is
+	// refused, so its wait at the head ends by QuietDrainAfter +
+	// QuietDrainMax.
+	QuietDrainMax = QuietHoldMax
 	// MaxUrgent is the longest --urgent reason, in bytes.
 	MaxUrgent = 200
 )
@@ -606,7 +617,8 @@ const (
 
 // Admission is a call's class and where it stands in admission (§4.4).
 // Light work never waits on the machine, and on quiet work at most
-// LightWaitMax; quiet work runs alone, for at most QuietHoldMax.
+// LightWaitMax outside a drain; quiet work runs alone, for at most
+// QuietHoldMax.
 type Admission interface{ admission() }
 
 // Light: no --quiet, or a call inside a running call's tree, whose
@@ -620,9 +632,12 @@ type Light struct {
 // QuietWaiting and QuietHeld: --quiet, queued, then holding the one
 // exclusive grant. Urgent is --urgent's reason: an urgent call queues
 // ahead of every waiting quiet that is not (I19). Head is when the call
-// reached the queue's head, which starts its one drain window. Disturbed
-// counts the light calls let in beside the hold once they had waited
-// LightWaitMax.
+// last reached the queue's head with nothing holding quiet, 0 until then:
+// it starts the head's window (LightWaitMax), its drain (QuietDrainAfter
+// later) and the drain's end (QuietDrainMax after that). Disturbed counts the light calls
+// let in beside the hold once they had waited LightWaitMax. Drained: the
+// hold began in a drain, so it holds light work from outside its tree back
+// for its whole length (I20).
 type QuietWaiting struct {
 	Urgent string  `json:",omitempty"`
 	Head   Instant `json:",omitempty"`
@@ -631,6 +646,7 @@ type QuietHeld struct {
 	Since     Instant
 	Urgent    string `json:",omitempty"`
 	Disturbed int    `json:",omitempty"`
+	Drained   bool   `json:",omitempty"`
 }
 
 func (Light) admission()        {}

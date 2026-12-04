@@ -269,6 +269,16 @@ $ lease run --quiet --urgent prod down --max 0.2 -- true
 lease: waiting: quiet: urgent, 0 ahead, held by test:other for 0s; next: rerun with run_in_background and --max 3600
 exit 3
 
+## a plain run waits on a drain
+$ lease run --max 0.2 -- true
+lease: waiting: draining for quiet: 1 running, <call> waiting 30m0s; next: lease why <call>, or rerun with run_in_background and --max 3600
+exit 3
+
+## a quiet run the machine never drains for
+$ lease run --quiet --max 10 -- true
+lease: waiting: quiet: the machine did not drain in 30m0s, after 30m0s at the head; still running: <call> (pid 0, by test:other, open 1h0m0s); next: rerun with run_in_background and --max 3600 once they end; lease ls --all shows them
+exit 3
+
 ## --urgent refused
 $ lease run --urgent prod down -- true
 lease: refused: bad params: --urgent orders quiet runs; a plain run waits at most 30s, so it has nothing to order; next: lease run -- <cmd…>, or lease run --quiet --urgent "<why>" -- <cmd…> for a timing a production problem waits on
