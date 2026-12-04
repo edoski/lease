@@ -982,6 +982,7 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 | L7 T3 owner source | `edoski/lease` | L1 | L2 to L6 |
 | L8 CLI and daemon | `edoski/lease` | L2 to L7 | E1, E2 |
 | L9 the skill, grades acting | `edoski/lease` | L8 | E3, G1 |
+| M1 memory floor and OOM priority | `edoski/lease` | L9 | nothing |
 | E1 parity harness and fixer bench | `Amoreg-AI/amoreg-eve` | nothing | every L unit |
 | E2 eve's mechanism behind its seam | `Amoreg-AI/amoreg-eve` | E1 | every L unit |
 | E3 eve's `lease` client path | `Amoreg-AI/amoreg-eve` | E2, L8 | L9, G1 |
@@ -1040,6 +1041,11 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 - Builds: the agent skill of §4, the kill guard and stamper enabled, and `lease-t3`'s answers switched from shadow to acting.
 - Riskiest assumption: shadow answers match real thread states under Edo's daily use. Killed early by: shadow mode running from the day L8 lands.
 - Check: a shadow window of seven days (guess) with zero Ended answers for open threads, and every settled thread's leases marked for delete; a genuine T3 restart on the OVH box with leases running, at a quiet time on the box (Edo, 30 Nov; the Mac relies on P5's emulation): no leased process killed, no lease shed. These close the last open leg of P5.
+
+**M1. Memory floor and OOM priority** (Edo, 4 Dec, after OVH froze for an hour from memory exhaustion). Needs L9. Size: about 250 (core 80, daemon and platforms 120, CLI and kinds 50) plus 150 of DST.
+- Builds: the floor of §4.4 (I21), with its reading as an input to the core; the machine reading on both platforms; `[memory] floor` and `[memory] oom_score_adj`; the raised score on every Linux spawn, on `lease run`'s command and on `lease`'s Docker containers (§6).
+- Riskiest assumption: one machine-wide reading, taken at each open and once a second, holds back new work early enough without knowing what each run will need. Killed early by: the 4 Dec freeze's shape (runs admitted into a full box), which the floor answers whatever the runs' sizes; what it cannot answer, a single run larger than the headroom, stays for the pressure plan's experiment.
+- Check: 10,000 seeds with I21, each of its three guards removed failing a seed; the daemon's in-process floor test; on the Mac, the floor reads the machine and a `1T` floor holds a new run; in CI's Linux real-OS job, a run's command, a leased server and an exec's command read `oom_score_adj` 1000, and the `1T` floor holds a new run; on OVH, `docs/linux.md`'s install checks.
 
 ### `Amoreg-AI/amoreg-eve`
 
