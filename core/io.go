@@ -85,6 +85,14 @@ type Expired struct {
 // Expired.
 type Tick struct{ Now Instant }
 
+// Memory is a reading of the machine's memory, as Now is of its clock: the
+// daemon's before each open, and its sampler's once a second while a call
+// is open (§4.4).
+type Memory struct {
+	Now Instant
+	Reading
+}
+
 // Client is one lease-client/1 call. Peer is what MemberOf resolved from the
 // socket's peer credentials.
 type Client struct {
@@ -236,6 +244,7 @@ func (Hint) input()         {}
 func (Busy) input()         {}
 func (Expired) input()      {}
 func (Tick) input()         {}
+func (Memory) input()       {}
 func (Client) input()       {}
 func (Answers) input()      {}
 func (Started) input()      {}

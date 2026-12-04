@@ -10,6 +10,42 @@ import (
 // liveness failure.
 const maxEvents = 400000
 
+// The machine's memory in a run (I21): 32 GiB, a 4 GiB floor, and the
+// number of times memWalk moves what is available.
+const (
+	memTotal   core.Bytes = 32 << 30
+	memFloor   core.Bytes = 4 << 30
+	memChanges            = 40
+)
+
+// memWalk moves the machine's available memory: below the floor one change
+// in eight, between the floor and its resume level one in eight, else above
+// it. The daemon reads each change within a second, as its sampler does,
+// and once more before each open (requestFrom). The last change leaves the
+// machine above the floor, so the run can go quiet.
+func (s *Sim) memWalk(left int) {
+	resume := core.Reading{Floor: memFloor}.Resume()
+	switch r := s.rng.IntN(8); {
+	case left <= 1:
+		s.w.mem = memTotal / 2
+	case r == 0:
+		s.w.mem = core.Bytes(s.rng.Int64N(int64(memFloor)))
+	case r == 1:
+		s.w.mem = memFloor + core.Bytes(s.rng.Int64N(int64(resume-memFloor)))
+	default:
+		s.w.mem = resume + core.Bytes(s.rng.Int64N(int64(memTotal-resume)))
+	}
+	s.at(s.dur(0, 1000), true, func() { s.deliver(s.reading()) })
+	if left > 1 {
+		s.at(s.dur(500, 90_000), false, func() { s.memWalk(left - 1) })
+	}
+}
+
+// reading is the daemon's reading of the machine's memory now.
+func (s *Sim) reading() core.Memory {
+	return core.Memory{Now: s.now, Reading: core.Reading{Avail: s.w.mem, Floor: memFloor}}
+}
+
 // Run executes one seeded schedule: random agents and faults, then every
 // owner ends and the run must go quiet with nothing left (L1).
 func Run(seed uint64, cfg Config) *Sim {
@@ -22,6 +58,7 @@ func Run(seed uint64, cfg Config) *Sim {
 		s.addOwner(n)
 	}
 	s.at(0, false, func() { s.tick(cfg.Actions) })
+	s.at(0, false, func() { s.memWalk(memChanges) })
 	s.drain()
 	s.quiesce()
 	return s

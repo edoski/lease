@@ -7,7 +7,7 @@
 | Check | Command |
 |---|---|
 | 2,000 seeds, the teardown-race and misread schedules, recipe tests | `go test ./core/... ./dst/...` (`DST_SEEDS`, `DST_FROM`; `DST_SEED=<n>` reruns one with its trace) |
-| Each guard of I1 to I20 and L1 removed fails a run on its own invariant: a seed for the core's and the executor's, the daemon's in-process tests for its own | `go run ./scripts/guards` (`-only I5`) |
+| Each guard of I1 to I21 and L1 removed fails a run on its own invariant: a seed for the core's and the executor's, the daemon's in-process tests for its own | `go run ./scripts/guards` (`-only I5`) |
 | `core` imports no I/O package | `TestCoreImportsNoIO` |
 | No project's name (`daedalus`, `academy`, `amoreg`, `eve`, `gtm`, whole words, any case) in a new line of the non-test Go sources or `skill/SKILL.md`; the lines that named one on 4 Dec are counted per file and the count only shrinks | `go test ./core -run TestNoProjectNames` |
 | Every switch over a sealed interface is exhaustive | `go tool go-sumtype ./core/ ./dst/` |
@@ -65,3 +65,10 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 - `FrozenPlan.Env` (the recipe's env, for an exec's command) and `FrozenPlan.Login` (the caller's login variables at get, right after `PATH` in every step's environment).
 - A failed listener check of a `Ready` lease marks its launchers down, so the next use reruns them (hook first when they do not converge).
 - A call rebuilt from its mark takes up its owner and exec when its CLI re-attaches.
+
+## Added for the memory floor (I21)
+
+- `Memory{Now, Reading{Avail, Floor}}` is an input, like the clock: the daemon sends one before each `Open`, and its sampler one a second while a call is open. The core keeps the latest in `State.Mem` and whether the floor holds new work (`State.Low`): from a reading below `Floor` until one at `Reading.Resume`, a quarter above it. `Floor` 0 is no floor. Neither is journaled: a restart forgets the hold, and the next reading decides by the floor alone.
+- While it holds, a light call from outside every running tree waits, and the queue's head is not held. A new exec from outside them holds its lease (so it does not shed) but does not use it yet: it waits in `State.Parked`, and the reading that ends the hold makes its use, with the listener check a use of a ready lease runs (I8), so its command starts as any exec's does. An exec re-attaching after a restart is not held, since its command may already run (I13). Inside a running tree everything runs at once (I15). The quiet head's bounds (I20) are unchanged where work from outside its tree runs; a head that waits on memory alone waits until its `--max`.
+- A call's `--max` while it waits on memory answers `waiting: memory: <avail> available, floor <floor>; new work waits until <resume> is`, from `core.MemText`; a waiting quiet call's line adds the same.
+- The simulation moves the machine's memory 40 times a run, one change in eight below the floor and one in eight between it and its resume level, and delivers each change within a second and a reading before each open. Its oracle keeps the floor's hold itself, from the readings it sees, and checks that nothing from outside a running tree is answered, held or started while it holds. While the hold lasts it skips I17's checks and I18's "the head waits with nothing outside running"; I20's bound on a light run does not count time spent low since the run opened.

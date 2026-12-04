@@ -69,6 +69,10 @@ func (r *red) open(in Open) {
 		return
 	}
 	r.holdByCall(l, c.ID)
+	if r.s.Low && !r.inRunningTree(&c) { // guard:I21
+		r.s.Parked = append(r.s.Parked, c.ID) // its use of the lease, a resume included, waits for memory (unpark)
+		return
+	}
 	r.use(l, ExecWait{c.ID}, nil, c.Owner, c.ID)
 }
 
@@ -99,6 +103,9 @@ func (r *red) end(id CallID) {
 	}
 	if i := slices.Index(s.Queue, id); i >= 0 {
 		s.Queue = slices.Delete(s.Queue, i, i+1)
+	}
+	if i := slices.Index(s.Parked, id); i >= 0 {
+		s.Parked = slices.Delete(s.Parked, i, i+1)
 	}
 	delete(s.Calls, id)
 	delete(s.CallWaits, id)
