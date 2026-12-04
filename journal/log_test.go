@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/edoski/lease/core"
@@ -448,6 +449,35 @@ func TestCorruptRecordStopsReplay(t *testing.T) {
 		if _, _, _, err := journal.Replay(data); !errors.Is(err, journal.ErrFormat) {
 			t.Fatalf("an undecodable record %q replayed: %v", payload, err)
 		}
+	}
+}
+
+// A copy that cannot be made, as on a full disk, stops nothing: Open cuts
+// the tail, names why it kept none, and leaves no partial copy.
+func TestOpenCutsWhenTheCopyFails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "journal")
+	if err := os.WriteFile(path, append([]byte("lease-journal/2\n"), make([]byte, 8)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil { // the folder takes no new file
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	log, _, _, err := journal.Open(path)
+	if err != nil {
+		t.Fatalf("a copy that failed stopped the start: %v", err)
+	}
+	log.Close()
+	torn := log.Torn()
+	if torn.Bytes != 8 || torn.Copy != "" || torn.CopyErr == nil || !strings.Contains(torn.String(), "not kept: ") {
+		t.Errorf("torn = %+v, %q", torn, torn)
+	}
+	if fi, _ := os.Stat(path); fi.Size() != 16 {
+		t.Errorf("the journal is %d bytes, want its 16-byte header", fi.Size())
+	}
+	if copies, _ := filepath.Glob(path + ".torn-*"); len(copies) != 0 {
+		t.Errorf("a failed copy left %v", copies)
 	}
 }
 

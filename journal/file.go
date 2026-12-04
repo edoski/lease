@@ -19,7 +19,8 @@ const compactAt = 1 << 20
 // Open replays the journal at path, creating it if missing, and returns a
 // log that appends after its last valid record. A tail a crash tore is
 // copied beside the journal, to journal.torn-<time>, then truncated away
-// (Log.Torn), and a log of an older major is rewritten in this one.
+// (Log.Torn); a copy that fails, a full disk's, is named there and stops
+// nothing. A log of an older major is rewritten in this one.
 // os.File.Sync is fsync(2) on Linux and F_FULLFSYNC on darwin, the flush E4
 // measured.
 func Open(path string) (*Log, []core.Lease, []core.Call, error) {
@@ -34,9 +35,7 @@ func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 	var torn Torn
 	if cut := data[valid:]; len(cut) > 0 {
 		torn = Torn{At: int64(valid), Bytes: int64(len(cut))}
-		if torn.Copy, err = keep(path+".torn-"+time.Now().Format("20060102-150405"), cut); err != nil {
-			return nil, nil, nil, fmt.Errorf("%s: keeping its torn tail: %w", path, err)
-		}
+		torn.Copy, torn.CopyErr = keep(path+".torn-"+time.Now().Format("20060102-150405"), cut)
 	}
 	older := valid > 0 && !bytes.HasPrefix(data, []byte(header)) // Replay converted an older major
 	if older || valid > compactAt {
@@ -66,6 +65,7 @@ func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 
 // keep writes data to a new file named name, or name-2, name-3… when it is
 // taken, and fsyncs it and its folder before the journal loses those bytes.
+// A copy that fails is removed.
 func keep(name string, data []byte) (string, error) {
 	path := name
 	for i := 2; ; i++ {
@@ -87,7 +87,11 @@ func keep(name string, data []byte) (string, error) {
 		if err == nil {
 			err = syncDir(filepath.Dir(path))
 		}
-		return path, err
+		if err != nil {
+			os.Remove(path)
+			return "", err
+		}
+		return path, nil
 	}
 }
 

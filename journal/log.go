@@ -57,13 +57,18 @@ type Log struct {
 }
 
 // Torn is the tail Open cut off after the last valid record: the byte it
-// began at, its length, and the file beside the journal that keeps it.
+// began at, its length, and the file beside the journal that keeps it, or
+// why none does.
 type Torn struct {
 	At, Bytes int64
 	Copy      string
+	CopyErr   error
 }
 
 func (t Torn) String() string {
+	if t.CopyErr != nil {
+		return fmt.Sprintf("dropped a torn tail of %d bytes at byte %d, not kept: %v", t.Bytes, t.At, t.CopyErr)
+	}
 	return fmt.Sprintf("dropped a torn tail of %d bytes at byte %d, kept in %s", t.Bytes, t.At, t.Copy)
 }
 
