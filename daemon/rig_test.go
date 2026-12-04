@@ -120,7 +120,7 @@ func (r *rig) start() {
 	}
 	r.d, err = New(Deps{
 		Root: r.root, Config: &config.Config{}, Self: "/bin/false", Platform: r.p, IDs: r.ids,
-		Kinds: []kind.Kind{r.pg, r.obj}, Journal: log, Leases: leases, Calls: calls, Listener: ln, Log: r.log,
+		Kinds: []kind.Kind{r.pg, r.obj}, Journal: log, Leases: leases, Calls: calls, Torn: log.Torn(), Listener: ln, Log: r.log,
 		Now: func() time.Time { return time.Now().Add(time.Duration(r.skew.Load())) },
 	})
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/daemon/plan"
 	"github.com/edoski/lease/daemon/view"
+	"github.com/edoski/lease/journal"
 	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/wire"
@@ -38,6 +39,7 @@ type Deps struct {
 	Journal  world.Journal
 	Leases   []core.Lease // what the journal replayed
 	Calls    []core.Call
+	Torn     journal.Torn // the torn tail the journal cut: logged, and shown by ls --all and doctor while this activation lives
 	Listener *net.UnixListener
 	Now      func() time.Time   // the clock of the core's instants; nil is time.Now
 	Floor    time.Duration      // the shortest life of an activation (P5)
@@ -154,6 +156,10 @@ func build(deps Deps) *Daemon {
 	}
 	d.launched = d.clock()
 	d.view = view.View{Root: d.root, Platform: d.p, Clock: d.clock}
+	if deps.Torn.Bytes > 0 {
+		d.view.Torn = deps.Torn.String()
+		d.logf("journal: %s", d.view.Torn)
+	}
 	return d
 }
 

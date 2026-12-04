@@ -28,6 +28,7 @@ type View struct {
 	Root     core.AbsPath
 	Platform platform.Platform
 	Clock    func() time.Time
+	Torn     string // the torn tail this activation's journal cut, as its log line says it
 }
 
 func (d View) leaseDir(k core.Key) string { return machine.LeaseDir(d.Root, k) }
@@ -118,6 +119,9 @@ func (d View) Ls(st *core.State, all bool, owner core.OwnerURI, cpu CPU) string 
 			fmt.Fprintf(&b, "cpu: %s/%d cores busy\n", cores(cpu.Busy), cpu.Cores)
 		}
 		fmt.Fprintf(&b, "load: %s\n", d.Platform.Load())
+		if d.Torn != "" {
+			fmt.Fprintf(&b, "journal: %s\n", d.Torn)
+		}
 	}
 	return b.String()
 }

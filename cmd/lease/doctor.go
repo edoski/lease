@@ -95,10 +95,15 @@ func doctor(args []string) int {
 		sort.Ints(ask)
 	}
 	rep, derr := askDaemon(root, cfg, cfgErr, ask)
-	if derr != nil {
+	if rf, isRf := derr.(*core.Refusal); isRf && rf.Next != "" { // the wire carries its next resolved
+		report(fix("daemon", string(rf.Class)+": "+rf.Cause, rf.Next))
+	} else if derr != nil {
 		report(fix("daemon", derr.Error(), setupCmd))
 	} else {
 		report(ok(fmt.Sprintf("daemon pid %d, %d leases", rep.Pid, rep.Leases)))
+		if rep.Torn != "" {
+			report(fix("journal", "this activation "+rep.Torn, "nothing to repair in the journal; read the copy, then delete it"))
+		}
 		report(folderStrays(root, rep)...)
 	}
 	switch {
