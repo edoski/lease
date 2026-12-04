@@ -5,7 +5,7 @@
 // everything it made. It touches no process, cluster, container or port it
 // did not start.
 //
-//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,journal,bench,eve,gtm] [-eve DIR] [-gtm DIR]
+//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
 //
 // Legs:
 //   - idle: with nothing leased, an activation exits and leaves zero processes.
@@ -58,7 +58,7 @@ import (
 )
 
 var (
-	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,journal,bench", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
+	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
 	rootFlag  = flag.String("root", "", "the test root; default ~/.lx/l8c (short, for socket paths)")
 	labelFlag = flag.String("label", "", "the activation's label; default dev.lease.test.l8c (Mac), leasel8c (Linux)")
 	eveDir    = flag.String("eve", "", "a scratch checkout of amoreg-eve with apps/server installed")
@@ -144,6 +144,7 @@ var legs = map[string]func(*h) error{
 	"eve":      legEve,
 	"shadow":   legShadow,
 	"gtm":      legGtm,
+	"memory":   legMemory,
 }
 
 func (t *h) fail(leg, why string) { t.failed = append(t.failed, leg+": "+why) }
@@ -711,6 +712,70 @@ func waitFor(c *exec.Cmd, d time.Duration) error {
 		return fmt.Errorf("%s did not end within %v", strings.Join(c.Args, " "), d)
 	}
 }
+
+// legMemory checks the memory floor and OOM priority on the real OS
+// (design §4.4, §6). On Linux: a run's command, a leased process and an
+// exec's command each read oom_score_adj 1000, the default, whatever the
+// suite itself inherited. On both: ls --all shows the machine's reading,
+// and a floor above the machine's memory, a reading that is always low,
+// holds a new top-level run until its --max, which names the reason.
+func legMemory(t *h) error {
+	if runtime.GOOS == "linux" {
+		own, _ := os.ReadFile("/proc/self/oom_score_adj")
+		out, err := t.lease("run", "--", "cat", "/proc/self/oom_score_adj")
+		if err != nil || firstLine(out) != "1000" {
+			return fmt.Errorf("a run's command reads oom_score_adj %q, %v; want 1000", out, err)
+		}
+		got, err := t.lease("get", "web")
+		if err != nil {
+			return fmt.Errorf("get web: %v: %s", err, got)
+		}
+		id := kv(got, "LEASE")
+		srv, _ := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", t.srvPid(id)))
+		if strings.TrimSpace(string(srv)) != "1000" {
+			return fmt.Errorf("the leased server reads oom_score_adj %q, want 1000", srv)
+		}
+		ex, err := t.lease("exec", id, "--", "cat", "/proc/self/oom_score_adj")
+		if err != nil || firstLine(ex) != "1000" {
+			return fmt.Errorf("an exec's command reads oom_score_adj %q, %v; want 1000", ex, err)
+		}
+		fmt.Printf("  a run's command, a leased server and an exec's command at oom_score_adj 1000; the suite inherited %s\n", strings.TrimSpace(string(own)))
+		if err := t.clean(); err != nil {
+			return err
+		}
+	} else {
+		fmt.Println("  macOS has no OOM score a process may set: nothing to raise")
+	}
+	ls, err := t.lease("ls", "--all")
+	if err != nil || !strings.Contains(ls, "memory: ") || !strings.Contains(ls, "available, floor ") {
+		return fmt.Errorf("ls --all shows no memory reading: %v\n%s", err, ls)
+	}
+	for _, l := range strings.Split(ls, "\n") {
+		if strings.HasPrefix(l, "memory: ") {
+			fmt.Println("  " + l)
+		}
+	}
+	if err := t.zero(); err != nil { // the next activation reads the floor below
+		return err
+	}
+	path := filepath.Join(t.root, "config.toml")
+	was, _ := os.ReadFile(path)
+	defer os.WriteFile(path, was, 0o600)
+	if err := t.appendConfig("[memory]\nfloor = \"1T\"\n"); err != nil {
+		return err
+	}
+	out, err := t.lease("run", "--max", "2", "--", "true")
+	if exitOf(err) != 3 || !strings.Contains(out, "lease: waiting: memory: ") || !strings.Contains(out, "floor 1024.0 GiB") {
+		return fmt.Errorf("a run below a 1T floor: exit %d, want 3 with the memory line:\n%s", exitOf(err), out)
+	}
+	fmt.Println("  below the floor: " + firstLine(out))
+	if err := t.clean(); err != nil {
+		return err
+	}
+	return t.zero() // the config goes back before the next activation reads it
+}
+
+func firstLine(s string) string { l, _, _ := strings.Cut(strings.TrimSpace(s), "\n"); return l }
 
 // srvPid is the pid the daemon holds for a web lease's server.
 func (t *h) srvPid(id string) int {

@@ -54,6 +54,18 @@ The ListenerOf p50 is half of P1's 0.74–0.81 ms because the check stops at the
 - **A restart that lands while systemd still holds the emptied scope** retries `StartTransientUnit` for up to 5 s. 40 back-to-back kill-and-spawn restarts on OVH never hit that window, so the retry is a guard, not a measured fix.
 - **A just-forked process carries its parent's environment until it execs**, so `MemberOf` can call it no member for that instant. A rule-1 stamp or the scope covers anything lease spawns, so this affects only TMPDIR carriers started from outside.
 
+- **OOM priority** (design §6). `linux.Config.OOMScoreAdj`, from `[memory] oom_score_adj` (1000 by default), is written to the shim's `/proc/<pid>/oom_score_adj` while it waits on its pipe, before the scope and the exec, by `RaiseOOMScore`, which raises and never lowers. `lease run` raises its own CLI the same way just before it starts the command (`cmd/lease/oom_linux.go`). The value is absolute: under T3's defaults agents run at 800, and on OVH, under T3's and sshd's protection drop-ins, at -900; either way the run reads 1000. Tests: `go test ./platform/linux -run 'RaiseOOMScore|SpawnRaisesTheOOMScore'` and `scripts/l8check`'s `memory` leg, which reads 1000 from a run's command, a leased server and an exec's command, in CI's real-OS job.
+- **Memory** is `MemAvailable` from `/proc/meminfo` (`Platform.Memory`), swap not counted.
+
+### For an install on OVH (4 Dec)
+
+As `edo`, reinstall from a checkout at the merged `origin/main` as `docs/l9.md` ("Reinstalling from `origin/main`", OVH) says: build both binaries beside the live ones, move them over, `systemctl --user stop lease.service` (a daemon restart touches no lease or call, I13; the socket starts the new one at the next call), `lease doctor`. Then check:
+
+1. `lease ls --all | grep '^memory:'` prints `memory: <MemAvailable> available, floor 3.1 GiB` (10% of 31 GiB), its first number within a few hundred MiB of `grep MemAvailable /proc/meminfo`.
+2. `cat /proc/self/oom_score_adj` in an agent's shell prints -900; `lease run -- cat /proc/self/oom_score_adj` prints 1000.
+3. The suite's `memory` leg, on its own root and units (nothing of `~/.lease` is touched): `go build -o /tmp/l8check ./scripts/l8check && systemd-run --user --pipe --wait -p WorkingDirectory=$PWD -E PATH=$PATH -E HOME=$HOME -E GOCACHE=$(go env GOCACHE) -E GOMODCACHE=$(go env GOMODCACHE) /tmp/l8check -legs idle,memory` prints `PASSED`: a run's command, a leased server and an exec's command at 1000, the suite's own inherited score beside them, and a `1T` floor holding a new run with `lease: waiting: memory: … floor 1024.0 GiB …`.
+4. `systemctl status systemd-oomd` is active and `oomctl` lists `lease.slice`: the floor and oomd sit side by side, neither replacing the other.
+
 ## Not built here
 
 The D-Bus connection is not redialled after the user manager re-executes (a systemd upgrade), and its calls carry no timeout: L8 should restart the daemon's platform on `dbus.ErrClosed`. 

@@ -12,7 +12,7 @@ Binding rulings from Edo (30 Nov 2026):
 - **Lightweight, fast, exact.** Never slower than an agent doing it by hand. Agents get exactly the kind, version and size they ask for, or a refusal, never a substitute.
 - **Clean break.** No legacy shims, no backwards compatibility with earlier designs or old repo tooling, as long as the change is safe and confined to Edo's developer work.
 - **Production is untouched.** Railway, the Academy and the cloud fixer behave exactly as today unless a change is proven better. `lease` never runs there.
-- **Memory: a floor on admission, no caps** (Edo, 4 Dec 2026, replacing "no machine-wide memory-cap logic"). New work from outside every running call's tree waits while the machine's available memory is below a floor (design §4.4, I21). Nothing caps memory, and nothing running is stopped for it.
+- **Memory: a floor on admission, no caps** (Edo, 4 Dec 2026, replacing "no machine-wide memory-cap logic"). New work from outside every running call's tree waits while the machine's available memory is below a floor (design §4.4, I21). Everything `lease` starts runs at a higher OOM score than the agents, an absolute value (design §6). Nothing caps memory, and nothing running is stopped for it.
 - **Go,** one static binary, for macOS and Linux.
 - **System-agnostic core, native engines underneath.** Linux containers come from Apple `container` on macOS (one small VM per container, nothing idle) and from native Docker on Linux, behind one agent-facing kind. Measured basis: `docs/research/` (runtime measurements, 30 Nov).
 - **Postgres** comes only from each machine's packages, with pgvector: Homebrew 17 on the Mac, apt 17 on Linux.

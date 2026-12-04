@@ -11,7 +11,7 @@ import (
 )
 
 // containerKind is native Docker on Linux.
-func containerKind(*config.Config) container.Kind {
+func containerKind(c *config.Config) container.Kind {
 	_, err := lookExe("docker")
-	return container.Kind{Driver: docker.New(docker.Config{}), NoEngine: err != nil, Platform: "linux/" + runtime.GOARCH}
+	return container.Kind{Driver: docker.New(docker.Config{OOMScoreAdj: c.OOMScore()}), NoEngine: err != nil, Platform: "linux/" + runtime.GOARCH}
 }

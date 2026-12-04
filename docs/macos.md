@@ -47,6 +47,9 @@ An activation costs 15 to 34 ms, as in P5. An earlier build scanned the table in
 
 ## Beyond the design's text
 
+- **Memory** is free plus file-backed pages (`vm.page_free_count` + `vm.page_pageable_external_count`, times the page size), XNU's own count of available memory for jetsam (`VM_CHECK_MEMORYSTATUS`, `osfmk/vm/vm_page.h`), not `kern.memorystatus_level`, which counts anonymous pages in use: 29% against 76% on this Mac on 4 Dec, and 27 GiB of 96 in `scripts/l8check`'s `memory` leg, where a `1T` floor held a new run with `waiting: memory: 27.2 GiB available, floor 1024.0 GiB; …` (measured). Test: `go test ./platform/darwin -run TestMemoryReadsTheMachine`.
+- **No OOM priority.** macOS has no score a process may set for its children; `[memory] oom_score_adj` does nothing here, and nothing reports it (design §6).
+
 - **The closure applies only to an unreadable environment,** as on Linux. A `KERN_PROCARGS2` record with nothing after its arguments is how macOS hides one (Apple binaries, Postgres backends). A readable environment decides alone: a `TMPDIR` under the root names its step, lease or call; any other `TMPDIR`, or none, names nothing.
 - **A call's CLI is a closure root.** The call id is the CLI's handle, so the parent of `lease run -- sh -c …` names the call even when the shell's env is hidden. On Linux every env is readable, so it never needs this.
 - **Only a live group leader names its group.** A stamp is dropped once its process exits. Honouring an exited leader's stamp could adopt a stranger after its pid is reused.

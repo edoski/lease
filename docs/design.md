@@ -763,6 +763,19 @@ The Linux backend needs a systemd user manager, which OVH has. `lease setup` wri
 
 **Memory.** `lease` caps no memory and stops nothing for it; new work waits below the machine's memory floor (§4.4, I21). On OVH, long-lived servers run in `lease.slice`, which has no limit, instead of the agents slice (`MemoryMax` about 27.2 GiB); test runs, builds and `tsgo` stay inside it through `lease run`. The slice protected little: 33 of 38 OOM kills were machine-wide. The read-only proof of need is to sum RSS by role in those kills' task dumps; only if stack services held more than the agents slice's roughly 4 GiB of headroom does `lease.slice` get one static `MemoryMax`. `lease ls --all` shows its `memory.current` and `memory.events`. On the Mac a container's memory is its VM's size.
 
+**OOM priority** (Edo, 3 Dec). Everything `lease` starts runs at an `oom_score_adj` of at least `[memory] oom_score_adj`, 1000 by default: an absolute value chosen to rank above any agent, never an offset from the agents' score. The kernel picks its victim by footprint plus `oom_score_adj` × RAM / 1000 (`oom_badness`, `mm/oom_kill.c`), so at 1000 a run dies before an agent unless the agent's footprint is larger by more than (1000 − its score) / 1000 of RAM. What agents inherit differs by machine, which is why the value is absolute:
+
+- Under T3's defaults `claude` runs at 800, and what it starts inherits 800.
+- On OVH, T3's and sshd's protection drop-ins give their whole tree -900: agents, their test jobs, ffmpeg, Chrome and Docker-launched work all inherited -900, and across 66 kernel OOM events on 2 and 3 Dec the kernel killed journald, dockerd and logind first and the jobs last (measured on OVH, 4 Dec).
+
+Each process reads the score it inherited and raises it to the configured value when lower, never lowering it. Raising needs no root; lowering below what a privileged writer set needs `CAP_SYS_RESOURCE`.
+
+- **Leased processes and exec's commands**: the daemon raises the shim, which waits on its pipe, before it execs the program, so the program and all it forks run at the score from their first instruction.
+- **`lease run`'s command**: the CLI raises itself just before it starts the command, which inherits the score. The CLI shares it, and its death ends the call, which stops the command (I12).
+- **`lease`'s own containers**: `docker run --oom-score-adj`, which dockerd, as root, sets on the container's processes.
+- **Containers a command starts itself** (`docker run` or `docker compose up` inside a test) cannot be raised by `lease`. They are dockerd's children, not the command's, and run as root or as the image's user: writing another user's `/proc/<pid>/oom_score_adj` is refused without privilege, and dockerd has no daemon-wide default score for containers. Reaching them would take root, or the Docker socket's root-equivalent access, and AGENTS.md sends missing access to Edo, never around him. So they keep what dockerd gives them; the floor still counts their memory, and on OVH `systemd-oomd` watches their scopes. A container started through `lease get container` gets the priority.
+- **macOS has no equivalent.** Jetsam's priority bands belong to the kernel and launchd, through private calls an unprivileged process cannot use for its children; `[memory] oom_score_adj` does nothing there and reports nothing.
+
 ---
 
 ## 7. Worked examples
