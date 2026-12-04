@@ -90,7 +90,7 @@ var LoginVars = []string{"HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "
 // is answered when its command starts and again with Exit when it ends.
 type Reply struct {
 	ID      uint64        `json:"id"`
-	Refusal *core.Refusal `json:"refusal,omitempty"` // the failure; the CLI prints its line (§4.2)
+	Refusal *core.Refusal `json:"refusal,omitempty"` // the failure; the CLI prints its line (§4.2); lease-client/1's envelope, as Body is (§5.4): a rename is lease-client/2
 	Lease   string        `json:"lease,omitempty"`
 	Exports [][2]string   `json:"exports,omitempty"`
 	Warn    []string      `json:"warn,omitempty"`

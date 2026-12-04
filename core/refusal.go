@@ -46,7 +46,9 @@ func (c Class) Exit() int {
 
 // Refusal is a failure as an agent reads it: one line, `<class>: <cause>;
 // next: <command>` (§4.2). Lease, Step and Port are the facts a class's
-// default next command names; Next, when set, replaces that default.
+// default next command names; Next, when set, replaces that default. Its
+// JSON names are lease-client/1's refusal (design §5.4): a rename is
+// lease-client/2.
 type Refusal struct {
 	Class Class   `json:"class"`
 	Cause string  `json:"cause"`

@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -8,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/edoski/lease/core"
 )
 
 // A request with stdio attached arrives with its descriptors, and they are
@@ -74,5 +77,19 @@ func TestReadReturnsTheRealError(t *testing.T) {
 	b.Close()
 	if err := ca.Read(&r); err != io.EOF {
 		t.Errorf("the peer's close read %v", err)
+	}
+}
+
+// Every field a lease-client/1 client reads keeps its JSON name: a refusal
+// with each field set, and a success's body (design §5.4). The daemon's
+// TestTheClientEnvelopeIsLeaseClient1 pins the lines a real socket answers.
+func TestTheClientEnvelopeKeepsItsNames(t *testing.T) {
+	for rep, want := range map[*Reply]string{
+		{ID: 7, Refusal: &core.Refusal{Class: core.ClassStartFailed, Cause: "c", Next: "n", Lease: "dev-abcde", Step: "web", Port: 20001}}: `{"id":7,"refusal":{"class":"start-failed","cause":"c","next":"n","lease":"dev-abcde","step":"web","port":20001}}`,
+		{ID: 8, Body: json.RawMessage(`{"port":20001}`)}: `{"id":8,"body":{"port":20001}}`,
+	} {
+		if got, _ := json.Marshal(rep); string(got) != want {
+			t.Errorf("got  %s\nwant %s\nlease-client/1's envelope changed: a change to id, body, refusal or refusal's fields is lease-client/2, shipped with both sandboxes' clients in one wave (design §5.4, Versioning)", got, want)
+		}
 	}
 }
