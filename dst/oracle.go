@@ -30,7 +30,6 @@ type oracle struct {
 	lowFrom   core.Instant                 // when the current low began
 	lowBefore core.Instant                 // the time spent low before lowFrom
 	openLow   map[core.CallID]core.Instant // lowClock at each call's open
-	recovered map[core.CallID]bool         // calls a restart rebuilt: an exec among them re-attaches, never held (I13)
 	observed  core.Observed                // what the last restart read of the world
 }
 
@@ -52,7 +51,7 @@ func newOracle(s *Sim) *oracle {
 		batches: map[uint64]core.AskOwners{}, truth: map[uint64]map[core.OwnerURI]bool{}, flights: map[core.LeaseID]flight{},
 		got: map[uint64]map[core.OwnerURI]core.Answer{}, lastAsked: map[core.OwnerURI]uint64{},
 		rerunBy: map[core.LeaseID]requester{}, stuck: map[core.CallID]bool{}, drains: map[core.CallID]bool{},
-		openLow: map[core.CallID]core.Instant{}, recovered: map[core.CallID]bool{},
+		openLow: map[core.CallID]core.Instant{},
 	}
 }
 
@@ -63,11 +62,12 @@ type snap struct {
 	calls   map[core.CallID]bool
 	held    map[core.CallID]core.QuietHeld // each held quiet
 	waits   map[core.CallID]core.ReqID     // each call's open still waiting
+	parked  []core.CallID                  // execs waiting on memory to use their lease
 }
 
 func (o *oracle) snapshot() snap {
 	sn := snap{kinds: map[core.LeaseID]string{}, holders: map[core.LeaseID][]core.Holder{}, shed: map[core.LeaseID]uint64{}, calls: map[core.CallID]bool{},
-		held: map[core.CallID]core.QuietHeld{}, waits: maps.Clone(o.s.st.CallWaits)}
+		held: map[core.CallID]core.QuietHeld{}, waits: maps.Clone(o.s.st.CallWaits), parked: slices.Clone(o.s.st.Parked)}
 	for id, c := range o.s.st.Calls {
 		sn.calls[id] = true
 		if h, ok := c.Admission.(core.QuietHeld); ok {
@@ -763,8 +763,10 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 
 // floor checks I21: while a reading is below the floor, and until one
 // reaches the floor's resume level, no call from outside every running
-// call's tree is let in: no open answered, no quiet held, no new exec's
-// command started. An exec a restart rebuilt re-attaches as it was.
+// call's tree is let in: no open answered, no quiet held, no new exec let
+// use its lease. An exec let in before the hold may start its command
+// during it, as a run let in before it runs on; one a restart rebuilt
+// re-attaches as it was.
 func (o *oracle) floor(in core.Input, effs []core.Effect, before snap) {
 	s, st := o.s, o.s.st
 	now := st.Now()
@@ -797,13 +799,19 @@ func (o *oracle) floor(in core.Input, effs []core.Effect, before snap) {
 		waits = maps.Clone(waits)
 		waits[op.Call.ID] = op.Req // a new call; a re-attaching one was let in before, or waited
 	}
-	for _, e := range effs {
-		if x, ok := e.(core.StartExec); ok {
-			if c := st.Calls[x.Call]; c != nil && !o.inRunningTree(c) && !o.recovered[x.Call] {
-				s.violate("I21", "exec %s from outside any running tree started with memory below its floor (%s)", x.Call, core.GiB(st.Mem.Avail))
-				return
-			}
+	if op, ok := in.(core.Open); ok && op.Call.Exec != "" && !before.calls[op.Call.ID] {
+		if c := st.Calls[op.Call.ID]; c != nil && asked(st, c.ID) && !o.inRunningTree(c) && !slices.Contains(st.Parked, c.ID) {
+			s.violate("I21", "exec %s from outside any running tree opened with memory below its floor (%s) and was not held", c.ID, core.GiB(st.Mem.Avail))
+			return
 		}
+	}
+	for _, id := range before.parked {
+		if c := st.Calls[id]; c != nil && asked(st, id) && !slices.Contains(st.Parked, id) {
+			s.violate("I21", "exec %s let go to its lease with memory below its floor (%s)", id, core.GiB(st.Mem.Avail))
+			return
+		}
+	}
+	for _, e := range effs {
 		r, ok := e.(core.Reply)
 		if !ok || r.Refusal != nil {
 			continue
@@ -1152,9 +1160,6 @@ func (o *oracle) afterRecover() {
 	if o.low { // a restart forgets the floor's hold: the next reading decides by the floor alone (I21)
 		o.lowBefore += o.s.now - o.lowFrom
 		o.low = false
-	}
-	for id := range o.s.st.Calls {
-		o.recovered[id] = true
 	}
 	s := o.s
 	for id := range s.st.Calls {
