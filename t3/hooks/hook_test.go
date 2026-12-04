@@ -153,6 +153,8 @@ func TestKillGuard(t *testing.T) {
 		{"kill -9 -1", true},    // every process
 		{"cd x && sudo kill 600; echo done", true},
 		{"(kill 600)", true},
+		{"timeout 5 kill 600", true},
+		{"sudo -u root kill 600", true},
 		{"{ kill 600; }", true},
 		{"for p in 600; do kill $p; done", false},          // $p: nothing to resolve
 		{"cat > x <<'EOF'\nkill 600\nEOF\nkill 600", true}, // after the heredoc's body

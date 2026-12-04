@@ -153,8 +153,15 @@ func (g *guard) simple(c simple, leased bool, at int) {
 			i++
 			continue
 		}
-		if at == outer {
-			at = c.pos[i]
+		if redirect.MatchString(w) {
+			i++
+			if redirectOp.MatchString(w) {
+				i++ // its target
+			}
+			continue
+		}
+		if at == outer && !builtinRunner[base(w)] {
+			at = c.pos[i] // lease run execs a program: it goes after exec, command or eval
 		}
 		switch base(w) {
 		case "export", "declare", "typeset", "local", "readonly":
@@ -165,20 +172,25 @@ func (g *guard) simple(c simple, leased bool, at int) {
 			}
 			return
 		case "eval":
-			g.script(strings.Join(words[i+1:], " "), leased, at)
+			if at == outer && i+1 < len(words) {
+				at = c.pos[i+1]
+			}
+			g.script(strings.Join(words[i+1:], " "), leased, max(at, -1))
 			return
 		case "lease":
-			if i+1 < len(words) && words[i+1] == "run" {
+			// lease run admits what follows its --; lease exec runs it in a
+			// lease's unit, unadmitted, so that is read as unleased.
+			if i+1 < len(words) && (words[i+1] == "run" || words[i+1] == "exec") {
 				if j := slices.Index(words[i+2:], "--"); j >= 0 {
-					leased = true
+					leased = leased || words[i+1] == "run"
 					i += j + 3
 					continue
 				}
 			}
 			return
 		case "sh", "bash", "zsh", "dash":
-			if s, ok := shellScript(words[i+1:]); ok {
-				g.script(s, leased, at)
+			for _, s := range shellScripts(c, words[i+1:]) {
+				g.script(s, leased, max(at, -1))
 			}
 			return
 		case "command":
@@ -256,84 +268,44 @@ func wordMatch(glob, w string) bool {
 	return ok
 }
 
-var assignRe = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\+?=`)
+var builtinRunner = map[string]bool{"exec": true, "command": true, "eval": true}
 
-func assignment(w string) (string, bool) {
-	m := assignRe.FindStringSubmatch(w)
-	if m == nil {
-		return "", false
-	}
-	return m[1], true
-}
-
-// wrapper: words[0] runs the command after its own options and operands.
-// It returns how many words the wrapper takes, and reports each variable an
-// env wrapper sets.
-func wrapper(words []string, set func(string)) (int, bool) {
-	valued := map[string]map[string]bool{
-		"env":        {"-u": true, "-C": true, "-P": true, "-S": true, "--unset": true, "--chdir": true},
-		"timeout":    {"-s": true, "-k": true, "--signal": true, "--kill-after": true},
-		"gtimeout":   {"-s": true, "-k": true, "--signal": true, "--kill-after": true},
-		"nice":       {"-n": true, "--adjustment": true},
-		"nohup":      {},
-		"time":       {},
-		"command":    {},
-		"exec":       {"-a": true},
-		"sudo":       {"-u": true, "-g": true, "-C": true, "-h": true, "-p": true, "-U": true},
-		"caffeinate": {"-w": true, "-t": true},
-		"stdbuf":     {"-i": true, "-o": true, "-e": true},
-		"xargs":      {"-I": true, "-n": true, "-L": true, "-P": true, "-s": true, "-d": true, "-E": true, "-J": true, "-R": true},
-	}
-	name := base(words[0])
-	opts, ok := valued[name]
-	if !ok {
-		return 0, false
-	}
-	i := 1
-	for i < len(words) {
-		w := words[i]
-		if w == "--" {
-			i++
-			break
-		}
-		if n, isSet := assignment(w); isSet && name == "env" {
-			set(n)
-			i++
-			continue
-		}
-		if !strings.HasPrefix(w, "-") || w == "-" {
-			break
-		}
-		flag, _, inline := strings.Cut(w, "=")
-		i++
-		if opts[flag] && !inline {
-			i++
-		}
-	}
-	if name == "timeout" || name == "gtimeout" {
-		i++ // the duration
-	}
-	return min(i, len(words)), true
-}
-
-// shellScript finds the script of `sh -c SCRIPT`, `bash -lc SCRIPT` or
-// `bash -o pipefail -c SCRIPT`.
-func shellScript(args []string) (string, bool) {
-	c := false
+// shellScripts finds what a shell runs: the script of `sh -c SCRIPT`,
+// `bash -lc SCRIPT` or `bash --login -o pipefail -c -- SCRIPT`, or, with no
+// script file, what it reads on stdin from a heredoc or a here-string.
+func shellScripts(c simple, args []string) []string {
+	dashC := false
+	var stdin []string
 	for i := 0; i < len(args); i++ {
 		w := args[i]
 		switch {
 		case w == "-o" || w == "+o" || w == "-O" || w == "+O":
 			i++
-		case strings.HasPrefix(w, "-") && !strings.HasPrefix(w, "--"):
-			c = c || strings.Contains(w, "c")
-		case c:
-			return w, true
+		case w == "<<<" && i+1 < len(args):
+			stdin = append(stdin, args[i+1])
+			i++
+		case strings.HasPrefix(w, "<<<"):
+			stdin = append(stdin, w[3:])
+		case redirect.MatchString(w):
+			if redirectOp.MatchString(w) {
+				i++
+			}
+		case strings.HasPrefix(w, "--"):
+		case strings.HasPrefix(w, "-") || strings.HasPrefix(w, "+"):
+			dashC = dashC || (w[0] == '-' && strings.Contains(w, "c"))
+		case dashC:
+			return []string{w}
 		default:
-			return "", false
+			return nil // a script file
 		}
 	}
-	return "", false
+	if dashC {
+		return nil
+	}
+	if c.stdin != "" {
+		stdin = append(stdin, c.stdin)
+	}
+	return stdin
 }
 
 type lightMark int
@@ -395,8 +367,6 @@ func fix(src string, found []finding) string {
 	}
 	return "run `" + b.String() + "`" + quiet
 }
-
-var redirect = regexp.MustCompile(`^([0-9]*[<>]|&>)`)
 
 // excerpt is a command's words up to its first redirect, at most 120 bytes.
 func excerpt(words []string) string {

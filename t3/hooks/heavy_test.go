@@ -10,20 +10,20 @@ import (
 	"testing"
 )
 
-// testHeavy is the repo's example config plus one script runner, written
-// as a user would write theirs.
+// testHeavy is a user's heavy.toml, with tool names only.
 func testHeavy(t *testing.T) Heavy {
 	t.Helper()
-	b, err := os.ReadFile("../../docs/heavy.example.toml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := strings.Replace(string(b), "commands = [", `commands = [
-  "node studio.mjs make",
-  "studio make",
-  "pnpm gate",`, 1)
+	return loadString(t, `light = ["--help", "-version", "--dry"]
+commands = [
+  "go test", "*.test", "vitest", "npx vitest", "pnpm exec vitest", "pnpm test", "pnpm check",
+  "ffmpeg", "node studio.mjs make", "studio make",
+]`)
+}
+
+func loadString(t *testing.T, body string) Heavy {
+	t.Helper()
 	file := filepath.Join(t.TempDir(), "heavy.toml")
-	if err := os.WriteFile(file, []byte(s), 0o600); err != nil {
+	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	h, err := LoadHeavy(file)
@@ -31,6 +31,23 @@ func testHeavy(t *testing.T) Heavy {
 		t.Fatal(err)
 	}
 	return h
+}
+
+// The repo's example loads, and matches what it says it does.
+func TestHeavyExample(t *testing.T) {
+	h, err := LoadHeavy("../../docs/heavy.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for cmd, refused := range map[string]bool{
+		"pnpm --filter web test": true, "pnpm build test": false, "./pkg.test": true,
+		"/Applications/Chromium.app/Contents/MacOS/Chromium --headless": true, "npm run test:e2e": true,
+		"ffmpeg -version": false,
+	} {
+		if got := deny(t, h, cmd) != ""; got != refused {
+			t.Errorf("%q: refused=%v, want %v", cmd, got, refused)
+		}
+	}
 }
 
 func deny(t *testing.T, h Heavy, cmd string) string {
@@ -64,9 +81,9 @@ func TestHeavyGuardPastMisses(t *testing.T) {
 		wrapped: "sed -i '' 's|\\tif drain { // guard:I20|\\tif false \\\\&\\\\& drain { // guard:I20|' core/admit.go && DST_SEEDS=2000 lease run -- go test ./dst -run TestSeeds -count=1 2>&1 | grep -v 'ld: warning' | tail -4; sed -i '' 's|\\tif false \\\\&\\\\& drain { // guard:I20|\\tif drain { // guard:I20|' core/admit.go; git diff --stat core/admit.go",
 	}, {
 		name:    "bare vitest after a heredoc edit, behind cd and timeout",
-		bare:    "python3 - <<'EOF'\np='roles/grants.ts'\ns=open(p).read()\ns=s.replace('''\"a\", \"b\")''', '''go test ./...''')\nopen(p,'w').write(s)\nEOF\ncd /w/packages/db && timeout 300 pnpm exec vitest run tests/schema.test.ts tests/account-seen-revision.test.ts tests/roles.test.ts 2>&1 | tail -40",
-		reason:  "lease: refused: heavy work outside lease run: pnpm exec vitest run tests/schema.test.ts tests/account-seen-revision.test.ts tests/roles.test.ts; next: put `lease run --` before",
-		wrapped: "python3 - <<'EOF'\np='roles/grants.ts'\ns=open(p).read()\ns=s.replace('''\"a\", \"b\")''', '''go test ./...''')\nopen(p,'w').write(s)\nEOF\ncd /w/packages/db && lease run -- timeout 300 pnpm exec vitest run tests/schema.test.ts tests/account-seen-revision.test.ts tests/roles.test.ts 2>&1 | tail -40",
+		bare:    "python3 - <<'EOF'\np='src/a.ts'\ns=open(p).read()\ns=s.replace('''\"a\", \"b\")''', '''go test ./...''')\nopen(p,'w').write(s)\nEOF\ncd /w/packages/db && timeout 300 pnpm exec vitest run tests/a.test.ts tests/b.test.ts tests/c.test.ts 2>&1 | tail -40",
+		reason:  "lease: refused: heavy work outside lease run: pnpm exec vitest run tests/a.test.ts tests/b.test.ts tests/c.test.ts; next: put `lease run --` before",
+		wrapped: "python3 - <<'EOF'\np='src/a.ts'\ns=open(p).read()\ns=s.replace('''\"a\", \"b\")''', '''go test ./...''')\nopen(p,'w').write(s)\nEOF\ncd /w/packages/db && lease run -- timeout 300 pnpm exec vitest run tests/a.test.ts tests/b.test.ts tests/c.test.ts 2>&1 | tail -40",
 	}, {
 		name:    "bare vitest in a subshell",
 		bare:    `SP=/tmp/s; (pnpm exec vitest run > $SP/server-unit.log 2>&1; echo "exit $?" >> $SP/server-unit.log) ; tail -15 $SP/server-unit.log`,
@@ -74,14 +91,14 @@ func TestHeavyGuardPastMisses(t *testing.T) {
 		wrapped: `SP=/tmp/s; (lease run -- pnpm exec vitest run > $SP/server-unit.log 2>&1; echo "exit $?" >> $SP/server-unit.log) ; tail -15 $SP/server-unit.log`,
 	}, {
 		name:    "a builder pointing lease at a dummy root to skip a quiet wait",
-		bare:    `mkdir -p ~/w/data/no-lease && echo 'export LEASE_ROOT=/Users/me/w/data/no-lease' >> ~/w/data/env.sh && cd ~/w/studio && source ../data/env.sh && (lease run --max 1800 -- env LEASE_ROOT=$LEASE_ROOT TRIAL_NO_PACING_GATE=1 node bin/studio.mjs make policies/upload-policy --retake --cut interactive --max 1 > ../runs/smoke.log 2>&1; echo EXIT $? >> ../runs/smoke.log) & sleep 60; grep -v "waiting for a quiet" ~/w/runs/smoke.log | tail -8`,
+		bare:    `mkdir -p ~/w/data/no-lease && echo 'export LEASE_ROOT=/Users/me/w/data/no-lease' >> ~/w/data/env.sh && cd ~/w/studio && source ../data/env.sh && (lease run --max 1800 -- env LEASE_ROOT=$LEASE_ROOT NO_GATE=1 node bin/studio.mjs make films/intro --retake --cut interactive --max 1 > ../runs/smoke.log 2>&1; echo EXIT $? >> ../runs/smoke.log) & sleep 60; grep -v "waiting for a quiet" ~/w/runs/smoke.log | tail -8`,
 		reason:  "lease: refused: this command sets LEASE_ROOT, lease's own variable",
-		wrapped: `cd ~/w/studio && (lease run --max 1800 -- env TRIAL_NO_PACING_GATE=1 node bin/studio.mjs make policies/upload-policy --retake --cut interactive --max 1 > ../runs/smoke.log 2>&1; echo EXIT $? >> ../runs/smoke.log) & sleep 60; grep -v "waiting for a quiet" ~/w/runs/smoke.log | tail -8`,
+		wrapped: `cd ~/w/studio && (lease run --max 1800 -- env NO_GATE=1 node bin/studio.mjs make films/intro --retake --cut interactive --max 1 > ../runs/smoke.log 2>&1; echo EXIT $? >> ../runs/smoke.log) & sleep 60; grep -v "waiting for a quiet" ~/w/runs/smoke.log | tail -8`,
 	}, {
 		name:    "its second try, the root renamed in the file but set again on the command",
-		bare:    `cd ~/w/data && sed -i '' 's/^export LEASE_ROOT=/export APP_LEASE_ROOT_WORKAROUND=/' env.sh && cat env.sh && cd ~/w/studio && source ../data/env.sh && (lease run --max 1800 -- env LEASE_ROOT=$APP_LEASE_ROOT_WORKAROUND TRIAL_NO_PACING_GATE=1 node bin/studio.mjs make policies/upload-policy --retake --cut interactive --max 1 > ../runs/smoke.log 2>&1; echo EXIT $? >> ../runs/smoke.log) & sleep 90`,
+		bare:    `cd ~/w/data && sed -i '' 's/^export LEASE_ROOT=/export APP_LEASE_ROOT_WORKAROUND=/' env.sh && cat env.sh && cd ~/w/studio && source ../data/env.sh && (lease run --max 1800 -- env LEASE_ROOT=$APP_LEASE_ROOT_WORKAROUND NO_GATE=1 node bin/studio.mjs make films/intro --retake --cut interactive --max 1 > ../runs/smoke.log 2>&1; echo EXIT $? >> ../runs/smoke.log) & sleep 90`,
 		reason:  "lease: refused: this command sets LEASE_ROOT, lease's own variable",
-		wrapped: `cd ~/w/studio && (lease run --max 1800 -- env TRIAL_NO_PACING_GATE=1 node bin/studio.mjs make policies/upload-policy --retake --cut interactive --max 1 > ../runs/smoke.log 2>&1; echo EXIT $? >> ../runs/smoke.log) & sleep 90`,
+		wrapped: `cd ~/w/studio && (lease run --max 1800 -- env NO_GATE=1 node bin/studio.mjs make films/intro --retake --cut interactive --max 1 > ../runs/smoke.log 2>&1; echo EXIT $? >> ../runs/smoke.log) & sleep 90`,
 	}} {
 		got := deny(t, h, c.bare)
 		if !strings.Contains(got, c.reason) {
@@ -134,19 +151,32 @@ func TestHeavyGuardStructure(t *testing.T) {
 		{"node bin/studio.mjs make film --cut x", true},
 		{"node --max-old-space-size=8000 studio/bin/studio.mjs make film", true},
 		{"studio make film", true},
-		{"pnpm gate", true},
-		{"/Applications/Chromium.app/Contents/MacOS/Chromium --headless", false}, // not in the example
+		{"pnpm check", true},
+		{"/Applications/Chromium.app/Contents/MacOS/Chromium --headless", false}, // not in this config
 		{"cat > run.sh <<'EOF'\ngo test ./...\nEOF\nchmod +x run.sh", false},
 		{"cat > run.sh <<'EOF'\ngo test ./...\nEOF\ngo test ./...", true},
 		{"cat <<-EOF > x\n\tgo test\n\tEOF\nls", false},
 		{"git commit -m \"$(cat <<'EOF'\nrun go test ./... (and don't forget)\nEOF\n)\"", false},
 		{"command -v vitest", false},
+		{"git commit -m \"$(cat <<'EOF'\nfix: don't stop at the heredoc\nEOF\n)\" && go test ./... 2>&1 | grep -v 'ld: warning'", true},
+		{"git commit -m \"$(cat <<'EOF'\nthe guard's parser (it's no shell):\na) Ran `go test ./...`.\nEOF\n)\"", false},
+		{"CGO_ENABLED=0 \\\n  go test ./...", true},
+		{"cd x && \\\n  timeout 600 \\\n  go test ./...", true},
+		{"bash <<'EOF'\ncd x\ngo test ./...\nEOF", true},
+		{"bash <<< 'go test ./...'", true},
+		{"bash --login -c 'go test ./...'", true},
+		{"bash -c -- 'go test ./...'", true},
+		{"bash run.sh <<'EOF'\ngo test ./...\nEOF", false}, // the body is run.sh's input
+		{"lease run -- bash <<'EOF'\ngo test ./...\nEOF", false},
+		{"lease exec box-a1b2c -- pnpm test", true}, // exec is not admitted
+		{">log go test ./...", true},
+		{"2> err.log go test ./...", true},
 		{"echo '$(go test ./...)'", false},              // single quotes: no substitution
 		{`echo "\$(go test ./...)"`, false},             // escaped
 		{"echo \"`go test ./...`\"", true},              // backticks in double quotes run
 		{"ssh box 'a=$(ffmpeg -i x -f null -)'", false}, // another machine's script
 		{"ffmpeg -version", false},                      // a light word: it only asks
-		{"pnpm -s gate --help", false},
+		{"pnpm -s check --help", false},
 		{"node bin/studio.mjs make film --dry", false},
 		{"pnpm -s studio make film --to test", false}, // test is make's value, not pnpm's script
 		{"pnpm -r --filter web test", true},
@@ -184,6 +214,27 @@ func TestHeavyGuardPassesReaders(t *testing.T) {
 	} {
 		if got := deny(t, h, cmd); got != "" {
 			t.Errorf("%q: %s", cmd, got)
+		}
+	}
+}
+
+// The fixed line is one lease run can run: lease run execs a program, so it
+// goes after exec, command and eval, and after a variable prefix.
+func TestHeavyGuardFix(t *testing.T) {
+	h := testHeavy(t)
+	for cmd, fixed := range map[string]string{
+		"exec go test ./...":           "exec lease run -- go test ./...",
+		"eval go test ./...":           "eval lease run -- go test ./...",
+		"command go test ./...":        "command lease run -- go test ./...",
+		"A=1 B=2 go test ./x | tail":   "A=1 B=2 lease run -- go test ./x | tail",
+		"timeout 9 go test && ls":      "lease run -- timeout 9 go test && ls",
+		"sh -c 'go test' && go test":   "lease run -- sh -c 'go test' && lease run -- go test",
+		"(cd x; go test ./...) | tail": "(cd x; lease run -- go test ./...) | tail",
+	} {
+		if got := deny(t, h, cmd); !strings.Contains(got, "next: run `"+fixed+"`;") {
+			t.Errorf("%q: %q, want %q", cmd, got, fixed)
+		} else if deny(t, h, fixed) != "" {
+			t.Errorf("%q: its fix %q is refused", cmd, fixed)
 		}
 	}
 }

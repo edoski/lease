@@ -1,6 +1,9 @@
 package hooks
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // A simple command of a Bash command line: its words, unquoted, where each
 // word starts, and its span in the original text. Pipe: its output feeds the
@@ -9,6 +12,7 @@ type simple struct {
 	words      []string
 	pos        []int
 	subs       []string // the scripts of its substitutions the shell runs
+	stdin      string   // its heredocs' bodies
 	start, end int
 	pipe       bool
 }
@@ -38,6 +42,7 @@ func parseShell(s string) ([]simple, []comment) {
 	inWord := false
 	wordAt := 0
 	var heredocs []heredoc // bodies that start after the next newline
+	var owners []int       // the index in out of each heredoc's command
 	cur.start = -1
 	flushWord := func() {
 		if inWord {
@@ -87,10 +92,14 @@ func parseShell(s string) ([]simple, []comment) {
 			i--
 		case c == '\n':
 			flushCmd(i, false)
-			for _, h := range heredocs {
-				i = h.skip(s, i+1) - 1
+			for k, h := range heredocs {
+				next := h.skip(s, i+1)
+				if o := owners[k]; o < len(out) {
+					out[o].stdin += s[min(i+1, next):next]
+				}
+				i = next - 1
 			}
-			heredocs = nil
+			heredocs, owners = nil, nil
 		case c == ';' || ((c == '(' || c == ')') && !inWord) || (c == ')' && inWord):
 			flushCmd(i, false)
 		case c == '&' || c == '|':
@@ -141,6 +150,8 @@ func parseShell(s string) ([]simple, []comment) {
 				word.WriteByte(s[j])
 			}
 			i = j
+		case c == '\\' && i+1 < len(s) && s[i+1] == '\n':
+			i++ // a line continuation: nothing
 		case c == '\\' && i+1 < len(s):
 			mark(i)
 			word.WriteByte(s[i+1])
@@ -169,7 +180,7 @@ func parseShell(s string) ([]simple, []comment) {
 			// line, is data, not commands.
 			flushWord()
 			h, next := readHeredoc(s, i+2)
-			heredocs = append(heredocs, h)
+			heredocs, owners = append(heredocs, h), append(owners, len(out))
 			i = next - 1
 		default:
 			mark(i)
@@ -241,10 +252,26 @@ func (h heredoc) skip(s string, i int) int {
 }
 
 // closeParen returns the index just past the parenthesis matching s[open].
+// A heredoc's body inside is data: its quotes and parentheses count for
+// nothing.
 func closeParen(s string, open int) int {
 	depth := 0
+	var heredocs []heredoc
 	for i := open; i < len(s); i++ {
 		switch s[i] {
+		case '<':
+			if strings.HasPrefix(s[i:], "<<<") {
+				i += 2
+			} else if strings.HasPrefix(s[i:], "<<") {
+				h, next := readHeredoc(s, i+2)
+				heredocs = append(heredocs, h)
+				i = next - 1
+			}
+		case '\n':
+			for _, h := range heredocs {
+				i = h.skip(s, i+1) - 1
+			}
+			heredocs = nil
 		case '\\':
 			i++
 		case '\'':
@@ -290,24 +317,93 @@ func pipelines(cmds []simple) [][]simple {
 var keywords = map[string]bool{"!": true, "{": true, "}": true, "if": true, "then": true, "elif": true, "else": true, "do": true, "while": true, "until": true}
 
 // argv drops leading assignments, keywords and wrappers that run their
-// arguments.
+// arguments, all but xargs: the kill guard reads its input.
 func argv(words []string) []string {
 	for len(words) > 0 {
 		w := words[0]
-		switch {
-		case strings.Contains(w, "=") && !strings.HasPrefix(w, "="), keywords[w]:
+		if strings.Contains(w, "=") && !strings.HasPrefix(w, "=") || keywords[w] {
 			words = words[1:]
-		case w == "sudo" || w == "command" || w == "exec" || w == "nohup" || w == "time" || w == "env":
-			words = words[1:]
-			for len(words) > 0 && strings.HasPrefix(words[0], "-") {
-				words = words[1:]
-			}
-		default:
+			continue
+		}
+		n, ok := wrapper(words, func(string) {})
+		if !ok || base(w) == "xargs" {
 			return words
 		}
+		words = words[n:]
 	}
 	return nil
 }
+
+// wrappers run the command after their own options; each maps to its
+// options that take a value.
+var wrappers = map[string]map[string]bool{
+	"env":        {"-u": true, "-C": true, "-P": true, "-S": true, "--unset": true, "--chdir": true},
+	"timeout":    {"-s": true, "-k": true, "--signal": true, "--kill-after": true},
+	"gtimeout":   {"-s": true, "-k": true, "--signal": true, "--kill-after": true},
+	"nice":       {"-n": true, "--adjustment": true},
+	"nohup":      {},
+	"time":       {},
+	"command":    {},
+	"exec":       {"-a": true},
+	"sudo":       {"-u": true, "-g": true, "-C": true, "-h": true, "-p": true, "-U": true},
+	"caffeinate": {"-w": true, "-t": true},
+	"stdbuf":     {"-i": true, "-o": true, "-e": true},
+	"xargs":      {"-I": true, "-n": true, "-L": true, "-P": true, "-s": true, "-d": true, "-E": true, "-J": true, "-R": true},
+}
+
+// wrapper: words[0] runs the command after its own options and operands.
+// It returns how many words the wrapper takes, and reports each variable an
+// env wrapper sets.
+func wrapper(words []string, set func(string)) (int, bool) {
+	name := base(words[0])
+	opts, ok := wrappers[name]
+	if !ok {
+		return 0, false
+	}
+	i := 1
+	for i < len(words) {
+		w := words[i]
+		if w == "--" {
+			i++
+			break
+		}
+		if n, isSet := assignment(w); isSet && name == "env" {
+			set(n)
+			i++
+			continue
+		}
+		if !strings.HasPrefix(w, "-") || w == "-" {
+			break
+		}
+		flag, _, inline := strings.Cut(w, "=")
+		i++
+		if opts[flag] && !inline {
+			i++
+		}
+	}
+	if name == "timeout" || name == "gtimeout" {
+		i++ // the duration
+	}
+	return min(i, len(words)), true
+}
+
+var assignRe = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\+?=`)
+
+// assignment: w sets a variable, and its name.
+func assignment(w string) (string, bool) {
+	m := assignRe.FindStringSubmatch(w)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+// redirect: a word that opens with a redirect; redirectOp: one whose target
+// is the next word.
+var (
+	redirect   = regexp.MustCompile(`^([0-9]*[<>]|&>)`)
+	redirectOp = regexp.MustCompile(`^([0-9]*(<|>|>>|<>|>&|<&)|&>|&>>)$`)
+)
 
 func base(w string) string {
 	if i := strings.LastIndexByte(w, '/'); i >= 0 {
