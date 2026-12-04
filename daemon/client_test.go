@@ -1,13 +1,18 @@
 package daemon
 
 import (
+	"bufio"
 	"encoding/json"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
 )
 
@@ -197,4 +202,67 @@ func TestTheCLIsPrintedRepliesKeepTheirBytes(t *testing.T) {
 	check("owns", out, `^4242 dev-[a-z2-7]{5} test:o1\n1 dev-[a-z2-7]{5} test:o1\n$`)
 	_, errs := h.output("run", "dev", "--", "true")
 	check("run", errs, `^lease: exit=0 \d+\.\ds load=1\.0→1\.0/8\n$`)
+}
+
+// lease-client/1's envelope is what eve's and gtm's clients read off the
+// socket (design §5.4): a request {id, op: "api", method, body}, a success
+// {id, body} and a refusal {id, refusal: {class, cause, next?, lease?,
+// step?, port?}} with no body; lease and ports beside them are the CLI's.
+// #14 replaced the reply's code and line with refusal, and both sandboxes
+// read every refusal as a success. The whole lines are pinned, so any
+// change to them is decided against the versioning rule: a change to the
+// client's fields is lease-client/2, shipped with both sandboxes' change.
+func TestTheClientEnvelopeIsLeaseClient1(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	h := newLines(t, buildCLI(t), lineCase{name: t.Name(), toml: devToml})
+	defer h.stop()
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: config.Socket(core.AbsPath(h.root)), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rd := bufio.NewReader(conn)
+	call := func(line string) string {
+		t.Helper()
+		if _, err := conn.Write([]byte(line + "\n")); err != nil {
+			t.Fatal(err)
+		}
+		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		got, err := rd.ReadString('\n')
+		if err != nil {
+			t.Fatalf("%s: %v", line, err)
+		}
+		return strings.TrimSuffix(got, "\n")
+	}
+	check := func(req, got, want string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("%s\n got %s\nwant %s\nlease-client/1's envelope changed: decide it against design §5.4, Versioning: a change to id, body, refusal or refusal's fields is lease-client/2, shipped with eve's and gtm's clients in one wave; only lease and ports are the CLI's", req, got, want)
+		}
+	}
+
+	req := `{"id":1,"op":"api","method":"hello","body":{"protocol":"lease-client/1"}}`
+	check(req, call(req), `{"id":1,"refusal":{"class":"refused","cause":"not a member"}}`)
+
+	run("get", "dev")(h)
+	memberOf("dev")(h)
+	id := string(h.lease("dev"))
+	req = `{"id":2,"op":"api","method":"port","body":{"name":"web"}}`
+	check(req, call(req), `{"id":2,"refusal":{"class":"refused","cause":"web is a step of `+id+`","lease":"`+id+`"},"lease":"`+id+`"}`)
+	req = `{"id":3,"op":"api","method":"spawn","body":{"name":"svc","argv":["sleep","9"]}}`
+	check(req, call(req), `{"id":3,"refusal":{"class":"refused","cause":"argv[0] \"sleep\" is not absolute","lease":"`+id+`"},"lease":"`+id+`"}`)
+	req = `{"id":4,"op":"api","method":"port","body":{"name":"api"}}`
+	got := call(req)
+	var port struct {
+		Body struct {
+			Port uint16 `json:"port"`
+		} `json:"body"`
+	}
+	json.Unmarshal([]byte(got), &port)
+	check(req, got, fmt.Sprintf(`{"id":4,"lease":"%s","ports":[%d],"body":{"port":%[2]d}}`, id, port.Body.Port))
+	if port.Body.Port == 0 {
+		t.Errorf("%s: no port in %s", req, got)
+	}
 }
