@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -165,6 +166,34 @@ func TestPlainCallsNeverWaitOnCPU(t *testing.T) {
 	for _, k := range calls {
 		k.end()
 	}
+}
+
+// ls --all never shows a reading that is no longer current: once a tick
+// reads nothing, the last interval's reading is dropped, while the call
+// that keeps the sampler on still runs, and the first reading after the
+// gap is one interval of the machine as it is now (§4.4).
+func TestLsDropsAReadingNoLongerCurrent(t *testing.T) {
+	fastSampler(t)
+	r := newRig(t)
+	r.p.SetIdle(0)
+	k := r.call(wire.Request{Work: "build"})
+	k.reply(5*time.Second, "the run")
+	k.run()
+	r.sampledUntil("a busy reading", func(s *sampler) bool { return s.last.Busy > 7000 })
+	r.p.SetIdle(8000) // the burst is over
+	r.p.FailCPU(errors.New("unreadable"))
+	r.sampledUntil("a failed tick", func(*sampler) bool { return strings.Contains(r.log.String(), "sample: unreadable") })
+	ls := r.ok(r.do(wire.Request{Op: wire.OpLs, All: true}), "ls --all").Text
+	if strings.Contains(ls, "cpu: ") {
+		t.Fatalf("ls --all shows a reading from before a tick that read nothing:\n%s", ls)
+	}
+	r.p.FailCPU(nil)
+	r.sampledUntil("a reading after reads resume", func(s *sampler) bool { return s.last.Cores > 0 })
+	ls = r.ok(r.do(wire.Request{Op: wire.OpLs, All: true}), "ls --all").Text
+	if !strings.Contains(ls, "cpu: 0.0/8 cores busy") {
+		t.Fatalf("ls --all after reads resume, want one interval of the idle machine, none of the gap:\n%s", ls)
+	}
+	k.end()
 }
 
 // Every run's use, the 90th percentile of each interval's, is recorded at
