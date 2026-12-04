@@ -72,8 +72,8 @@ func TestSeeds(t *testing.T) {
 		t.Fatalf("%v\nrerun: DST_SEED=%d go test ./dst -run TestSeeds", first, failed.Load())
 	}
 	t.Logf("%d seeds green from %d", n, from)
-	t.Logf("exercised: %d daemon crashes (%d inside the executor: mid-write, before an fsync or an effect), %d machine crashes, %d torn bytes dropped at replay, %d leases rebuilt from plan.json, %d calls rebuilt from marks, %d fsyncs, %d failed kills, %d object stops the engine refused, %d urgent quiet holds, %d light runs let in beside a hold, %d holds lapsed",
-		stats.Crashes, stats.CrashPoints, stats.MachineCrashes, stats.TornBytes, stats.Rebuilt, stats.CallsFromMarks, stats.Fsyncs, stats.KillsFailed, stats.EngineFailed, stats.UrgentHolds, stats.Disturbed, stats.Lapses)
+	t.Logf("exercised: %d daemon crashes (%d inside the executor: mid-write, before an fsync or an effect), %d machine crashes, %d torn bytes dropped at replay, %d leases rebuilt from plan.json, %d calls rebuilt from marks, %d fsyncs, %d failed kills, %d object stops the engine refused, %d urgent quiet holds, %d light runs let in beside a hold, %d holds lapsed, %d drains, %d drained holds, %d heads refused undrained",
+		stats.Crashes, stats.CrashPoints, stats.MachineCrashes, stats.TornBytes, stats.Rebuilt, stats.CallsFromMarks, stats.Fsyncs, stats.KillsFailed, stats.EngineFailed, stats.UrgentHolds, stats.Disturbed, stats.Lapses, stats.Drains, stats.DrainedHolds, stats.Undrained)
 	if n < 1000 {
 		return
 	}
@@ -90,6 +90,7 @@ func TestSeeds(t *testing.T) {
 		"leases rebuilt from plan.json": stats.Rebuilt, "fsyncs": stats.Fsyncs, "failed kills": stats.KillsFailed,
 		"object stops the engine refused": stats.EngineFailed,
 		"urgent quiet holds":              stats.UrgentHolds, "light runs let in beside a hold": stats.Disturbed, "holds lapsed": stats.Lapses,
+		"drains": stats.Drains, "drained holds": stats.DrainedHolds, "heads refused undrained": stats.Undrained,
 	} {
 		if got == 0 {
 			t.Errorf("%d seeds exercised no %s", n, name)

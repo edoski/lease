@@ -215,17 +215,43 @@ func TestUrgentGoesAheadAndPreemptsNothing(t *testing.T) {
 
 func TestQuietWaitingLine(t *testing.T) {
 	a := newAdmission(t)
+	a.at(1000)
 	a.open("1@1", "", Light{})
 	a.open("2@1", "", QuietWaiting{Urgent: "prod down"})
-	var line string
-	for _, e := range drive(t, a.s, Expired{Req: 2}) {
-		if r, ok := e.(Reply); ok && r.Refusal != nil {
-			line = r.Refusal.Line()
+	line := func(req ReqID) string { // the line at --max; the call waits on after it, as if its CLI reran
+		t.Helper()
+		defer func() { a.s.CallWaits[a.reqs[req]] = req }()
+		for _, e := range drive(t, a.s, Expired{Req: req, Now: a.now}) {
+			if r, ok := e.(Reply); ok && r.Refusal != nil {
+				return r.Refusal.Line()
+			}
+		}
+		t.Fatalf("request %d got no line", req)
+		return ""
+	}
+	for _, c := range []struct {
+		at   Seconds
+		req  ReqID
+		open bool
+		want string
+	}{
+		{1000, 2, false, "lease: waiting: quiet: urgent, 0 ahead, 1 running outside it; drains in 30m0s; next: rerun with run_in_background and --max 3600"},
+		{1000 + QuietDrainAfter + 60, 2, false, "lease: waiting: quiet: urgent, 0 ahead, 1 running outside it; draining for 1m0s, refused in 29m0s if they still run; next: rerun with run_in_background and --max 3600"},
+		{1000 + QuietDrainAfter + 120, 3, true, "lease: waiting: draining for quiet: 1 running, 2@1 waiting 32m0s; next: lease why 2@1, or rerun with run_in_background and --max 3600"},
+	} {
+		a.at(c.at)
+		if c.open {
+			a.open(CallID(fmt.Sprintf("%d@1", c.req)), "", Light{})
+		}
+		if got := line(c.req); got != c.want {
+			t.Errorf("got  %s\nwant %s", got, c.want)
 		}
 	}
-	want := "lease: waiting: quiet: urgent, 0 ahead, 1 running outside it; next: rerun with run_in_background and --max 3600"
-	if line != want {
-		t.Fatalf("got  %s\nwant %s", line, want)
+	a.end("1@1") // 2@1 is held, drained
+	a.at(1000 + QuietDrainAfter + 180)
+	a.open("4@1", "", Light{})
+	if got, want := line(4), "lease: waiting: quiet: 2@1 holds the drained machine for 1m0s, at most 29m0s more; next: lease why 2@1, or rerun with run_in_background and --max 3600"; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
 	}
 	if ClassWaiting.Exit() != 3 {
 		t.Fatal("waiting does not exit 3")

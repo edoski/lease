@@ -110,6 +110,12 @@ func TestV1FixtureConverts(t *testing.T) {
 	}
 	r4.Lease.State = core.SheddingAdded{Resume: true}
 	want[2*4] = r4
+	for i, e := range want {
+		if jc, ok := e.(core.JournalCall); ok {
+			jc.Call.Admission = withoutLaterFields(jc.Call.Admission)
+			want[i] = jc
+		}
+	}
 
 	recs, err := journal.Records(data)
 	if err != nil {
@@ -143,6 +149,25 @@ func TestV1FixtureConverts(t *testing.T) {
 	if !reflect.DeepEqual(leases, wantLeases) {
 		t.Fatal("Open's leases are not the converted fixture's")
 	}
+}
+
+// withoutLaterFields clears what lease-journal/2 added after v1, with
+// omitempty, so v1 records never carry it: a hold's Drained (I20).
+func withoutLaterFields(a core.Admission) core.Admission {
+	switch a := a.(type) {
+	case core.QuietHeld:
+		a.Drained = false
+		return a
+	case core.Light:
+		if a.Lapsed != nil {
+			h := *a.Lapsed
+			h.Drained = false
+			a.Lapsed = &h
+		}
+		return a
+	case core.QuietWaiting:
+	}
+	return a
 }
 
 // Each sentinel of v1 reads as its v2 variant, from a v1 journal and from a

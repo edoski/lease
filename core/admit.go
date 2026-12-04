@@ -7,9 +7,12 @@ import (
 )
 
 // Admission (§4.4). Light work runs at once, and waits on quiet work at
-// most LightWaitMax (I17). A quiet call is held once no work from outside
-// its tree runs, and for at most QuietHoldMax (I18). Quiet calls queue
-// urgent first, then in arrival order, and nothing held is preempted (I19).
+// most LightWaitMax outside a drain (I17). A quiet call is held once no
+// work from outside its tree runs, and for at most QuietHoldMax (I18).
+// Quiet calls queue urgent first, then in arrival order, and nothing held
+// is preempted (I19). A head that has waited QuietDrainAfter drains the
+// machine: light work from outside its tree waits until the drain ends,
+// with the head refused at QuietDrainMax, or the hold it gets ends (I20).
 
 // queue queues a quiet call for admission, behind every call that goes
 // ahead of it. A call inside a running call's tree is that call's work,
@@ -29,6 +32,17 @@ func (r *red) queue(c *Call, a Ask) {
 	i := 0
 	for i < len(q) && ahead(r.s.Calls[q[i]], c) {
 		i++
+	}
+	if i == 0 && len(q) > 0 {
+		// it goes ahead of the head, which starts its clocks again once it
+		// is back there: no call is refused for time another spent at the
+		// head (I20)
+		old := r.s.Calls[q[0]]
+		if w, _ := old.Admission.(QuietWaiting); w.Head != 0 {
+			w.Head = 0
+			old.Admission = w
+			r.calls = append(r.calls, JournalCall{Call: old.Clone()})
+		}
 	}
 	r.s.Queue = slices.Insert(q, i, c.ID)
 }
@@ -58,7 +72,8 @@ func urgency(c *Call) string {
 }
 
 // admit lapses every hold past QuietHoldMax, holds the queue's head once
-// no work from outside its tree runs, then answers every call it lets in.
+// no work from outside its tree runs, refuses a head whose drain ended
+// without that, then answers every call it lets in.
 func (r *red) admit() {
 	s := r.s
 	for _, id := range sortedCalls(s) {
@@ -71,17 +86,24 @@ func (r *red) admit() {
 		}
 	}
 	for len(s.Queue) > 0 {
+		if r.held() != nil { // guard:I20
+			break // a head's clocks start only once nothing holds quiet
+		}
 		c := s.Calls[s.Queue[0]]
 		w, _ := c.Admission.(QuietWaiting)
 		if w.Head == 0 {
-			w.Head = s.now // its one drain window starts
+			w.Head = s.now // its window starts
 			c.Admission = w
 			r.calls = append(r.calls, JournalCall{Call: c.Clone()})
 		}
 		if r.outsideWork(c) { // guard:I18
+			if req, asked := s.CallWaits[c.ID]; asked && s.now >= w.Head.Add(QuietDrainAfter+QuietDrainMax) { // guard:I20
+				r.undrained(c, w, req)
+				continue
+			}
 			break
 		}
-		c.Admission = QuietHeld{Since: s.now, Urgent: w.Urgent}
+		c.Admission = QuietHeld{Since: s.now, Urgent: w.Urgent, Drained: s.now >= w.Head.Add(QuietDrainAfter)}
 		s.Queue = s.Queue[1:]
 		r.calls = append(r.calls, JournalCall{Call: c.Clone()})
 	}
@@ -90,7 +112,7 @@ func (r *red) admit() {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
-	held, draining := r.held(), r.draining()
+	held, window, drain := r.held(), r.window(), r.drain()
 	for _, id := range ids {
 		c := s.Calls[id]
 		if c == nil || c.Exec != "" {
@@ -101,7 +123,7 @@ func (r *red) admit() {
 		case QuietWaiting:
 			continue
 		case Light:
-			if !r.lightAdmitted(c, held, draining) {
+			if !r.lightAdmitted(c, held, window, drain) {
 				continue
 			}
 		}
@@ -111,17 +133,25 @@ func (r *red) admit() {
 	}
 }
 
-// lightAdmitted: light work runs unless quiet work holds it back, and
-// then for at most LightWaitMax from its open: a held quiet holds each
-// light call back that long and counts the ones it then lets in; the
-// queue's head holds light work back only during its drain window. Inside
-// a running call's tree light work always runs. held and draining are
-// read once per pass: answering a light call changes neither.
-func (r *red) lightAdmitted(c *Call, held *Call, draining bool) bool {
+// lightAdmitted: light work runs unless quiet work holds it back. A drain,
+// and the drained hold after it, hold it back until they end (I20).
+// Otherwise it waits at most LightWaitMax from its open: a held quiet
+// holds each light call back that long and counts the ones it then lets
+// in; the queue's head holds light work back only during its window.
+// Inside a running call's tree light work always runs, drain or not.
+// held, window and drain are read once per pass: answering a light call
+// changes none of them.
+func (r *red) lightAdmitted(c *Call, held *Call, window, drain bool) bool {
 	if r.inRunningTree(c) { // guard:I15
 		return true
 	}
-	if held == nil && !draining {
+	if drain { // guard:I20
+		return false
+	}
+	if held != nil && held.Admission.(QuietHeld).Drained { // guard:I20
+		return false
+	}
+	if held == nil && !window {
 		return true
 	}
 	if r.s.now >= c.Opened.Add(LightWaitMax) { // guard:I17
@@ -146,10 +176,10 @@ func (r *red) held() *Call {
 	return nil
 }
 
-// draining: the queue's head is in its one drain window, LightWaitMax
-// from when it reached the head. Past it the head keeps its place, holds
-// no light work back, and is held once nothing outside its tree runs.
-func (r *red) draining() bool {
+// window: the queue's head is in its window, LightWaitMax from when it
+// reached the head. Past it the head keeps its place, holds no light work
+// back until its drain, and is held once nothing outside its tree runs.
+func (r *red) window() bool {
 	if len(r.s.Queue) == 0 {
 		return false
 	}
@@ -160,9 +190,78 @@ func (r *red) draining() bool {
 	return true
 }
 
+// drain: the queue's head has waited QuietDrainAfter there, so light work
+// from outside its tree waits until it is held or refused (I20).
+func (r *red) drain() bool {
+	_, on := Drain(r.s, r.s.now)
+	return on
+}
+
+// Drain is the queue's head and whether the machine drains for it at now:
+// the head has waited QuietDrainAfter there, and its drain has not run
+// QuietDrainMax (I20). It ends with the head's hold, or at that bound,
+// where the head is refused.
+func Drain(s *State, now Instant) (*Call, bool) {
+	if len(s.Queue) == 0 {
+		return nil, false
+	}
+	head := s.Calls[s.Queue[0]]
+	w, _ := head.Admission.(QuietWaiting)
+	start := w.Head.Add(QuietDrainAfter)
+	return head, w.Head != 0 && now >= start && now < start.Add(QuietDrainMax)
+}
+
+// undrained refuses the head whose drain ended with work from outside its
+// tree still running: its CLI exits 3 with what still runs, the call ends,
+// and the queue moves on (I20). Only a head whose CLI waits on its answer
+// is refused, so no call ends while its CLI is away: one re-attaching
+// after a restart is refused then.
+func (r *red) undrained(c *Call, w QuietWaiting, req ReqID) {
+	calls, leases := Outside(r.s, c)
+	cause := fmt.Sprintf("quiet: the machine did not drain in %s, after %s at the head; still running: %s", duration(QuietDrainMax), duration(QuietDrainAfter), outsideText(r.s, calls, leases))
+	if w.Urgent != "" {
+		cause = "quiet: urgent, " + cause[len("quiet: "):]
+	}
+	r.end(c.ID)
+	r.refuseWith(req, &Refusal{Class: ClassWaiting, Cause: cause, Next: "rerun with run_in_background and --max 3600 once they end; lease ls --all shows them"})
+}
+
+// Outside is the work from outside head's tree that a quiet head waits
+// on: each running call, and each lease in Starting.
+func Outside(s *State, head *Call) ([]*Call, []*Lease) {
+	var calls []*Call
+	var leases []*Lease
+	for _, id := range sortedCalls(s) {
+		if c := s.Calls[id]; Running(s, c) && !InTree(s, c, head.ID) {
+			calls = append(calls, c)
+		}
+	}
+	for _, l := range sortedLeases(s) {
+		if IsStarting(l.State) && !leaseInTree(s, l, head.ID) {
+			leases = append(leases, l)
+		}
+	}
+	return calls, leases
+}
+
+// outsideText names outside work in a line: the first three, then a count.
+func outsideText(s *State, calls []*Call, leases []*Lease) string {
+	var parts []string
+	for _, c := range calls {
+		parts = append(parts, fmt.Sprintf("%s (pid %d, by %s, open %s)", c.ID, c.CLI.Pid, c.Owner, duration(since(s.now, c.Opened))))
+	}
+	for _, l := range leases {
+		parts = append(parts, fmt.Sprintf("%s starting (by %s)", l.ID, l.Owner))
+	}
+	if len(parts) > 3 {
+		parts = append(parts[:3], fmt.Sprintf("%d more", len(parts)-3))
+	}
+	return strings.Join(parts, ", ")
+}
+
 // Deadline is the next instant at which admission changes with no other
-// input: a hold's lapse, the head's drain window's end, or a waiting light
-// call's bound. The daemon delivers a Tick then.
+// input: a hold's lapse, the head's window's end or its drain's end, or a
+// waiting light call's bound. The daemon delivers a Tick then.
 func Deadline(s *State) (Instant, bool) {
 	var next Instant
 	ok := false
@@ -179,6 +278,7 @@ func Deadline(s *State) (Instant, bool) {
 	if len(s.Queue) > 0 {
 		if w, ok := s.Calls[s.Queue[0]].Admission.(QuietWaiting); ok && w.Head != 0 {
 			at(w.Head.Add(LightWaitMax))
+			at(w.Head.Add(QuietDrainAfter + QuietDrainMax))
 		}
 	}
 	for id := range s.CallWaits {
@@ -237,24 +337,53 @@ func (r *red) quietWaiting(c *Call, w QuietWaiting) *Refusal {
 	}
 	cause += fmt.Sprintf("%d ahead, ", slices.Index(s.Queue, c.ID))
 	if h := r.held(); h != nil {
-		cause += fmt.Sprintf("held by %s for %s", h.Owner, duration(Seconds(max(0, s.now-h.Admission.(QuietHeld).Since)/1_000_000)))
+		cause += fmt.Sprintf("held by %s for %s", h.Owner, duration(since(s.now, h.Admission.(QuietHeld).Since)))
 	} else {
 		head := s.Calls[s.Queue[0]]
-		n := 0
-		for _, id := range sortedCalls(s) {
-			if o := s.Calls[id]; Running(s, o) && !r.inTree(o, head.ID) {
-				n++
-			}
+		calls, leases := Outside(s, head)
+		cause += fmt.Sprintf("%d running outside it", len(calls)+len(leases))
+		if c.ID == head.ID {
+			cause += r.drainText(w)
 		}
-		for _, l := range sortedLeases(s) {
-			if IsStarting(l.State) && !r.leaseInTree(l, head.ID) {
-				n++
-			}
-		}
-		cause += fmt.Sprintf("%d running outside it", n)
 	}
 	return &Refusal{Class: ClassWaiting, Cause: cause, Next: "rerun with run_in_background and --max 3600"}
 }
+
+// drainText is the head's drain in its waiting line: when it starts, or
+// how long it has run and when it ends.
+func (r *red) drainText(w QuietWaiting) string {
+	start := w.Head.Add(QuietDrainAfter)
+	if r.s.now < start {
+		return "; drains in " + duration(since(start, r.s.now))
+	}
+	return fmt.Sprintf("; draining for %s, refused in %s if they still run", duration(since(r.s.now, start)), duration(since(start.Add(QuietDrainMax), r.s.now)))
+}
+
+// lightWaiting is a light call's line at --max: the drain or the drained
+// hold it waits behind, or the quiet work it waits on for at most
+// LightWaitMax; for an exec, its lease's state.
+func (r *red) lightWaiting(c *Call) *Refusal {
+	s := r.s
+	if l := s.Leases[c.Exec]; l != nil {
+		return &Refusal{Class: ClassWaiting, Cause: kindOf(l.State), Lease: l.ID} // an exec waits for its lease, never on quiet
+	}
+	next := "rerun with run_in_background and --max 3600"
+	if head, on := Drain(s, s.now); on {
+		calls, leases := Outside(s, head)
+		return &Refusal{Class: ClassWaiting, Next: "lease why " + string(head.ID) + ", or " + next,
+			Cause: fmt.Sprintf("draining for quiet: %d running, %s waiting %s", len(calls)+len(leases), head.ID, duration(since(s.now, head.Opened)))}
+	}
+	if h := r.held(); h != nil {
+		if a := h.Admission.(QuietHeld); a.Drained {
+			return &Refusal{Class: ClassWaiting, Next: "lease why " + string(h.ID) + ", or " + next,
+				Cause: fmt.Sprintf("quiet: %s holds the drained machine for %s, at most %s more", h.ID, duration(since(s.now, a.Since)), duration(since(a.Since.Add(QuietHoldMax), s.now)))}
+		}
+	}
+	return Refuse(ClassWaiting, "quiet")
+}
+
+// since is the whole seconds from b to a, 0 if a is not later.
+func since(a, b Instant) Seconds { return Seconds(max(0, a-b) / 1_000_000) }
 
 // duration is d as Go prints a whole number of seconds: 30s, 4m12s, 1h0m0s.
 func duration(d Seconds) string {

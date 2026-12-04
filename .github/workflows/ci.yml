@@ -95,5 +95,5 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: each guard of I1 to I19 and L1 removed fails a seed or a daemon test
+      - name: each guard of I1 to I20 and L1 removed fails a seed or a daemon test
         run: go run ./scripts/guards
