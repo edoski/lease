@@ -766,7 +766,7 @@ The Linux backend needs a systemd user manager, which OVH has. `lease setup` wri
 **OOM priority** (Edo, 3 Dec). Everything `lease` starts runs at an `oom_score_adj` of at least `[memory] oom_score_adj`, 1000 by default: an absolute value chosen to rank above any agent, never an offset from the agents' score. The kernel picks its victim by footprint plus `oom_score_adj` × RAM / 1000 (`oom_badness`, `mm/oom_kill.c`), so at 1000 a run dies before an agent unless the agent's footprint is larger by more than (1000 − its score) / 1000 of RAM. What agents inherit differs by machine, which is why the value is absolute:
 
 - Under T3's defaults `claude` runs at 800, and what it starts inherits 800.
-- On OVH, T3's and sshd's protection drop-ins give their whole tree -900: agents, their test jobs, ffmpeg, Chrome and Docker-launched work all inherited -900, and across 66 kernel OOM events on 2 and 3 Dec the kernel killed journald, dockerd and logind first and the jobs last (measured on OVH, 4 Dec).
+- On OVH, T3's server and sshd run at -900 under their protection drop-ins, and work started from them directly, or over ssh, inherits it; T3 raises each agent's `claude` to 800, so an agent's shell and its children read 800 (measured on OVH, 4 Dec). The jobs in the 2 and 3 Dec OOM kills ran at -900 (ffmpeg, Chrome, Node render workers, Docker-launched work), and across 66 kernel OOM events on 2 and 3 Dec the kernel killed journald, dockerd and logind first and the jobs last (measured on OVH, 4 Dec).
 
 Each process reads the score it inherited and raises it to the configured value when lower, never lowering it. Raising needs no root; lowering below what a privileged writer set needs `CAP_SYS_RESOURCE`.
 
