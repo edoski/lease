@@ -46,8 +46,8 @@ func runDaemon() error {
 	if err != nil {
 		return err
 	}
-	if log.Dropped() > 0 {
-		logf("journal: dropped a %d-byte torn tail", log.Dropped())
+	if t := log.Torn(); t.Bytes > 0 {
+		logf("journal: %s", t)
 	}
 	var j world.Journal = log
 	var fault func(string)

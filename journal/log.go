@@ -51,9 +51,20 @@ type File interface {
 
 // Log appends records to a journal file.
 type Log struct {
-	f       File
-	size    int64
-	dropped int64
+	f    File
+	size int64
+	torn Torn
+}
+
+// Torn is the tail Open cut off after the last valid record: the byte it
+// began at, its length, and the file beside the journal that keeps it.
+type Torn struct {
+	At, Bytes int64
+	Copy      string
+}
+
+func (t Torn) String() string {
+	return fmt.Sprintf("dropped a torn tail of %d bytes at byte %d, kept in %s", t.Bytes, t.At, t.Copy)
 }
 
 // NewLog appends to f, whose valid content is size bytes long.
@@ -85,8 +96,8 @@ func (l *Log) Append(recs []core.Effect, sync bool) error {
 	return nil
 }
 
-// Dropped is how many bytes Open cut off after the last valid record.
-func (l *Log) Dropped() int64 { return l.dropped }
+// Torn is the tail Open cut off; zero when it cut none.
+func (l *Log) Torn() Torn { return l.torn }
 
 // Size is the log's length in bytes.
 func (l *Log) Size() int64 { return l.size }
@@ -107,15 +118,16 @@ func frame(buf, payload []byte) []byte {
 
 // Replay reads a journal's bytes: the last record of every lease and call
 // still live, in id order, and the length of the valid prefix. It stops at
-// the first record that is cut short or fails its checksum. A whole record
-// that does not decode is ErrFormat: a newer release wrote it, and dropping
-// it would drop every record after it.
+// the first record a crash can leave: one cut short, one that fails its
+// checksum, or an empty one. No record is empty, and an empty one is what a
+// zero-filled tail reads as, ext4's after a hard reboot: a length of 0 and
+// the empty payload's checksum, 0. A header cut short, or followed by zeros
+// before it is whole, is an empty journal. A whole, checksummed, non-empty
+// record that does not decode is ErrFormat: no crash writes one, a newer
+// release did, and dropping it would drop every record after it.
 func Replay(data []byte) (leases []core.Lease, calls []core.Call, valid int, err error) {
-	if len(data) == 0 {
+	if tornHeader(data) {
 		return nil, nil, 0, nil
-	}
-	if len(data) < len(header) && string(data) == header[:len(data)] {
-		return nil, nil, 0, nil // the header itself was cut short
 	}
 	m, _, ok := bytes.Cut(data, []byte("\n"))
 	if !ok || !bytes.HasPrefix(m, []byte(magic)) {
@@ -130,7 +142,7 @@ func Replay(data []byte) (leases []core.Lease, calls []core.Call, valid int, err
 	valid = len(m) + 1
 	for rest := data[valid:]; len(rest) >= 8; rest = data[valid:] {
 		n := binary.LittleEndian.Uint32(rest)
-		if n > maxRecord || uint64(len(rest)-8) < uint64(n) {
+		if n == 0 || n > maxRecord || uint64(len(rest)-8) < uint64(n) {
 			break
 		}
 		payload := rest[8 : 8+n]
@@ -167,6 +179,16 @@ func Replay(data []byte) (leases []core.Lease, calls []core.Call, valid int, err
 		calls = append(calls, cs[id])
 	}
 	return leases, calls, valid, nil
+}
+
+// tornHeader: data is a prefix of the header, then nothing but zeros: a
+// journal whose first write a crash cut.
+func tornHeader(data []byte) bool {
+	k := 0
+	for k < len(data) && k < len(header) && data[k] == header[k] {
+		k++
+	}
+	return k < len(header) && !slices.ContainsFunc(data[k:], func(b byte) bool { return b != 0 })
 }
 
 // Compact is a journal holding only the live records: what replaying it

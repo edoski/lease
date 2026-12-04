@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/token"
 	"hash/crc32"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -279,7 +280,7 @@ func (h history) check(t *testing.T, data []byte, why string) {
 			want, wantValid = h.want[i], b
 		}
 	}
-	if wantValid == 0 && len(data) >= len("lease-journal/2\n") {
+	if wantValid == 0 && bytes.HasPrefix(data, []byte("lease-journal/2\n")) {
 		wantValid = len("lease-journal/2\n")
 	}
 	if valid != wantValid || len(leases) != len(want.leases) || len(calls) != len(want.calls) {
@@ -297,13 +298,115 @@ func (h history) check(t *testing.T, data []byte, why string) {
 	}
 }
 
-// A log cut at every byte replays to its last valid record.
+// A log cut at every byte replays to its last valid record, alone and
+// followed by a page of zeros, ext4's tail after a hard reboot. Each cut in
+// a record's frame, its middle and its last byte is followed by what else a
+// crash leaves: eight zeros, pages of zeros, garbage.
 func TestCutAtEveryByte(t *testing.T) {
 	h := sampleHistory(t)
+	rnd := rand.New(rand.NewPCG(4, 12))
+	garbage := make([]byte, 4096)
+	for i := range garbage {
+		garbage[i] = byte(rnd.Uint32())
+	}
+	tails := map[string][]byte{
+		"8 zeros":       make([]byte, 8),
+		"zero pages":    make([]byte, 3*4096+123),
+		"garbage":       garbage,
+		"0xff bytes":    bytes.Repeat([]byte{0xff}, 4096),
+		"zeros, then 1": append(make([]byte, 4100), 1),
+	}
+	head := len("lease-journal/2\n")
+	var sampled []int
+	for i, end := range h.bounds {
+		start := head
+		if i > 0 {
+			start = h.bounds[i-1]
+		}
+		sampled = append(sampled, start, start+1, start+4, start+7, start+8, start+9, (start+end)/2, end-1)
+	}
+	sampled = append(sampled, len(h.data))
 	for n := 0; n <= len(h.data); n++ {
 		h.check(t, h.data[:n], "cut at byte "+strconv.Itoa(n))
+		h.check(t, append(bytes.Clone(h.data[:n]), make([]byte, 4096)...), "cut at byte "+strconv.Itoa(n)+", then a zero page")
 	}
-	t.Logf("%d cuts of a %d-byte log of %d records, each replayed to its last valid record", len(h.data)+1, len(h.data), len(h.bounds))
+	runs := 0
+	for _, n := range sampled {
+		for name, tail := range tails {
+			h.check(t, append(bytes.Clone(h.data[:n]), tail...), "cut at byte "+strconv.Itoa(n)+", then "+name)
+			runs++
+		}
+	}
+	t.Logf("%d cuts of a %d-byte log of %d records, each alone and then a zero page, and %d cuts with other tails, each replayed to its last valid record", len(h.data)+1, len(h.data), len(h.bounds), runs)
+}
+
+// The 4 Dec shape: after a hard reboot the journal was its header and eight
+// zero bytes, which read as a whole record of length 0 whose checksum, the
+// empty payload's, is 0. Replay refused it as a format it could not decode,
+// and the daemon could not start. It is a torn tail, as is a page of zeros.
+func TestZeroTailIsTorn(t *testing.T) {
+	head := []byte("lease-journal/2\n")
+	for _, zeros := range []int{8, 4096} {
+		leases, calls, valid, err := journal.Replay(append(bytes.Clone(head), make([]byte, zeros)...))
+		if err != nil || valid != len(head) || len(leases)+len(calls) != 0 {
+			t.Errorf("the header and %d zero bytes: replay kept %d bytes, %v", zeros, valid, err)
+		}
+	}
+	// a zero-length record whose checksum is not 0 is no record either
+	data := binary.LittleEndian.AppendUint32(bytes.Clone(head), 0)
+	data = binary.LittleEndian.AppendUint32(data, 7)
+	if _, _, valid, err := journal.Replay(data); err != nil || valid != len(head) {
+		t.Errorf("an empty record with a checksum of 7: replay kept %d bytes, %v", valid, err)
+	}
+	// a crash during the first write: the header cut short, then zeros
+	for _, data := range [][]byte{make([]byte, 4096), append([]byte("lease-jour"), make([]byte, 4096)...)} {
+		if _, _, valid, err := journal.Replay(data); err != nil || valid != 0 {
+			t.Errorf("%q…: replay kept %d bytes, %v", data[:12], valid, err)
+		}
+	}
+}
+
+// Open cuts the 4 Dec shape, keeps the cut bytes beside the journal, and
+// the log appends after the header.
+func TestOpenKeepsAZeroTail(t *testing.T) {
+	h := sampleHistory(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "journal")
+	for _, c := range []struct {
+		data []byte
+		at   int
+	}{
+		{append([]byte("lease-journal/2\n"), make([]byte, 8)...), 16},
+		{append(bytes.Clone(h.data), make([]byte, 4096)...), len(h.data)},
+		{append([]byte("lease-jour"), make([]byte, 4096)...), 0},
+	} {
+		if err := os.WriteFile(path, c.data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		log, _, _, err := journal.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		torn := log.Torn()
+		if torn.At != int64(c.at) || torn.Bytes != int64(len(c.data)-c.at) || filepath.Dir(torn.Copy) != dir {
+			t.Fatalf("open of %d bytes: torn %+v, want %d bytes at %d", len(c.data), torn, len(c.data)-c.at, c.at)
+		}
+		if kept, err := os.ReadFile(torn.Copy); err != nil || !bytes.Equal(kept, c.data[c.at:]) {
+			t.Fatalf("%s does not hold the cut bytes: %v", torn.Copy, err)
+		}
+		if err := log.Append([]core.Effect{core.JournalLease{Lease: fullLease(4)}}, true); err != nil {
+			t.Fatal(err)
+		}
+		log.Close()
+		after, _ := os.ReadFile(path)
+		if leases, _, valid, err := journal.Replay(after); err != nil || valid != len(after) || len(leases) == 0 {
+			t.Fatalf("reopened: %d leases, %d of %d bytes, %v", len(leases), valid, len(after), err)
+		}
+	}
+	copies, _ := filepath.Glob(filepath.Join(dir, "journal.torn-*"))
+	if len(copies) != 3 {
+		t.Errorf("three cuts kept %d copies: %v", len(copies), copies)
+	}
 }
 
 // A byte flipped inside a record stops replay before that record.
@@ -361,8 +464,8 @@ func TestOpenTruncatesAndCompacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(leases) != 1 || len(calls) != 1 || log.Size() != int64(h.bounds[len(h.bounds)-2]) || log.Dropped() != int64(len(torn)-h.bounds[len(h.bounds)-2]) {
-		t.Fatalf("open kept %d leases, %d calls, %d bytes, dropped %d", len(leases), len(calls), log.Size(), log.Dropped())
+	if len(leases) != 1 || len(calls) != 1 || log.Size() != int64(h.bounds[len(h.bounds)-2]) || log.Torn().Bytes != int64(len(torn)-h.bounds[len(h.bounds)-2]) {
+		t.Fatalf("open kept %d leases, %d calls, %d bytes, torn %+v", len(leases), len(calls), log.Size(), log.Torn())
 	}
 	last := fullLease(4)
 	if err := log.Append([]core.Effect{core.JournalLease{Lease: last}}, true); err != nil {

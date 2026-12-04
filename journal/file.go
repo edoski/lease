@@ -2,9 +2,12 @@ package journal
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/edoski/lease/core"
 )
@@ -14,8 +17,9 @@ import (
 const compactAt = 1 << 20
 
 // Open replays the journal at path, creating it if missing, and returns a
-// log that appends after its last valid record. A tail cut short by a crash
-// is truncated away, and a log of an older major is rewritten in this one.
+// log that appends after its last valid record. A tail a crash tore is
+// copied beside the journal, to journal.torn-<time>, then truncated away
+// (Log.Torn), and a log of an older major is rewritten in this one.
 // os.File.Sync is fsync(2) on Linux and F_FULLFSYNC on darwin, the flush E4
 // measured.
 func Open(path string) (*Log, []core.Lease, []core.Call, error) {
@@ -27,7 +31,13 @@ func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("%s: %w", path, err)
 	}
-	cut := len(data) - valid
+	var torn Torn
+	if cut := data[valid:]; len(cut) > 0 {
+		torn = Torn{At: int64(valid), Bytes: int64(len(cut))}
+		if torn.Copy, err = keep(path+".torn-"+time.Now().Format("20060102-150405"), cut); err != nil {
+			return nil, nil, nil, fmt.Errorf("%s: keeping its torn tail: %w", path, err)
+		}
+	}
 	older := valid > 0 && !bytes.HasPrefix(data, []byte(header)) // Replay converted an older major
 	if older || valid > compactAt {
 		if live := Compact(leases, calls); older || len(live)*4 < valid {
@@ -50,8 +60,44 @@ func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 		return nil, nil, nil, err
 	}
 	log := NewLog(f, int64(valid))
-	log.dropped = int64(cut)
+	log.torn = torn
 	return log, leases, calls, nil
+}
+
+// keep writes data to a new file named name, or name-2, name-3… when it is
+// taken, and fsyncs it and its folder before the journal loses those bytes.
+func keep(name string, data []byte) (string, error) {
+	path := name
+	for i := 2; ; i++ {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, fs.ErrExist) {
+			path = fmt.Sprintf("%s-%d", name, i)
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, err = f.Write(data)
+		if err == nil {
+			err = f.Sync()
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			err = syncDir(filepath.Dir(path))
+		}
+		return path, err
+	}
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // replace writes data beside path, fsyncs it, renames it over path and
@@ -76,10 +122,5 @@ func replace(path string, data []byte) error {
 		os.Remove(tmp)
 		return err
 	}
-	d, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return syncDir(filepath.Dir(path))
 }
