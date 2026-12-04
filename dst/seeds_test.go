@@ -17,8 +17,11 @@ func envInt(name string, def int) int {
 	return def
 }
 
-// TestSeeds runs DST_SEEDS seeded schedules (default 10,000) from DST_FROM,
+// TestSeeds runs DST_SEEDS seeded schedules (default 2,000) from DST_FROM,
 // with every fault and daemon crashes, and fails on the first violation.
+// 2,000 is a round count above the latest seed that caught a guard's
+// removal in scripts/guards (seed 1772 on 4 Dec; every other guard by
+// seed 151).
 // DST_SEED=<n> reruns one seed with its trace.
 func TestSeeds(t *testing.T) {
 	cfg := Config{Actions: envInt("DST_ACTIONS", 120), Faults: true, Crashes: true}
@@ -31,7 +34,7 @@ func TestSeeds(t *testing.T) {
 		}
 		return
 	}
-	from, n := uint64(envInt("DST_FROM", 1)), envInt("DST_SEEDS", 10000)
+	from, n := uint64(envInt("DST_FROM", 1)), envInt("DST_SEEDS", 2000)
 	var next atomic.Uint64
 	next.Store(from)
 	var failed atomic.Uint64
