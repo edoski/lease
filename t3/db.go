@@ -218,7 +218,8 @@ func ThreadRecord(title string, deleted bool, kind, settled sql.NullString) Thre
 }
 
 // readRuns sets each thread's deciding run status. Only runs outside the
-// pinned ended statuses are read, through T3's (thread_id, status) index.
+// pinned ended statuses are read, through T3's (thread_id, status) index. A
+// NULL status is read too, as one outside the pin: SQL's NOT IN drops it.
 func readRuns(ctx context.Context, q querier, ids []string, recs map[string]Thread) error {
 	var ended []string
 	for st, inFlight := range runInFlight {
@@ -227,19 +228,23 @@ func readRuns(ctx context.Context, q querier, ids []string, recs map[string]Thre
 		}
 	}
 	rows, err := q.QueryContext(ctx, `SELECT thread_id, status FROM `+runsTable+`
-		WHERE thread_id IN (`+marks(len(ids))+`) AND status NOT IN (`+marks(len(ended))+`)`,
+		WHERE thread_id IN (`+marks(len(ids))+`) AND (status IS NULL OR status NOT IN (`+marks(len(ended))+`))`,
 		append(anys(ids), anys(ended)...)...)
 	if err != nil {
 		return unreachable(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, status string
+		var id string
+		var status sql.NullString
 		if err := rows.Scan(&id, &status); err != nil {
 			return unreachable(err)
 		}
+		if !status.Valid {
+			status.String = "<null>"
+		}
 		if t, ok := recs[id]; ok {
-			t.Run = FoldRun(t.Run, status)
+			t.Run = FoldRun(t.Run, status.String)
 			recs[id] = t
 		}
 	}

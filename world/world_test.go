@@ -1,6 +1,7 @@
 package world_test
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -188,7 +189,7 @@ func TestReconcileAdoptsMarksOfRecordedLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := r.Leases[0]
-	if !reflect.DeepEqual(got.Added["svc"].Run, core.StepRun(core.ProcDown{})) || got.Runs[5].(core.ObjectUp).Running {
+	if got.Added["svc"].Run != core.StepRun(core.Lost{}) || got.Runs[5].(core.ObjectUp).Running {
 		t.Fatalf("added svc %#v, object %#v", got.Added["svc"].Run, got.Runs[5])
 	}
 	if l.Added["svc"].Run != (core.StepRun(core.NotYet{})) {
@@ -280,7 +281,7 @@ func get(req core.ReqID) core.Input {
 func TestExecutorWritesPlansAtCreateAndShed(t *testing.T) {
 	log, pl := &mem{}, &plans{}
 	m := &machine{log: log}
-	x := world.New(log, pl, m, nil)
+	x := world.New(log, pl, m, world.Observer{})
 	if err := x.Recover(nil, nil, scan{}); err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +291,7 @@ func TestExecutorWritesPlansAtCreateAndShed(t *testing.T) {
 	if err := x.Deliver(get(2)); err != nil {
 		t.Fatal(err)
 	}
-	if len(m.replies) != 2 || m.replies[1].Code != core.OK {
+	if len(m.replies) != 2 || m.replies[1].Refusal != nil {
 		t.Fatalf("replies %+v", m.replies)
 	}
 	if !slices.Equal(pl.wrote, []string{"starting"}) || slices.Contains(log.syncs, true) {
@@ -316,7 +317,7 @@ func TestExecutorWritesPlansAtCreateAndShed(t *testing.T) {
 func TestExecutorStopsOnJournalError(t *testing.T) {
 	log := &mem{}
 	m := &machine{log: log}
-	x := world.New(log, &plans{}, m, nil)
+	x := world.New(log, &plans{}, m, world.Observer{})
 	if err := x.Recover(nil, nil, scan{}); err != nil {
 		t.Fatal(err)
 	}
@@ -358,5 +359,37 @@ func TestDirs(t *testing.T) {
 	}
 	if _, ok := left.Leases["abcde"]; !ok || len(left.Leases) != 1 || !slices.Equal(left.Calls, []core.CallID{"123@456"}) {
 		t.Fatalf("folders %+v", left)
+	}
+}
+
+type kept struct{ wrote []core.Lease }
+
+func (k *kept) WritePlan(l *core.Lease) error {
+	k.wrote = append(k.wrote, *l)
+	return nil
+}
+
+// A lease's plan.json still in lease-journal/1, which had no header, is
+// rewritten in this major at start, as it reads: the release that drops
+// v1's converter then reads every one. A current one is left as it is.
+func TestRecoverRewritesAV1PlanJSONOnce(t *testing.T) {
+	v1, v2 := made("abcde"), made("fghij")
+	v1.State, v2.State = core.Shed{}, core.Shed{}
+	_, old, _ := bytes.Cut(journal.EncodeLease(&v1), []byte("\n"))
+	s := scan{
+		left:  world.Leftovers{Leases: map[core.Key][]string{v1.Key: nil, v2.Key: nil}},
+		plans: map[core.Key][]byte{v1.Key: old, v2.Key: journal.EncodeLease(&v2)},
+	}
+	pl := &kept{}
+	x := world.New(&mem{}, pl, &machine{log: &mem{}}, world.Observer{})
+	if err := x.Recover([]core.Lease{v1, v2}, nil, s); err != nil {
+		t.Fatal(err)
+	}
+	want, err := journal.DecodeLease(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pl.wrote) != 1 || !reflect.DeepEqual(pl.wrote[0], want) {
+		t.Fatalf("plans written at start: %+v, want only the v1 one, as it reads: %+v", pl.wrote, want)
 	}
 }

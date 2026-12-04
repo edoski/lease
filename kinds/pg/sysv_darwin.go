@@ -4,29 +4,13 @@ package pg
 
 import (
 	"fmt"
-	_ "unsafe" // go:linkname
-
-	"golang.org/x/sys/unix"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/platform/darwin"
 )
 
-// semget and semctl through libSystem, by the trampolines Go's syscall
-// package uses, so the package builds without cgo (as platform/darwin).
-
-//go:linkname syscall_syscall6 syscall.syscall6
-func syscall_syscall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err unix.Errno)
-
-var libc_semget_trampoline_addr uintptr
-
-//go:cgo_import_dynamic libc_semget semget "/usr/lib/libSystem.B.dylib"
-
-var libc_semctl_trampoline_addr uintptr
-
-//go:cgo_import_dynamic libc_semctl semctl "/usr/lib/libSystem.B.dylib"
-
-// From <sys/sem.h>. semctl is variadic; GETPID, GETVAL and IPC_RMID take no
-// fourth argument, so only the three fixed ones are passed.
+// From <sys/sem.h>; darwin.Semctl passes no fourth argument, which none of
+// these takes.
 const (
 	semGetPID = 4
 	semGetVal = 5
@@ -41,27 +25,13 @@ const (
 	maxSets = 256
 )
 
-func semget(key int64, nsems, flags int) (int64, bool) {
-	r, _, _ := syscall_syscall6(libc_semget_trampoline_addr, uintptr(int32(key)), uintptr(nsems), uintptr(flags), 0, 0, 0)
-	id := int32(r)
-	return int64(id), id >= 0
-}
-
-func semctl(id int64, num, cmd int) (int, unix.Errno) {
-	r, _, e := syscall_syscall6(libc_semctl_trampoline_addr, uintptr(id), uintptr(num), uintptr(cmd), 0, 0, 0)
-	if int32(r) < 0 {
-		return -1, e
-	}
-	return int(int32(r)), 0
-}
-
 // creator is the pid that last set the set's PostgreSQL marker, the last
 // semaphore holding pgSemaMagic; false for a set that is not PostgreSQL's
 // or that this user cannot read.
 func creator(id int64) (int, bool) {
 	last := -1
 	for i := 0; i < maxSems; i++ {
-		if _, e := semctl(id, i, semGetVal); e != 0 {
+		if _, e := darwin.Semctl(id, i, semGetVal); e != 0 {
 			break
 		}
 		last = i
@@ -69,10 +39,10 @@ func creator(id int64) (int, bool) {
 	if last < 0 {
 		return 0, false
 	}
-	if v, _ := semctl(id, last, semGetVal); v != pgSemaMagic {
+	if v, _ := darwin.Semctl(id, last, semGetVal); v != pgSemaMagic {
 		return 0, false
 	}
-	pid, e := semctl(id, last, semGetPID)
+	pid, e := darwin.Semctl(id, last, semGetPID)
 	return pid, e == 0
 }
 
@@ -82,7 +52,7 @@ func creator(id int64) (int, bool) {
 func setsOf(ino int64, pid int) ([]core.SysVID, error) {
 	var ids []core.SysVID
 	for k := ino + 1; k <= ino+maxSets; k++ {
-		id, ok := semget(k, 0, 0)
+		id, ok := darwin.Semget(k, 0, 0)
 		if !ok {
 			return ids, nil
 		}
@@ -96,14 +66,14 @@ func setsOf(ino int64, pid int) ([]core.SysVID, error) {
 // removeSet removes a recorded set if its key still names its id and pid
 // last set its marker.
 func removeSet(s core.SysVID, pid int) (bool, error) {
-	id, ok := semget(s.Key, 0, 0)
+	id, ok := darwin.Semget(s.Key, 0, 0)
 	if !ok || id != s.ID {
 		return false, nil
 	}
 	if c, ok := creator(id); !ok || c != pid {
 		return false, nil
 	}
-	if _, e := semctl(id, 0, ipcRmID); e != 0 {
+	if _, e := darwin.Semctl(id, 0, ipcRmID); e != 0 {
 		return false, fmt.Errorf("semaphore set %d: %w", id, e)
 	}
 	return true, nil

@@ -9,7 +9,11 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strconv"
+	"strings"
 	"syscall"
+
+	"github.com/edoski/lease/core"
 )
 
 // Ops.
@@ -24,7 +28,6 @@ const (
 	OpLogs   = "logs"   // a lease's step logs
 	OpOwns   = "owns"   // the kill guard's lookup: which leased pids belong to whom
 	OpAPI    = "api"    // lease-client/1, from a member of a lease
-	OpPing   = "ping"   // activation check
 	OpState  = "state"  // the daemon's own view, for the test suite
 	OpDoctor = "doctor" // what lease doctor needs from the daemon
 )
@@ -47,18 +50,20 @@ type Request struct {
 	// open
 	Ports    []string `json:"ports,omitempty"`    // --ports NAME,…
 	Quiet    bool     `json:"quiet,omitempty"`    // --quiet
+	Urgent   string   `json:"urgent,omitempty"`   // --urgent: why a quiet run goes ahead of every quiet run that is not urgent
+	Work     string   `json:"work,omitempty"`     // run: the command's program and first argument, the key its CPU use is recorded by
 	Exec     string   `json:"exec,omitempty"`     // exec: the lease whose unit runs Argv
 	Argv     []string `json:"argv,omitempty"`     // exec: the command; argv[0] absolute
 	Admitted string   `json:"admitted,omitempty"` // the call whose TMPDIR the caller carried
+	Reattach bool     `json:"reattach,omitempty"` // run: the open was answered before a restart, so the call was let in
 
 	// ls, why, logs, owns
-	All  bool     `json:"all,omitempty"`
-	What string   `json:"what,omitempty"`
-	Step string   `json:"step,omitempty"`
-	Tail int      `json:"tail,omitempty"`
-	Grep string   `json:"grep,omitempty"`
-	Pids []int    `json:"pids,omitempty"`
-	Keys []string `json:"keys,omitempty"`
+	All  bool   `json:"all,omitempty"`
+	What string `json:"what,omitempty"`
+	Step string `json:"step,omitempty"`
+	Tail int    `json:"tail,omitempty"`
+	Grep string `json:"grep,omitempty"`
+	Pids []int  `json:"pids,omitempty"`
 
 	// api
 	Method string          `json:"method,omitempty"`
@@ -81,37 +86,51 @@ type Context struct {
 // LoginVars are the caller's variables every step gets, frozen at get (§5.2).
 var LoginVars = []string{"HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ"}
 
-// Exit codes (§4.1).
-const (
-	ExitOK          = 0
-	ExitRefused     = 2
-	ExitWaiting     = 3
-	ExitStartFailed = 4
-	ExitForeign     = 5
-	ExitMismatch    = 6
-	ExitUnavailable = 7
-	ExitRunFailed   = 125 // run and exec: the lease failed before the command
-)
-
 // Reply answers a request. A request may get more than one: an exec's open
 // is answered when its command starts and again with Exit when it ends.
 type Reply struct {
-	ID      uint64          `json:"id"`
-	Code    int             `json:"code"`
-	Lease   string          `json:"lease,omitempty"`
-	Line    string          `json:"line,omitempty"` // the error line after "lease: ", or a status
-	Exports [][2]string     `json:"exports,omitempty"`
-	Warn    []string        `json:"warn,omitempty"`
-	Ready   string          `json:"ready,omitempty"` // how the lease became ready
-	Load    string          `json:"load,omitempty"`  // <1-min load>/<cores>
-	Ports   []uint16        `json:"ports,omitempty"`
-	Call    string          `json:"call,omitempty"` // open: the call's id
-	Tmp     string          `json:"tmp,omitempty"`  // open: the call's TMPDIR
-	Exit    *int            `json:"exit,omitempty"` // exec: the command's exit code
-	Stopped []string        `json:"stopped,omitempty"`
-	Log     []string        `json:"log,omitempty"` // up to eight log lines after a failure
-	Text    string          `json:"text,omitempty"`
-	Body    json.RawMessage `json:"body,omitempty"` // api
+	ID      uint64        `json:"id"`
+	Refusal *core.Refusal `json:"refusal,omitempty"` // the failure; the CLI prints its line (§4.2)
+	Lease   string        `json:"lease,omitempty"`
+	Exports [][2]string   `json:"exports,omitempty"`
+	Warn    []string      `json:"warn,omitempty"`
+	// get: the lease was ready and no start ran; else ReadySeconds is how
+	// long it took to become ready
+	Reused       bool            `json:"reused,omitempty"`
+	ReadySeconds float64         `json:"ready_seconds,omitempty"`
+	Load         *core.LoadStamp `json:"load,omitempty"` // get, open, end: the machine's load
+	Ports        []uint16        `json:"ports,omitempty"`
+	Tmp          string          `json:"tmp,omitempty"`  // open: the call's TMPDIR
+	Exit         *int            `json:"exit,omitempty"` // exec: the command's exit code
+	Stopped      []string        `json:"stopped,omitempty"`
+	Log          []string        `json:"log,omitempty"` // up to eight log lines after a failure
+	Text         string          `json:"text,omitempty"`
+	Owned        []Owned         `json:"owned,omitempty"` // owns
+	Body         json.RawMessage `json:"body,omitempty"`  // api
+}
+
+// Owned is one leased pid as owns answers it: the lease, and the owner the
+// kill guard compares, a call's lease naming its call's owner.
+type Owned struct {
+	Pid   int          `json:"pid"`
+	Lease core.LeaseID `json:"lease"`
+	Owner string       `json:"owner"`
+}
+
+// Line is o as `lease owns` prints it: "<pid> <lease-id> <owner>".
+func (o Owned) Line() string { return strconv.Itoa(o.Pid) + " " + string(o.Lease) + " " + o.Owner }
+
+// ParseOwned reads a line Line printed.
+func ParseOwned(line string) (Owned, bool) {
+	f := strings.Fields(line)
+	if len(f) != 3 {
+		return Owned{}, false
+	}
+	pid, err := strconv.Atoi(f[0])
+	if err != nil || pid <= 0 {
+		return Owned{}, false
+	}
+	return Owned{Pid: pid, Lease: core.LeaseID(f[1]), Owner: f[2]}, true
 }
 
 // Conn is one socket connection. Reads collect file descriptors passed by
@@ -124,10 +143,10 @@ type Conn struct {
 
 func NewConn(c *net.UnixConn) *Conn { return &Conn{c: c} }
 
-func (c *Conn) Close() error       { return c.c.Close() }
-func (c *Conn) Raw() *net.UnixConn { return c.c }
+func (c *Conn) Close() error { return c.c.Close() }
 
-// Read returns the next line's object decoded into v.
+// Read returns the next line's object decoded into v; io.EOF once the peer
+// closed, else the read's own error.
 func (c *Conn) Read(v any) error {
 	for {
 		if i := indexNL(c.buf); i >= 0 {
@@ -152,18 +171,15 @@ func (c *Conn) Read(v any) error {
 			}
 		}
 		c.buf = append(c.buf, b[:n]...)
-		if err != nil {
-			if n > 0 {
-				continue
-			}
-			if errors.Is(err, io.EOF) || n == 0 {
-				return io.EOF
-			}
+		switch {
+		case n > 0:
+			continue // a line may be whole; an error comes again at the next read
+		case errors.Is(err, io.EOF):
+			return io.EOF // Linux wraps the peer's close in an OpError ("read unix …: EOF"), macOS does not
+		case err != nil:
 			return err
 		}
-		if n == 0 {
-			return io.EOF
-		}
+		return io.EOF // a read of nothing: the peer closed
 	}
 }
 

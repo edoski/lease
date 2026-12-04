@@ -12,14 +12,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/internal/check"
 	"github.com/edoski/lease/journal"
 )
 
@@ -29,10 +27,10 @@ func main() {
 	runs := flag.Int("runs", 3, "runs, alternating the two modes")
 	flag.Parse()
 	if *dir == "" {
-		fail("-dir is required")
+		check.Fatal("-dir is required")
 	}
 	work, err := os.MkdirTemp(*dir, "lease-fsyncbench-")
-	check(err)
+	check.Must(err)
 	defer os.RemoveAll(work)
 	l := eveLease()
 	path := filepath.Join(work, "journal")
@@ -41,17 +39,16 @@ func main() {
 		for _, sync := range []bool{false, true} {
 			os.Remove(path)
 			log, _, _, err := journal.Open(path)
-			check(err)
-			load := uptime()
+			check.Must(err)
+			load := check.LoadAvg()
 			d := make([]time.Duration, *n)
 			for i := range d {
 				l.Epoch++
 				t := time.Now()
-				check(log.Append([]core.Effect{core.JournalLease{Lease: l, Sync: sync}}, sync))
+				check.Must(log.Append([]core.Effect{core.JournalLease{Lease: l, Sync: sync}}, sync))
 				d[i] = time.Since(t)
 			}
-			check(log.Close())
-			slices.Sort(d)
+			check.Must(log.Close())
 			mode := "append"
 			if sync {
 				mode = "append+fsync"
@@ -63,7 +60,7 @@ func main() {
 				}
 			}
 			fmt.Printf("run %d %-13s p50 %7.3f ms  p90 %7.3f ms  p99 %7.3f ms  max %7.3f ms  >20ms %d  load %s → %s\n",
-				r, mode, ms(d[len(d)/2]), ms(d[len(d)*9/10]), ms(d[len(d)*99/100]), ms(d[len(d)-1]), over, load, uptime())
+				r, mode, ms(check.Quantile(d, .5)), ms(check.Quantile(d, .9)), ms(check.Quantile(d, .99)), ms(check.Quantile(d, 1)), over, load, check.LoadAvg())
 		}
 	}
 }
@@ -71,9 +68,9 @@ func main() {
 // eveLease is eve's sandbox, frozen and recorded ready with its steps up.
 func eveLease() core.Lease {
 	src, err := os.ReadFile("recipes/eve.lease.toml")
-	check(err)
+	check.Must(err)
 	f, err := core.ParseRecipes(src)
-	check(err)
+	check.Must(err)
 	in := core.FreezeInput{
 		Name: "sandbox", PATH: "/usr/bin:/bin", Resolve: map[string]core.AbsPath{},
 		Checkout: "/Users/edo/.t3/worktrees/eve/t3-ab12", Home: "/Users/edo", Layout: core.Layout{Root: "/Users/edo/.lease", SocketLimit: 100},
@@ -82,9 +79,9 @@ func eveLease() core.Lease {
 		in.Resolve[p] = core.AbsPath("/opt/homebrew/bin/" + p)
 	}
 	plan, ident, err := f.Freeze(in)
-	check(err)
+	check.Must(err)
 	owner, err := core.ParseOwner("t3:thread/9f1c2d3e-4b5a-6789-abcd-ef0123456789")
-	check(err)
+	check.Must(err)
 	l := core.Lease{
 		ID: "sandbox-k1z9p", Name: "sandbox", Owner: owner, Ident: ident, Key: "k1z9p", Plan: plan,
 		Holds: map[core.Holder]struct{}{}, Added: map[string]core.Added{}, Runs: make([]core.StepRun, len(plan.Steps)),
@@ -104,34 +101,11 @@ func eveLease() core.Lease {
 	}
 	for _, name := range []string{"web", "server", "worker", "egress", "fakes"} {
 		l.Added[name] = core.Added{
-			Step: core.Proc{Name: name, Exe: "/opt/homebrew/bin/node", Argv: []core.Word{"/opt/homebrew/bin/node", "dist/" + core.Word(name) + ".js"}, ReadyWithin: 600, StopSignal: "TERM", Ready: core.ProbeNone{}},
+			Step: core.Proc{Name: name, Exe: "/opt/homebrew/bin/node", Argv: []core.Word{core.Text("/opt/homebrew/bin/node"), core.Text("dist/" + name + ".js")}, ReadyWithin: 600, StopSignal: "TERM", Ready: core.ProbeNone{}},
 			Run:  core.ProcUp{H: core.ProcHandle{Pid: 51300, StartUs: 1764500000000001}, Since: 1},
 		}
 	}
 	return l
 }
 
-func uptime() string {
-	out, err := exec.Command("uptime").Output()
-	if err != nil {
-		return "?"
-	}
-	s := strings.TrimSpace(string(out))
-	if i := strings.LastIndex(s, ": "); i >= 0 {
-		s = s[i+2:]
-	}
-	return strings.Fields(strings.ReplaceAll(s, ",", " "))[0]
-}
-
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
-
-func check(err error) {
-	if err != nil {
-		fail("%v", err)
-	}
-}
-
-func fail(format string, a ...any) {
-	fmt.Fprintf(os.Stderr, "fsyncbench: "+format+"\n", a...)
-	os.Exit(2)
-}

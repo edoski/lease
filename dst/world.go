@@ -2,11 +2,13 @@ package dst
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/journal"
+	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/world"
 )
 
@@ -54,6 +56,15 @@ type World struct {
 	inputs   map[string]uint64 // a job's inputs content, by job name
 	toolGone map[string]bool
 	plans    map[string][]byte // each lease folder's plan.json, by key
+
+	// a kill fails: the next killFails ones, and every one before killFailsUntil
+	killFails      int
+	killFailsUntil core.Instant
+	// an object's stop or destroy fails, as an engine that is down or
+	// times out: the next engineFails ones, and every one before
+	// engineFailsUntil
+	engineFails      int
+	engineFailsUntil core.Instant
 }
 
 func newWorld(s *Sim) *World {
@@ -121,56 +132,65 @@ func (w *World) stale(h core.ProcHandle, p *wproc) {
 }
 
 // memberOf is Platform.MemberOf: a stamp the daemon recorded, else a readable
-// TMPDIR under the lease root.
+// TMPDIR under the lease root. Of the leases recording p's handle, the
+// first by ID names it, as a walk in ID order would, with nothing sorted:
+// it runs for every process at every member read.
 func (w *World) memberOf(p *wproc) (core.Mark, bool) {
 	if st := w.sim.st; st != nil {
-		for _, l := range sortedLeases(st) {
-			for i, run := range l.Runs {
-				for _, h := range handlesOf(run) {
-					if h.Same(w.handle(p)) {
-						w.stale(h, p)
-						return core.LeaseMark{ID: l.ID, Step: l.Plan.Steps[i].StepName()}, true
-					}
-				}
+		self := w.handle(p)
+		var m core.LeaseMark
+		var at core.ProcHandle
+		for _, l := range st.Leases {
+			if m.ID != "" && l.ID > m.ID {
+				continue
 			}
-			for _, name := range sortedNames(l.Added) {
-				for _, h := range handlesOf(l.Added[name].Run) {
-					if h.Same(w.handle(p)) {
-						w.stale(h, p)
-						return core.LeaseMark{ID: l.ID, Step: name}, true
-					}
-				}
+			if step, h, ok := recorded(l, self); ok {
+				m, at = core.LeaseMark{ID: l.ID, Step: step}, h
 			}
+		}
+		if m.ID != "" {
+			w.stale(at, p)
+			return m, true
 		}
 	}
 	return w.markOfTmp(p.tmpdir)
 }
 
+// recorded is the step of l whose run records self: the first step in
+// order, else the added proc first by name.
+func recorded(l *core.Lease, self core.ProcHandle) (string, core.ProcHandle, bool) {
+	for i, run := range l.Runs {
+		if h, ok := handleOf(run); ok && h.Same(self) {
+			return l.Plan.Steps[i].StepName(), h, true
+		}
+	}
+	var name string
+	var at core.ProcHandle
+	for n, a := range l.Added {
+		if h, ok := handleOf(a.Run); ok && h.Same(self) && (name == "" || n < name) {
+			name, at = n, h
+		}
+	}
+	return name, at, name != ""
+}
+
+// markOfTmp reads a TMPDIR by the platform's own rule (platform.MarkOfTmp).
 func (w *World) markOfTmp(tmp string) (core.Mark, bool) {
-	rest, ok := strings.CutPrefix(tmp, string(root)+"/")
+	t, ok := platform.MarkOfTmp(root, tmp)
 	if !ok {
 		return nil, false
 	}
-	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
-	if len(parts) == 2 && parts[0] == "c" {
-		return core.CallMark{ID: core.CallID(parts[1])}, true
-	}
-	if len(parts) == 3 && parts[1] == "tmp" {
-		if id, ok := w.sim.leaseByKey(core.Key(parts[0])); ok {
-			return core.LeaseMark{ID: id, Step: parts[2]}, true
-		}
-	}
-	return nil, false
+	return platform.MarkOf(t, w.sim.leaseByKey)
 }
 
-func handlesOf(run core.StepRun) []core.ProcHandle {
+func handleOf(run core.StepRun) (core.ProcHandle, bool) {
 	switch run := run.(type) {
 	case core.ProcUp:
-		return []core.ProcHandle{run.H}
+		return run.H, true
 	case core.ProcDown:
-		return []core.ProcHandle{run.Last}
+		return run.Last, true
 	default:
-		return nil
+		return core.ProcHandle{}, false
 	}
 }
 
@@ -198,6 +218,34 @@ func (w *World) kill(ps []*wproc, why string) {
 		w.exit(p)
 		w.sim.watchExit(p)
 	}
+}
+
+// tryKill is Platform.Kill where its failure reaches the core, as a signal
+// the OS refuses or processes that survive KILL do: under the fault it
+// kills nothing and returns the stop's failure.
+func (w *World) tryKill(ps []*wproc, why string) *core.Cause {
+	if len(ps) > 0 && (w.killFails > 0 || w.sim.now < w.killFailsUntil) {
+		w.killFails = max(w.killFails-1, 0)
+		w.sim.Stats.KillsFailed++
+		return &core.Cause{Kind: core.KindStopFailed, Line: fmt.Sprintf("%d processes survive KILL", len(ps))}
+	}
+	w.kill(ps, why)
+	return nil
+}
+
+// tryEngine is a driver's Stop or Destroy of objs where its failure reaches
+// the core: under the fault it leaves every object as it was and returns
+// the stop's failure; else it runs do on each.
+func (w *World) tryEngine(objs []*wobj, what string, do func(*wobj)) *core.Cause {
+	if len(objs) > 0 && (w.engineFails > 0 || w.sim.now < w.engineFailsUntil) {
+		w.engineFails = max(w.engineFails-1, 0)
+		w.sim.Stats.EngineFailed++
+		return &core.Cause{Kind: core.KindStopFailed, Line: fmt.Sprintf("the engine refused the %s of %d objects", what, len(objs))}
+	}
+	for _, o := range objs {
+		do(o)
+	}
+	return nil
 }
 
 func (p *wproc) describe() string {
@@ -241,7 +289,7 @@ func (w *World) rmdir(d core.DirMade, key core.Key) {
 func (w *World) sweep(key core.Key) {
 	delete(w.plans, string(key))
 	prefix := fmt.Sprintf("%s/%s/", root, key)
-	for _, path := range sortedKeys(w.folders) {
+	for _, path := range slices.Sorted(maps.Keys(w.folders)) {
 		if strings.HasPrefix(path+"/", prefix) || path+"/" == prefix {
 			delete(w.folders, path)
 		}
@@ -317,30 +365,26 @@ func (w *World) Leftovers() (world.Leftovers, error) {
 			out.Leases[k] = nil
 		}
 	}
-	for _, path := range sortedKeys(w.folders) {
+	for _, path := range slices.Sorted(maps.Keys(w.folders)) {
 		if rest, ok := strings.CutPrefix(path, string(root)+"/"); ok {
 			add(core.Key(strings.SplitN(rest, "/", 2)[0]), "")
 		}
 	}
-	for _, k := range sortedKeys(w.plans) {
+	for _, k := range slices.Sorted(maps.Keys(w.plans)) {
 		add(core.Key(k), "")
 	}
 	for _, pid := range sortedPids(w.procs) {
-		rest, ok := strings.CutPrefix(w.procs[pid].tmpdir, string(root)+"/")
-		if !ok {
-			continue
-		}
-		parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
-		switch {
-		case len(parts) == 2 && parts[0] == "c":
-			if !slices.Contains(out.Calls, core.CallID(parts[1])) {
-				out.Calls = append(out.Calls, core.CallID(parts[1]))
+		t, _ := platform.MarkOfTmp(root, w.procs[pid].tmpdir)
+		switch t := t.(type) {
+		case platform.CallTag:
+			if !slices.Contains(out.Calls, t.Call) {
+				out.Calls = append(out.Calls, t.Call)
 			}
-		case len(parts) == 3 && parts[1] == "tmp":
-			add(core.Key(parts[0]), parts[2])
+		case platform.StepTag:
+			add(t.Key, t.Step)
 		}
 	}
-	for _, ref := range sortedKeys(w.objects) {
+	for _, ref := range slices.Sorted(maps.Keys(w.objects)) {
 		o := w.objects[ref]
 		if o.foreign || !o.running {
 			continue
@@ -365,16 +409,7 @@ func sortedPids(m map[int]*wproc) []int {
 	return ks
 }
 
-func sortedKeys[V any](m map[string]V) []string {
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	slices.Sort(ks)
-	return ks
-}
-
-func sortedNames(m map[string]core.Added) []string { return sortedKeys(m) }
+func sortedNames(m map[string]core.Added) []string { return slices.Sorted(maps.Keys(m)) }
 
 func sortedLeases(st *core.State) []*core.Lease {
 	ids := make([]core.LeaseID, 0, len(st.Leases))

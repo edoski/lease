@@ -12,14 +12,19 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/platform/darwin"
 )
 
 // The riskiest assumption's hard case: another cluster's set already holds a
 // key in this cluster's range, which happens when two data folders are made
 // at nearly the same moment and get inodes a few apart. PostgreSQL skips
 // that key; the record must skip it too, include the set past inode+7, and
-// a delete after a KILL must leave the other set alone. Real Homebrew 17.
+// a delete after a KILL must leave the other set alone. Real Homebrew 17,
+// under LEASE_PG=1: it starts a postmaster and makes SysV ids.
 func TestSetsSkipAnotherClustersKey(t *testing.T) {
+	if os.Getenv("LEASE_PG") != "1" {
+		t.Skip("starts a real postmaster: LEASE_PG=1 runs it")
+	}
 	bin := "/opt/homebrew/opt/postgresql@17/bin"
 	if _, err := os.Stat(bin + "/postgres"); err != nil {
 		t.Skip("needs Homebrew's postgresql@17")
@@ -36,13 +41,13 @@ func TestSetsSkipAnotherClustersKey(t *testing.T) {
 	var st syscall.Stat_t
 	syscall.Stat(cluster, &st)
 	ino := int64(st.Ino)
-	decoy, ok := semget(ino+1, 1, 0o1000|0o2000|0o600) // IPC_CREAT|IPC_EXCL, as another cluster's set
+	decoy, ok := darwin.Semget(ino+1, 1, 0o1000|0o2000|0o600) // IPC_CREAT|IPC_EXCL, as another cluster's set
 	if !ok {
 		t.Skipf("key %#x is taken", ino+1)
 	}
-	defer semctl(decoy, 0, ipcRmID)
+	defer darwin.Semctl(decoy, 0, ipcRmID)
 
-	pm := exec.Command(bin+"/postgres", "-D", cluster, "-p", "29977", "-k", dir, "-c", "listen_addresses=")
+	pm := exec.Command(bin+"/postgres", "-D", cluster, "-p", "19977", "-k", dir, "-c", "listen_addresses=")
 	if err := pm.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -83,12 +88,12 @@ func TestSetsSkipAnotherClustersKey(t *testing.T) {
 	if err != nil || n != 8 {
 		t.Fatalf("reclaimed %d of 8: %v", n, err)
 	}
-	if id, ok := semget(ino+1, 0, 0); !ok || id != decoy {
+	if id, ok := darwin.Semget(ino+1, 0, 0); !ok || id != decoy {
 		t.Fatal("the delete removed the other cluster's set")
 	}
 	for _, id := range ids {
 		if id.Kind == 's' {
-			if _, ok := semget(id.Key, 0, 0); ok {
+			if _, ok := darwin.Semget(id.Key, 0, 0); ok {
 				t.Fatalf("set %#x left", id.Key)
 			}
 		}

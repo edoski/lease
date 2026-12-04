@@ -20,19 +20,25 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 		c := calls[i].Clone()
 		s.Calls[c.ID] = &c
 		for _, p := range c.Ports {
-			s.Ports[p] = Claim{Call: c.ID}
+			s.Ports[p] = ClaimedByCall{c.ID}
 		}
 	}
 	for _, id := range sortedCalls(s) {
-		if _, held := s.Calls[id].Quiet.(QuietHeld); held {
-			s.QuietQ = append(s.QuietQ, id)
+		switch s.Calls[id].Admission.(type) {
+		case QuietWaiting:
+			s.Queue = append(s.Queue, id)
+		case Light, QuietHeld:
 		}
 	}
-	for _, id := range sortedCalls(s) {
-		if _, waiting := s.Calls[id].Quiet.(QuietWaiting); waiting {
-			s.QuietQ = append(s.QuietQ, id)
+	slices.SortStableFunc(s.Queue, func(a, b CallID) int { // urgent first, then by Opened (I19)
+		if ahead(s.Calls[a], s.Calls[b]) {
+			return -1
 		}
-	}
+		if ahead(s.Calls[b], s.Calls[a]) {
+			return 1
+		}
+		return 0
+	})
 	for i := range leases {
 		l := leases[i].Clone()
 		s.Leases[l.ID] = &l
@@ -41,7 +47,7 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 		}
 		for j, run := range l.Runs {
 			if c, ok := run.(PortClaimed); ok {
-				s.Ports[c.Port] = Claim{Lease: l.ID}
+				s.Ports[c.Port] = ClaimedByLease{l.ID}
 			}
 			if up, ok := run.(ProcUp); ok && !obs.Alive[up.H] { // guard:I13
 				l.Runs[j] = ProcDown{Last: up.H, SysV: up.SysV}
@@ -51,7 +57,7 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 		for _, name := range sortedAdded(&l) {
 			switch run := l.Added[name].Run.(type) {
 			case PortClaimed:
-				s.Ports[run.Port] = Claim{Lease: l.ID}
+				s.Ports[run.Port] = ClaimedByLease{l.ID}
 			case ProcUp:
 				if !obs.Alive[run.H] {
 					l.Added[name] = Added{Step: l.Added[name].Step, Run: ProcDown{Last: run.H}}
@@ -87,14 +93,18 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 // lost: the start in flight when the daemon died may have left processes or
 // an object behind, so its step is recorded as one that ran.
 func lost(l *Lease) {
-	i := -1
 	switch st := l.State.(type) {
 	case Starting:
-		i = st.Next
+		mayRun(l, st.Next)
 	case Shedding:
-		i = st.Next
-	case Ready, Degraded, Failed, Shed, Deleting:
+		mayRun(l, st.Next)
+	case Checking, Ready, Degraded, Failed, SheddingAdded, Shed, Deleting, Removing:
 	}
+}
+
+// mayRun records step i as one that may have left something running: the
+// next stop names it, and its next start is a restart, never a second copy.
+func mayRun(l *Lease, i int) {
 	if i < 0 || i >= len(l.Runs) {
 		return
 	}
@@ -114,14 +124,8 @@ func lost(l *Lease) {
 		return
 	}
 	switch l.Plan.Steps[i].(type) {
-	case Proc:
-		l.Runs[i] = ProcDown{}
-	case Job:
-		l.Runs[i] = JobDone{}
-	case Object:
-		l.Runs[i] = ObjectUp{Running: true}
-	case Template:
-		l.Runs[i] = Cloned{}
+	case Proc, Job, Object, Template:
+		l.Runs[i] = Lost{}
 	case Dir, Port, Need:
 	}
 }
@@ -130,28 +134,38 @@ func lost(l *Lease) {
 func (r *red) reissue(l *Lease) {
 	switch st := l.State.(type) {
 	case Starting:
-		if st.Next < len(l.Plan.Steps) {
-			if _, need := l.Plan.Steps[st.Next].(Need); !need {
-				r.startStep(l, st.Next, false)
-				return
-			}
+		if _, need := l.Plan.Steps[st.Next].(Need); !need {
+			r.startStep(l, st.Next, false)
+			return
 		}
+		r.next(l)
+	case Checking:
 		r.next(l)
 	case Shedding:
 		if needsStop(l, st.Next) {
 			r.stopStep(l, st.Next)
 			return
 		}
-		r.afterInFlight(l, st)
+		r.afterInFlight(l, st.Resume)
+	case SheddingAdded:
+		if len(addedRunning(l)) > 0 {
+			r.stopAddedProcs(l)
+			return
+		}
+		r.afterInFlight(l, st.Resume)
 	case Failed:
 		r.cleanup(l)
 	case Deleting:
-		if st.Next < 0 {
-			r.emit(l, RemoveLease{ID: l.ID, Key: l.Key})
-			return
+		if st.Stuck != nil {
+			r.set(l, Deleting{Next: st.Next}) // retried now
 		}
 		step := l.Plan.Steps[st.Next]
 		r.emit(l, DeleteStep{ID: l.ID, Key: l.Key, Index: st.Next, Step: step, Run: l.Runs[st.Next], Mark: LeaseMark{l.ID, step.StepName()}})
+	case Removing:
+		if st.Stuck != nil {
+			r.set(l, Removing{}) // retried now
+		}
+		r.emit(l, RemoveLease{ID: l.ID, Key: l.Key})
 	case Ready, Degraded, Shed:
 	}
 }

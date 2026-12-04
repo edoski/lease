@@ -2,7 +2,7 @@
 // the installer and the internal verbs (docs/design.md §4.1).
 //
 //	lease get [--for parent|root] [--max S] [--json] <recipe|kind|lease-id> [name=N] [k=v…] [--flag…]
-//	lease run [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet] [--max S] -- <cmd…>
+//	lease run [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet [--urgent WHY]] [--max S] -- <cmd…>
 //	lease exec <lease> -- <cmd…>
 //	lease stop <lease>
 //	lease rm <lease>
@@ -15,9 +15,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -28,7 +30,6 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/daemon"
 	"github.com/edoski/lease/wire"
 )
 
@@ -60,7 +61,7 @@ func main() {
 	case "api":
 		os.Exit(api(args))
 	case "daemon":
-		if err := daemon.Main(daemon.Options{}); err != nil {
+		if err := runDaemon(); err != nil {
 			fmt.Fprintln(os.Stderr, "lease daemon:", err)
 			os.Exit(1)
 		}
@@ -76,14 +77,14 @@ func main() {
 	case "-h", "--help", "help":
 		usage()
 	default:
-		fail(wire.ExitRefused, fmt.Sprintf("refused: no verb %s; next: lease get, run, exec, stop, rm, ls, why or logs", verb), nil)
+		refused("no verb "+verb, "lease get, run, exec, stop, rm, ls, why or logs")
 	}
 }
 
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   lease get [--for parent|root] [--max S] [--json] <recipe|kind|lease-id> [name=N] [k=v…] [--flag…]
-  lease run [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet] [--max S] -- <cmd…>
+  lease run [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet [--urgent WHY]] [--max S] -- <cmd…>
   lease exec <lease> -- <cmd…>
   lease stop <lease>
   lease rm <lease>
@@ -94,20 +95,48 @@ func usage() {
 	os.Exit(2)
 }
 
-// fail prints the one error line and up to eight log lines, then exits.
-func fail(code int, line string, log []string) {
-	failLine(line, log)
-	os.Exit(code)
-}
-
-func failLine(line string, log []string) {
-	fmt.Fprintln(os.Stderr, "lease: "+line)
+// printRefusal prints a failure as agents read it (§4.2): the one line
+// `lease: <class>: <cause>; next: <command>`, then up to eight log lines.
+// Every failure the CLI reports is printed here.
+func printRefusal(rf *core.Refusal, log []string) {
+	fmt.Fprintln(os.Stderr, rf.Line())
 	for i, l := range log {
 		if i == 8 {
 			break
 		}
 		fmt.Fprintln(os.Stderr, "| "+l)
 	}
+}
+
+// refuse prints rf and exits with its class's code (§4.1).
+func refuse(rf *core.Refusal) {
+	printRefusal(rf, nil)
+	os.Exit(rf.Class.Exit())
+}
+
+// refused refuses the CLI's own arguments or setup.
+func refused(cause, next string) {
+	refuse(&core.Refusal{Class: core.ClassRefused, Cause: cause, Next: next})
+}
+
+// failed prints a reply's refusal and is its exit code.
+func failed(rep wire.Reply) int {
+	printRefusal(rep.Refusal, rep.Log)
+	return rep.Refusal.Class.Exit()
+}
+
+// exitRunFailed is what run and exec exit with when the lease failed before
+// the command could run (§4.1).
+const exitRunFailed = 125
+
+// callFailed is failed for run and exec, whose own exit codes are the
+// command's: still waiting is 3, any other failure 125.
+func callFailed(rep wire.Reply) int {
+	printRefusal(rep.Refusal, rep.Log)
+	if rep.Refusal.Class == core.ClassWaiting {
+		return rep.Refusal.Class.Exit()
+	}
+	return exitRunFailed
 }
 
 // ---------- the connection ----------
@@ -123,11 +152,11 @@ type client struct {
 func newClient() *client {
 	root, err := config.Root()
 	if err != nil {
-		fail(wire.ExitUnavailable, "unavailable: "+err.Error(), nil)
+		refuse(core.Refuse(core.ClassUnavailable, "%v", err))
 	}
 	cfg, err := config.Load(root)
 	if err != nil {
-		fail(wire.ExitRefused, "refused: "+err.Error(), nil)
+		refused(err.Error(), "")
 	}
 	return &client{root: root, cfg: cfg}
 }
@@ -155,7 +184,7 @@ func (c *client) dial() error {
 }
 
 func (c *client) unavailable(err error) {
-	fail(wire.ExitUnavailable, fmt.Sprintf("unavailable: the daemon at %s: %v; next: lease setup", config.Socket(c.root), err), nil)
+	refuse(&core.Refusal{Class: core.ClassUnavailable, Cause: fmt.Sprintf("the daemon at %s: %v", config.Socket(c.root), err), Next: "lease setup"})
 }
 
 // do sends r and returns its first reply. A connection the daemon dropped
@@ -263,28 +292,34 @@ func parse(args []string, valued map[string]bool) (parsed, error) {
 	return p, nil
 }
 
-func maxFlag(p parsed) float64 {
-	if v, ok := p.flags["max"]; ok {
-		f, err := strconv.ParseFloat(v, 64)
-		if err == nil {
-			return f
-		}
-	}
-	return 0
+// seconds reads --max: a number of seconds over 0. ok is false for any
+// other value, which the verb refuses rather than read as the default.
+func seconds(v string) (float64, bool) {
+	f, err := strconv.ParseFloat(v, 64)
+	return f, err == nil && f > 0 && !math.IsInf(f, 0)
 }
+
+// badMax refuses a --max that is no number of seconds over 0.
+func badMax(next string) { refused("bad params: --max takes seconds, a number over 0", next) }
 
 func get(args []string) int {
 	p, err := parse(args, map[string]bool{"for": true, "max": true})
 	if err != nil || p.target == "" {
-		fail(wire.ExitRefused, fmt.Sprintf("refused: bad params: %v; next: lease get <recipe|kind|lease-id> [k=v…]", errOr(err, "no target")), nil)
+		refused("bad params: "+errOr(err, "no target"), "lease get <recipe|kind|lease-id> [k=v…]")
+	}
+	max := 0.0
+	if v, ok := p.flags["max"]; ok {
+		if max, ok = seconds(v); !ok {
+			badMax("lease get <recipe|kind|lease-id> [k=v…]")
+		}
 	}
 	c := newClient()
 	owner := c.owner()
 	if owner == "" {
-		fail(wire.ExitRefused, "refused: no owner (LEASE_OWNER and T3CODE_THREAD_ID are unset); next: lease run "+p.target+" -- <cmd>", nil)
+		refused(c.cfg.NoOwner(), "lease run "+p.target+" -- <cmd>")
 	}
 	ctx := context()
-	rep := c.do(&wire.Request{Op: wire.OpGet, Owner: owner, For: p.flags["for"], Target: p.target, Params: p.params, Args: p.args, Max: maxFlag(p), Ctx: ctx}, nil, nil)
+	rep := c.do(&wire.Request{Op: wire.OpGet, Owner: owner, For: p.flags["for"], Target: p.target, Params: p.params, Args: p.args, Max: max, Ctx: ctx}, nil, nil)
 	_, js := p.flags["json"]
 	return printGet(rep, js)
 }
@@ -298,15 +333,14 @@ func errOr(err error, s string) string {
 
 // printGet prints a get's KEY=VALUE lines, or its failure.
 func printGet(rep wire.Reply, js bool) int {
-	if rep.Code != wire.ExitOK {
+	if rep.Refusal != nil {
 		if js {
-			printJSON(rep)
+			printJSON(getJSON(rep))
 		}
-		failLine(rep.Line, rep.Log)
-		return rep.Code
+		return failed(rep)
 	}
 	if js {
-		printJSON(rep)
+		printJSON(getJSON(rep))
 		return 0
 	}
 	var b strings.Builder
@@ -316,14 +350,51 @@ func printGet(rep wire.Reply, js bool) int {
 	for _, w := range rep.Warn {
 		b.WriteString("WARN=" + w + "\n")
 	}
-	b.WriteString("READY=" + strings.ReplaceAll(rep.Ready, " ", "_") + " LOAD=" + rep.Load + "\n")
+	b.WriteString("READY=" + strings.ReplaceAll(readyText(rep), " ", "_") + " LOAD=" + loadText(rep.Load) + "\n")
 	io.WriteString(os.Stdout, b.String())
 	return 0
 }
 
+// readyText is how a get's lease became ready: "reused", or "started 1.2s".
+func readyText(rep wire.Reply) string {
+	if rep.Reused {
+		return "reused"
+	}
+	return fmt.Sprintf("started %.1fs", rep.ReadySeconds)
+}
+
+// loadText is a reply's load, "9.8/12"; "" when it carries none.
+func loadText(l *core.LoadStamp) string {
+	if l == nil {
+		return ""
+	}
+	return l.String()
+}
+
+// getOut is the document `lease get --json` prints, field for field.
+type getOut struct {
+	ID      uint64        `json:"id"`
+	Refusal *core.Refusal `json:"refusal,omitempty"`
+	Lease   string        `json:"lease,omitempty"`
+	Exports [][2]string   `json:"exports,omitempty"`
+	Warn    []string      `json:"warn,omitempty"`
+	Ready   string        `json:"ready,omitempty"` // as READY= says it, with a space
+	Load    string        `json:"load,omitempty"`  // as LOAD= says it
+	Ports   []uint16      `json:"ports,omitempty"`
+	Log     []string      `json:"log,omitempty"`
+}
+
+func getJSON(rep wire.Reply) getOut {
+	out := getOut{ID: rep.ID, Refusal: rep.Refusal, Lease: rep.Lease, Exports: rep.Exports, Warn: rep.Warn, Load: loadText(rep.Load), Ports: rep.Ports, Log: rep.Log}
+	if rep.Refusal == nil {
+		out.Ready = readyText(rep)
+	}
+	return out
+}
+
 func stopRm(verb string, args []string) int {
 	if len(args) != 1 {
-		fail(wire.ExitRefused, "refused: bad params; next: lease "+verb+" <lease>", nil)
+		refused("bad params", "lease "+verb+" <lease>")
 	}
 	c := newClient()
 	op := wire.OpStop
@@ -331,13 +402,12 @@ func stopRm(verb string, args []string) int {
 		op = wire.OpRm
 	}
 	rep := c.do(&wire.Request{Op: op, Owner: c.owner(), Target: args[0]}, nil, nil)
-	if c.retried && verb == "rm" && rep.Code == wire.ExitRefused && strings.HasPrefix(rep.Line, "gone:") {
+	if c.retried && verb == "rm" && rep.Refusal != nil && rep.Refusal.Class == core.ClassGone {
 		fmt.Println("REMOVED=" + args[0]) // the first send removed it before the daemon restarted
 		return 0
 	}
-	if rep.Code != wire.ExitOK {
-		failLine(rep.Line, rep.Log)
-		return rep.Code
+	if rep.Refusal != nil {
+		return failed(rep)
 	}
 	fmt.Println(rep.Text)
 	return 0
@@ -347,13 +417,16 @@ func ls(args []string) int {
 	c := newClient()
 	all := len(args) > 0 && (args[0] == "--all" || args[0] == "-a")
 	rep := c.do(&wire.Request{Op: wire.OpLs, Owner: c.owner(), All: all}, nil, nil)
+	if rep.Refusal != nil {
+		return failed(rep)
+	}
 	fmt.Print(rep.Text)
-	return rep.Code
+	return 0
 }
 
 func why(args []string) int {
 	if len(args) != 1 {
-		fail(wire.ExitRefused, "refused: bad params; next: lease why <lease|pid|port|path>", nil)
+		refused("bad params", "lease why <lease|pid|port|path>")
 	}
 	what := args[0]
 	if strings.ContainsAny(what, "/.~") {
@@ -364,16 +437,23 @@ func why(args []string) int {
 	c := newClient()
 	rep := c.do(&wire.Request{Op: wire.OpWhy, Owner: c.owner(), What: what}, nil, nil)
 	fmt.Print(rep.Text)
-	return rep.Code
+	return 0
 }
 
 func logs(args []string) int {
 	r := &wire.Request{Op: wire.OpLogs}
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
-		case a == "--tail" && i+1 < len(args):
-			i++
-			r.Tail, _ = strconv.Atoi(args[i])
+		case a == "--tail":
+			n := 0
+			if i+1 < len(args) {
+				i++
+				n, _ = strconv.Atoi(args[i])
+			}
+			if n < 1 {
+				refused("bad params: --tail takes a number of lines over 0", "lease logs <lease> [step] [--tail N] [--grep TEXT]")
+			}
+			r.Tail = n
 		case a == "--grep" && i+1 < len(args):
 			i++
 			r.Grep = args[i]
@@ -382,18 +462,17 @@ func logs(args []string) int {
 		case r.Step == "":
 			r.Step = a
 		default:
-			fail(wire.ExitRefused, "refused: bad params; next: lease logs <lease> [step] [--tail N] [--grep TEXT]", nil)
+			refused("bad params", "lease logs <lease> [step] [--tail N] [--grep TEXT]")
 		}
 	}
 	if r.Target == "" {
-		fail(wire.ExitRefused, "refused: bad params; next: lease logs <lease> [step]", nil)
+		refused("bad params", "lease logs <lease> [step]")
 	}
 	c := newClient()
 	r.Owner = c.owner()
 	rep := c.do(r, nil, nil)
-	if rep.Code != wire.ExitOK {
-		fmt.Fprint(os.Stderr, rep.Text)
-		return rep.Code
+	if rep.Refusal != nil {
+		return failed(rep)
 	}
 	fmt.Print(rep.Text)
 	return 0
@@ -423,24 +502,28 @@ func owns(args []string) int {
 	}
 	var rep wire.Reply
 	if wc.Read(&rep) == nil {
-		fmt.Print(rep.Text)
+		for _, o := range rep.Owned {
+			fmt.Println(o.Line())
+		}
 	}
 	return 0
 }
 
 func api(args []string) int {
 	if len(args) < 1 {
-		fail(wire.ExitRefused, "refused: bad params; next: lease api <method> '<json>'", nil)
+		refused("bad params", "lease api <method> '<json>'")
 	}
 	body := "{}"
 	if len(args) > 1 {
 		body = args[1]
 	}
+	if !json.Valid([]byte(body)) {
+		refused("bad params: the body is not JSON", "lease api <method> '<json>'")
+	}
 	c := newClient()
 	rep := c.do(&wire.Request{Op: wire.OpAPI, Method: args[0], Body: []byte(body)}, nil, nil)
-	if rep.Code != wire.ExitOK {
-		failLine(rep.Line, rep.Log)
-		return rep.Code
+	if rep.Refusal != nil {
+		return failed(rep)
 	}
 	os.Stdout.Write(append(rep.Body, '\n'))
 	return 0
@@ -451,5 +534,5 @@ func state(_ []string) int {
 	c := newClient()
 	rep := c.do(&wire.Request{Op: wire.OpState}, nil, nil)
 	os.Stdout.Write(append(rep.Body, '\n'))
-	return rep.Code
+	return 0
 }

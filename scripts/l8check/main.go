@@ -19,8 +19,9 @@
 //     killed, nothing left after.
 //   - quiet: Daedalus's check: a quiet call runs a lease get, a nested
 //     lease run, Chrome and ffmpeg inside its tree without waiting on
-//     itself; a plain lease run waits for it; a process outside lease
-//     does not.
+//     itself; a plain lease run waits on it at most LightWaitMax, then
+//     runs beside it, and the quiet call's end counts it; a process outside
+//     lease does not wait.
 //   - bench: the ready get, p50 ≤ 10 ms and p99 ≤ 20 ms (eve's sandbox with
 //     -eve, else a server recipe).
 //   - eve, gtm: their recipes from recipes/, in the scratch checkouts given,
@@ -45,6 +46,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/internal/check"
 )
 
 var (
@@ -413,7 +417,7 @@ func legDropEnv(t *h) error {
 	id := kv(out, "LEASE")
 	key := id[strings.LastIndexByte(id, '-')+1:]
 	envFile := filepath.Join(t.root, key, "data", "env")
-	step, err := waitFile(envFile, 10*time.Second)
+	step, err := check.WaitFile(envFile, 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -426,7 +430,7 @@ func legDropEnv(t *h) error {
 	if err != nil {
 		return fmt.Errorf("client spawn: %v: %s", err, api)
 	}
-	sp, err := waitFile(spawned, 10*time.Second)
+	sp, err := check.WaitFile(spawned, 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -445,15 +449,6 @@ func legDropEnv(t *h) error {
 	}
 	fmt.Println("  T3CODE_THREAD_ID and L8C_DROP absent from a step's, an exec's and a client spawn's environment")
 	return nil
-}
-
-func waitFile(path string, d time.Duration) (string, error) {
-	for deadline := time.Now().Add(d); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		if b, err := os.ReadFile(path); err == nil && len(b) > 0 && bytes.HasSuffix(b, []byte("\n")) {
-			return string(b), nil
-		}
-	}
-	return "", fmt.Errorf("%s never written", path)
 }
 
 func legShedPort(t *h) error {
@@ -837,6 +832,11 @@ func legShadow(t *h) error {
 // ---------- quiet (Daedalus) ----------
 
 func legQuiet(t *h) error {
+	// the plain run must outlast its light window inside the quiet call's
+	// hold, or it starts as the quiet call ends and runs beside nothing
+	if min := time.Duration(core.LightWaitMax)*time.Second + 15*time.Second; *quietDur < min {
+		return fmt.Errorf("-quiet-for %v is too short: the plain run waits up to %ds, so the quiet call must last at least %v", *quietDur, core.LightWaitMax, min)
+	}
 	dir := filepath.Join(t.root, "quiet")
 	os.MkdirAll(dir, 0o700)
 	chrome := chromePath()
@@ -863,7 +863,8 @@ func legQuiet(t *h) error {
 		return err
 	}
 	time.Sleep(3 * time.Second)
-	// a render started as a plain lease run waits for the quiet call
+	// a plain lease run waits on the quiet call at most LightWaitMax
+	rOpen := time.Now()
 	r := exec.Command(t.bin, "run", "--max", "3600", "--", "/bin/sh", "-c", fmt.Sprintf("date +%%s > %s/render.start", dir))
 	r.Env, r.Dir = t.env, t.co
 	var rout bytes.Buffer
@@ -893,9 +894,16 @@ func legQuiet(t *h) error {
 	}
 	rs, _ := os.ReadFile(filepath.Join(dir, "render.start"))
 	rsec, _ := strconv.ParseInt(strings.TrimSpace(string(rs)), 10, 64)
-	qEnd := t0.Add(qd).Unix()
-	if rsec < qEnd-1 {
-		return fmt.Errorf("the plain run started at %d, before the quiet call ended at %d", rsec, qEnd)
+	// The quiet call's light window starts when it reaches the queue's head
+	// (its open, or its hold) and lasts LightWaitMax: the plain run, opened
+	// after it, waits the rest of that window, never more.
+	bound := int64(core.LightWaitMax)
+	least := bound - int64(rOpen.Sub(t0).Seconds()) - 2
+	if waited := rsec - rOpen.Unix(); waited < least || waited > bound+5 {
+		return fmt.Errorf("the plain run waited %ds on the quiet call, want %d to %ds", waited, least, bound+5)
+	}
+	if !strings.Contains(qout.String(), "WARN=quiet disturbed by 1 call") {
+		return fmt.Errorf("the quiet call's end does not count the plain run beside it: %s", qout.String())
 	}
 	for _, f := range []string{"get.out", "nested.out"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
@@ -914,8 +922,8 @@ func legQuiet(t *h) error {
 	if ff != "" {
 		extra = append(extra, "ffmpeg")
 	}
-	fmt.Printf("  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run started %ds after it ended; the outside render ran in %v; %s",
-		*quietDur, extra, qd.Round(time.Second), rsec-qEnd, oTook.Round(time.Millisecond), lastLine(qout.String()))
+	fmt.Printf("  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run waited %ds on it; the outside render ran in %v; %s",
+		*quietDur, extra, qd.Round(time.Second), rsec-rOpen.Unix(), oTook.Round(time.Millisecond), lastLine(qout.String()))
 	return nil
 }
 
@@ -951,7 +959,7 @@ func legBench(t *h) error {
 	}
 	over := false
 	for r := 1; r <= *benchRuns; r++ {
-		load0 := loadavg()
+		load0 := check.LoadAvg()
 		var ds []time.Duration
 		for i := 0; i < *benchN; i++ {
 			cmd := exec.Command(t.bin, "get", target)
@@ -964,14 +972,13 @@ func legBench(t *h) error {
 			}
 			ds = append(ds, d)
 		}
-		slices.Sort(ds)
-		p := func(q float64) time.Duration { return ds[min(len(ds)-1, int(q*float64(len(ds))))] }
+		p := func(q float64) time.Duration { return check.Quantile(ds, q) }
 		v := "ok"
 		if p(0.5) > 10*time.Millisecond || p(0.99) > 20*time.Millisecond {
 			v, over = "OVER", true
 		}
 		fmt.Printf("  %s run %d: n=%d p50=%.2fms p99=%.2fms max=%.2fms load %s→%s/%d %s\n", target, r, *benchN,
-			ms(p(0.5)), ms(p(0.99)), ms(ds[len(ds)-1]), load0, loadavg(), runtime.NumCPU(), v)
+			ms(p(0.5)), ms(p(0.99)), ms(p(1)), load0, check.LoadAvg(), runtime.NumCPU(), v)
 	}
 	if over && *benchGate {
 		return errors.New("over the ready get's bound")
@@ -980,21 +987,6 @@ func legBench(t *h) error {
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
-
-func loadavg() string {
-	out, err := exec.Command("uptime").Output()
-	if err != nil {
-		return "?"
-	}
-	s := string(out)
-	if i := strings.Index(s, "load average"); i >= 0 {
-		f := strings.Fields(strings.NewReplacer(",", " ", ":", " ").Replace(s[i:]))
-		if len(f) >= 3 {
-			return f[2]
-		}
-	}
-	return "?"
-}
 
 // ---------- eve and gtm ----------
 

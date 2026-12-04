@@ -47,7 +47,7 @@ func names() ([]string, error) {
 }
 
 func kind(d *Driver) container.Kind {
-	return container.Kind{Driver: d, Root: "/tmp/lease-test", Platform: "linux/" + runtime.GOARCH}
+	return container.Kind{Driver: d, Platform: "linux/" + runtime.GOARCH}
 }
 
 func TestSuite(t *testing.T) {
@@ -88,14 +88,14 @@ func TestBuild(t *testing.T) {
 	l := drivertest.Lower(t, k, map[string]any{"build": map[string]any{"context": dir, "file": "Containerfile"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	if _, err := k.Start(ctx, l.Key, l.Mark, l.Spec); err != nil {
+	if _, err := k.StartObject(ctx, l.Key, l.Mark, l.Spec); err != nil {
 		t.Fatal(err)
 	}
-	defer k.Destroy(ctx, l.Key, l.Mark)
+	defer k.DestroyObject(ctx, l.Key, l.Mark)
 	if out, err := raw("exec", container.Name(l.Key, l.Mark.Step), "cat", "/built"); err != nil || strings.TrimSpace(string(out)) != "built" {
 		t.Fatalf("built image: %q %v", out, err)
 	}
-	if err := k.Destroy(ctx, l.Key, l.Mark); err != nil {
+	if err := k.DestroyObject(ctx, l.Key, l.Mark); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := raw("image", "inspect", container.Name(l.Key, l.Mark.Step)); err == nil {

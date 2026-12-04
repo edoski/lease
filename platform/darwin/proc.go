@@ -4,14 +4,21 @@ package darwin
 
 import (
 	"os"
+	"path/filepath"
 	"sync"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/platform"
 )
 
 const szomb = 5 // p_stat of a zombie: exited, not yet reaped
+
+// comm is the kernel's name for a process, at most 16 bytes.
+func comm(k *unix.KinfoProc) string {
+	return unix.ByteSliceToString(k.Proc.P_comm[:])
+}
 
 // startUs is a process's start time, the second half of its stamp.
 func startUs(k *unix.KinfoProc) int64 {
@@ -84,7 +91,7 @@ func newTable() *table {
 
 const pExec = 0x4000 // P_EXEC: the process exec'd since its fork
 
-func (t *table) read() ([]proc, error) {
+func (t *table) read() ([]platform.Proc, error) {
 	ks, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
 		return nil, err
@@ -94,7 +101,7 @@ func (t *table) read() ([]proc, error) {
 	seen := make(map[argsKey]bool, len(ks))
 	t.got = map[argsKey]args{}
 	keys := make([]argsKey, 0, len(ks)/2)
-	out := make([]proc, 0, len(ks)/2)
+	out := make([]platform.Proc, 0, len(ks)/2)
 	var miss []argsKey
 	for i := range ks {
 		k := &ks[i]
@@ -109,12 +116,15 @@ func (t *table) read() ([]proc, error) {
 		}
 		seen[key] = true
 		keys = append(keys, key)
-		out = append(out, proc{h: key.h, ppid: int(k.Eproc.Ppid), pgid: int(k.Eproc.Pgid)})
+		out = append(out, platform.Proc{H: key.h, Parent: int(k.Eproc.Ppid), Pgid: int(k.Eproc.Pgid), Name: comm(k)})
 	}
 	t.fill(miss)
 	for i, key := range keys {
 		a := t.got[key]
-		out[i].exe, out[i].env, out[i].tmpdir = a.exe, a.env, a.tmpdir
+		out[i].Exe, out[i].Env, out[i].Tmpdir = a.exe, a.env, a.tmpdir
+		if a.exe != "" {
+			out[i].Name = filepath.Base(a.exe) // ps's comm: p_comm is cut at 16 bytes
+		}
 	}
 	for key := range t.cache {
 		if !seen[key] {

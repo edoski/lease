@@ -21,11 +21,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/edoski/lease/owner"
 	"github.com/edoski/lease/t3"
+	"github.com/edoski/lease/t3/hooks"
+	"github.com/edoski/lease/t3/install"
 )
 
 func main() {
@@ -33,7 +36,18 @@ func main() {
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: lease-t3 [--db PATH] [phase OWNER… | ancestors OWNER | hook stamp | hook kill-guard | install --config PATH]")
 	}
-	flag.Parse()
+	if hookCall(os.Args[1:]) {
+		// Claude Code runs every hook on every Bash call, so a hook line with
+		// a typo or a stray flag must still exit 0 (see hook).
+		flag.CommandLine.Init("lease-t3", flag.ContinueOnError)
+		flag.CommandLine.SetOutput(io.Discard)
+		if flag.CommandLine.Parse(os.Args[1:]) != nil || len(flag.Args()) == 0 || flag.Arg(0) != "hook" {
+			fmt.Fprintln(os.Stderr, "lease-t3: unknown hook; use hook stamp or hook kill-guard")
+			return
+		}
+	} else {
+		flag.Parse()
+	}
 	args := flag.Args()
 	if len(args) == 0 {
 		serve(*db)
@@ -63,7 +77,7 @@ func main() {
 		if *config == "" {
 			usage()
 		}
-		changed, err := t3.Install(*config)
+		changed, err := install.Install(*config)
 		check(err)
 		if changed {
 			fmt.Println("lease-t3: added the owner entry and drop_env to", *config)
@@ -101,23 +115,34 @@ func hook(args []string) {
 	if err != nil {
 		return
 	}
-	var in t3.HookInput
+	var in hooks.HookInput
 	if json.Unmarshal(b, &in) != nil {
 		return
 	}
 	thread := os.Getenv("T3CODE_THREAD_ID")
-	var out t3.HookOutput
+	var out hooks.HookOutput
 	switch name {
 	case "stamp":
-		out = t3.Stamp(in, thread)
+		out = hooks.Stamp(in, thread)
 	case "kill-guard":
 		caller := os.Getenv("LEASE_OWNER")
 		if thread != "" {
 			caller = t3.Owner{Thread: thread, Agent: in.AgentID}.String()
 		}
-		out = t3.KillGuard(in, caller, run)
+		out = hooks.KillGuard(in, caller, run)
 	}
 	os.Stdout.Write(out.JSON())
+}
+
+// hookCall reports whether a command line means to run a hook: any word that
+// starts with "hook" makes it one, so a mistyped hook line never exits 2.
+func hookCall(args []string) bool {
+	for _, a := range args {
+		if strings.HasPrefix(strings.TrimLeft(a, "-"), "hook") {
+			return true
+		}
+	}
+	return false
 }
 
 // run runs a read-only resolver with a two-second bound, in its own process

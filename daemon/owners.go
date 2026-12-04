@@ -30,14 +30,13 @@ type owners struct {
 
 type source struct {
 	path    string
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
 	mu      sync.Mutex
-	next    int64
-	waiting map[int64]chan response
+	stdin   io.WriteCloser
+	next    uint64
+	waiting map[uint64]chan response
 	schemes []string
-	ready   chan struct{}
-	dead    bool
+	ready   chan struct{} // closed once this run has answered initialize, or has died
+	dead    bool          // no process runs: never started, or exited
 }
 
 // response is one source's answer to a request.
@@ -51,14 +50,34 @@ const sourceWait = 5 * time.Second // one RPC's bound
 func startOwners(d *Daemon) *owners {
 	o := &owners{d: d}
 	for _, p := range d.cfg.Owner.Sources {
-		s := &source{path: p, waiting: map[int64]chan response{}, ready: make(chan struct{})}
+		s := newSource(p)
 		o.srcs = append(o.srcs, s)
-		go s.run(d)
+		s.up(d)
 	}
 	return o
 }
 
-func (s *source) run(d *Daemon) {
+func newSource(path string) *source {
+	return &source{path: path, waiting: map[uint64]chan response{}, dead: true}
+}
+
+// up starts the source if no process of it runs, and returns its run's
+// ready channel. The daemon starts every source; after that, a batch that
+// needs a source that died is the event that starts it again (no timer).
+func (s *source) up(d *Daemon) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dead {
+		s.dead, s.stdin, s.schemes = false, nil, nil
+		s.ready = make(chan struct{})
+		go s.run(d, s.ready)
+	}
+	return s.ready
+}
+
+func (s *source) run(d *Daemon, ready chan struct{}) {
+	var once sync.Once
+	markReady := func() { once.Do(func() { close(ready) }) }
 	defer func() {
 		s.mu.Lock()
 		s.dead = true
@@ -67,11 +86,7 @@ func (s *source) run(d *Daemon) {
 			delete(s.waiting, id)
 		}
 		s.mu.Unlock()
-		select {
-		case <-s.ready:
-		default:
-			close(s.ready)
-		}
+		markReady()
 	}()
 	cmd := exec.Command(s.path)
 	cmd.Stderr = d.errw
@@ -87,44 +102,43 @@ func (s *source) run(d *Daemon) {
 		d.logf("owner source %s: %v", s.path, err)
 		return
 	}
-	s.cmd, s.stdin = cmd, stdin
+	s.mu.Lock()
+	s.stdin = stdin
+	s.mu.Unlock()
 	go func() {
-		res, err := s.call("initialize", owner.InitializeParams{Protocol: "lease-owner/1"})
+		res, err := s.call(owner.MethodInitialize, owner.InitializeParams{Protocol: owner.Protocol})
 		var init owner.InitializeResult
 		if err == nil {
 			err = json.Unmarshal(res, &init)
 		}
-		if err != nil || init.Protocol != "lease-owner/1" {
+		if err != nil || init.Protocol != owner.Protocol {
 			d.logf("owner source %s: initialize: %v %q", s.path, err, init.Protocol)
 			stdin.Close()
 			return
 		}
 		s.mu.Lock()
-		s.schemes = init.Schemes
+		if s.ready == ready { // still this run
+			s.schemes = init.Schemes
+		}
 		s.mu.Unlock()
-		close(s.ready)
+		markReady()
 	}()
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
 	for sc.Scan() {
-		var m struct {
-			ID     *int64          `json:"id"`
-			Method string          `json:"method"`
-			Result json.RawMessage `json:"result"`
-			Error  *owner.Error    `json:"error"`
-		}
+		var m owner.Incoming
 		if json.Unmarshal(sc.Bytes(), &m) != nil {
 			continue
 		}
-		if m.ID == nil {
-			if m.Method == "changed" {
+		if m.Method != "" { // a notification; ids start at 1, so a response always has one
+			if m.Method == owner.MethodChanged {
 				d.post(func() { d.deliver(core.Hint{}) })
 			}
 			continue
 		}
 		s.mu.Lock()
-		ch := s.waiting[*m.ID]
-		delete(s.waiting, *m.ID)
+		ch := s.waiting[m.ID]
+		delete(s.waiting, m.ID)
 		s.mu.Unlock()
 		if ch != nil {
 			ch <- response{result: m.Result, err: m.Error}
@@ -144,7 +158,8 @@ func (s *source) call(method string, params any) (json.RawMessage, error) {
 	id := s.next
 	ch := make(chan response, 1)
 	s.waiting[id] = ch
-	b, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	p, _ := json.Marshal(params) // the owner package's params types: it cannot fail
+	b, _ := json.Marshal(owner.Request{ID: id, Method: method, Params: p})
 	_, err := s.stdin.Write(append(b, '\n'))
 	s.mu.Unlock()
 	if err != nil {
@@ -171,7 +186,7 @@ func (s *source) call(method string, params any) (json.RawMessage, error) {
 func (o *owners) of(scheme string) *source {
 	for _, s := range o.srcs {
 		select {
-		case <-s.ready:
+		case <-s.up(o.d):
 		case <-time.After(sourceWait):
 			continue
 		}
@@ -199,25 +214,16 @@ func (o *owners) ask(a core.AskOwners) {
 			}
 		}
 	}
-	o.d.batches++ // the idle exit waits for it; each source's answer is bounded
-	go func() {
+	o.d.offLoop(func() func() { // the idle exit waits for the batch; each source's answer is bounded
 		got := map[core.OwnerURI]core.Answer{}
 		byScheme := map[string][]string{}
 		for _, ow := range a.Owners {
 			byScheme[ow.Scheme()] = append(byScheme[ow.Scheme()], ow.String())
 		}
 		for scheme, list := range byScheme {
-			s := o.of(scheme)
-			if s == nil {
-				continue
-			}
-			res, err := s.call("phase", owner.PhaseParams{Owners: list, Fresh: a.Fresh})
-			var answers []owner.PhaseAnswer
-			if err == nil {
-				err = json.Unmarshal(res, &answers)
-			}
+			answers, err := o.phase(scheme, list, a.Fresh)
 			if err != nil {
-				o.d.logf("owner source %s: phase: %v", s.path, err)
+				o.d.logf("owner source for %s: phase: %v", scheme, err)
 				continue
 			}
 			if !o.d.cfg.Acts(scheme) {
@@ -228,11 +234,30 @@ func (o *owners) ask(a core.AskOwners) {
 				got[ow] = an
 			}
 		}
-		o.d.post(func() {
-			o.d.batches--
-			o.d.deliver(core.Answers{Batch: a.Batch, Got: got})
-		})
-	}()
+		return func() { o.d.deliver(core.Answers{Batch: a.Batch, Got: got}) }
+	})
+}
+
+// phase asks scheme's source for the phases of list, and keeps only the
+// answers for owners in list: a source speaks for what it was asked.
+func (o *owners) phase(scheme string, list []string, fresh bool) ([]owner.PhaseAnswer, error) {
+	s := o.of(scheme)
+	if s == nil {
+		return nil, fmt.Errorf("no owner source for %s", scheme)
+	}
+	res, err := s.call(owner.MethodPhase, owner.PhaseParams{Owners: list, Fresh: fresh})
+	if err != nil {
+		return nil, err
+	}
+	var answers []owner.PhaseAnswer
+	if err := json.Unmarshal(res, &answers); err != nil {
+		return nil, err
+	}
+	asked := map[string]bool{}
+	for _, ow := range list {
+		asked[ow] = true
+	}
+	return slices.DeleteFunc(answers, func(a owner.PhaseAnswer) bool { return !asked[a.Owner] }), nil
 }
 
 // journal appends a shadow batch: each owner's answer and its leases.
@@ -261,7 +286,7 @@ func (o *owners) ancestors(ow core.OwnerURI) ([]core.OwnerURI, error) {
 	if s == nil {
 		return nil, fmt.Errorf("no owner source for %s", ow.Scheme())
 	}
-	res, err := s.call("ancestors", owner.AncestorsParams{Owner: ow.String()})
+	res, err := s.call(owner.MethodAncestors, owner.AncestorsParams{Owner: ow.String()})
 	if err != nil {
 		return nil, err
 	}

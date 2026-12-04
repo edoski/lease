@@ -6,8 +6,8 @@ package conformance
 
 import (
 	"bytes"
-	"crypto/rand"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -20,7 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/internal/check"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/world"
 )
@@ -35,6 +38,13 @@ type Harness struct {
 	// Listeners is the OS's own answer: the pids with a TCP socket
 	// listening on port (ss on Linux, lsof on macOS).
 	Listeners func(port uint16) ([]int, error)
+	// Handle is a live process's handle, as a call's CLI records its
+	// command's group leader.
+	Handle func(pid int) (core.ProcHandle, bool)
+	// Hidden is the argv of a lasting process of this user whose
+	// environment the OS hides from this user (an Apple binary on macOS,
+	// a non-dumpable process on Linux).
+	Hidden []string
 }
 
 // ID is the lease id the suite expects IDOf to give a key.
@@ -48,14 +58,19 @@ func Run(t *testing.T, h Harness) {
 		f    func(*testing.T)
 	}{
 		{"Marks", s.marks},
+		{"BadStep", s.badStep},
 		{"Membership", s.membership},
+		{"HiddenEnv", s.hiddenEnv},
 		{"VerifiedKill", s.verifiedKill},
+		{"LateBorn", s.lateBorn},
 		{"KillCall", s.killCall},
 		{"ExitWatch", s.exitWatch},
 		{"PidReuse", s.pidReuse},
 		{"ListenerOf", s.listenerOf},
 		{"Clone", s.clone},
 		{"LayoutAndLoad", s.layoutAndLoad},
+		{"CPU", s.cpu},
+		{"CallCPU", s.callCPU},
 	} {
 		t.Run(c.name, c.f)
 	}
@@ -63,21 +78,10 @@ func Run(t *testing.T, h Harness) {
 
 type suite struct{ h Harness }
 
-// newKey is a fresh 5-character base32 key.
-func newKey() core.Key {
-	const abc = "abcdefghijklmnopqrstuvwxyz234567"
-	b := make([]byte, 5)
-	rand.Read(b)
-	for i := range b {
-		b[i] = abc[int(b[i])%32]
-	}
-	return core.Key(b)
-}
-
 func (s *suite) setup(t *testing.T, skip ...core.AbsPath) (platform.Platform, core.AbsPath, core.Key) {
 	root := core.AbsPath(t.TempDir())
 	p := s.h.New(t, root, skip)
-	k := newKey()
+	k := core.NewKey(rand.IntN, nil)
 	t.Cleanup(func() {
 		if err := p.Kill(k, "", "KILL", 0); err != nil {
 			t.Errorf("cleanup kill: %v", err)
@@ -114,13 +118,11 @@ func (s *suite) outside(t *testing.T, exe string, env []string, args ...string) 
 
 func waitFile(t *testing.T, path string) string {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
-		if b, err := os.ReadFile(path); err == nil && bytes.HasSuffix(b, []byte("\n")) {
-			return strings.TrimSpace(string(b))
-		}
+	s, err := check.WaitFile(path, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("%s never written", path)
-	return ""
+	return s
 }
 
 func waitPid(t *testing.T, path string) int {
@@ -170,6 +172,30 @@ func (s *suite) marks(t *testing.T) {
 	}
 }
 
+// badStep: a step name a mark cannot carry back starts nothing; a "/"
+// would make its TMPDIR name another step.
+func (s *suite) badStep(t *testing.T) {
+	p, root, k := s.setup(t)
+	for _, step := range []string{"", ".", "..", "a/b", "../x"} {
+		h, err := p.Spawn(k, step, platform.SpawnSpec{
+			Exe: core.AbsPath(s.h.Helper), Argv: []string{"helper", "conformance-helper", "sleep"},
+			Env: []string{"PATH=/usr/bin:/bin"}, Dir: "/",
+		})
+		if err == nil {
+			t.Errorf("Spawn of step %q started pid %d, want a refusal", step, h.Pid)
+		}
+	}
+	if _, err := p.Spawn("NOKEY", "web", platform.SpawnSpec{Exe: core.AbsPath(s.h.Helper), Dir: "/"}); err == nil {
+		t.Error("Spawn under a key that is no lease key started")
+	}
+	if ms, _ := p.Members(k); len(ms) != 0 {
+		t.Errorf("Members after refused spawns = %v", ms)
+	}
+	if _, err := os.Stat(filepath.Join(string(core.TmpDir(root, k, "a")), "b")); err == nil {
+		t.Error("a refused step's TMPDIR was made")
+	}
+}
+
 // membership: a launcher's escaped daemon stays in its step; a process
 // carrying a step's TMPDIR from outside is a member; a call's TMPDIR names
 // the call; a foreign process, a skipped executable and its descendants are
@@ -203,7 +229,12 @@ func (s *suite) membership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := pids(ms)
+	got := pids(platform.Handles(ms))
+	for _, m := range ms {
+		if want, ok := map[int]string{daemon: "up", carrier.Process.Pid: "carrier"}[m.H.Pid]; ok && m.Tag != (platform.StepTag{Key: k, Step: want}) {
+			t.Errorf("Members gives pid %d as %+v, want step %s of %s", m.H.Pid, m.Tag, want, k)
+		}
+	}
 	for _, want := range []int{daemon, carrier.Process.Pid} {
 		if !slices.Contains(got, want) {
 			t.Errorf("Members %v lacks %d", got, want)
@@ -240,6 +271,35 @@ func (s *suite) membership(t *testing.T) {
 	slices.Sort(steps)
 	if !slices.Equal(steps, []string{"carrier", "up", "web"}) {
 		t.Errorf("Leftovers steps = %v, want carrier up web", steps)
+	}
+}
+
+// hiddenEnv: a process whose environment the OS hides, started without a
+// TMPDIR by a member, is a member by the closure (rule 4), which nothing
+// else could make it: a readable environment without a TMPDIR is no
+// member. It stays one once its parent is gone, and the lease's kill takes
+// it.
+func (s *suite) hiddenEnv(t *testing.T) {
+	p, root, k := s.setup(t)
+	dir := t.TempDir()
+	tmp := "TMPDIR=" + string(core.TmpDir(root, k, "carrier"))
+	carrier := s.outside(t, s.h.Helper, []string{tmp}, append([]string{"spawn-argv", filepath.Join(dir, "child")}, s.h.Hidden...)...)
+	child := waitPid(t, filepath.Join(dir, "child"))
+	t.Cleanup(func() { syscall.Kill(child, syscall.SIGKILL) })
+	h := memberHandle(t, p, child)
+	if m, _, ok := p.MemberOf(child); !ok || m != (core.LeaseMark{ID: ID(k), Step: "carrier"}) {
+		t.Fatalf("MemberOf(%d) = %v %v, want the carrier's step by the closure", child, m, ok)
+	}
+	carrier.Process.Kill()
+	carrier.Wait()
+	if m, _, ok := p.MemberOf(child); !ok || m != (core.LeaseMark{ID: ID(k), Step: "carrier"}) {
+		t.Errorf("MemberOf(%d) once its parent is gone = %v %v, want it remembered", child, m, ok)
+	}
+	if err := p.Kill(k, "", "TERM", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if p.Same(h) {
+		t.Error("the hidden member outlived the lease's kill")
 	}
 }
 
@@ -324,9 +384,32 @@ func (s *suite) verifiedKill(t *testing.T) {
 	}
 }
 
+// lateBorn: a member born during a stop's grace gets the stop signal, not
+// only the KILL at the grace's end. The first member starts a child when
+// TERM reaches it and records how that child ended; it ignores TERM
+// itself, so it is still there to record it until its KILL.
+func (s *suite) lateBorn(t *testing.T) {
+	p, _, k := s.setup(t)
+	dir := t.TempDir()
+	s.spawn(t, p, k, "late", nil, "term-spawns", filepath.Join(dir, "ready"), filepath.Join(dir, "child"))
+	waitFile(t, filepath.Join(dir, "ready"))
+	if err := p.Kill(k, "late", "TERM", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "child"))
+	if got := strings.TrimSpace(string(b)); err != nil || got != "TERM" {
+		t.Errorf("the member born during the grace ended %q (%v), want by TERM", got, err)
+	}
+	if ms, _ := p.Members(k); len(ms) != 0 {
+		t.Errorf("Members after the stop = %v", ms)
+	}
+}
+
 // killCall: KillCall takes every process carrying the call's mark, a
 // TERM-ignoring one after the grace and a child it started included, and
-// leaves another call's, a lease's member and a foreign process alone.
+// every process of a recorded group, which carries no mark; it leaves
+// another call's, a lease's member, a foreign process, and a group whose
+// recorded leader is not the process at its pid (I3).
 func (s *suite) killCall(t *testing.T) {
 	p, root, k := s.setup(t)
 	dir := t.TempDir()
@@ -340,6 +423,11 @@ func (s *suite) killCall(t *testing.T) {
 	otherCmd := s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(core.CallTmpDir(root, other))}, "sleep")
 	foreign := s.outside(t, s.h.Helper, []string{"TMPDIR=/tmp"}, "sleep")
 	member := s.spawn(t, p, k, "web", nil, "sleep")
+	grp := s.outside(t, s.h.Helper, []string{"TMPDIR=/tmp/group"}, "spawn", s.h.Helper, filepath.Join(dir, "grpchild"))
+	grpChild := waitPid(t, filepath.Join(dir, "grpchild"))
+	stale := s.outside(t, s.h.Helper, []string{"TMPDIR=/tmp/stale"}, "sleep")
+	groups := []core.ProcHandle{s.handle(t, grp.Process.Pid), s.handle(t, stale.Process.Pid)}
+	groups[1].StartUs++ // the process at the recorded leader's pid is another one now
 	for _, pid := range []int{cmd.Process.Pid, child, stubborn.Process.Pid} {
 		if m, _, ok := p.MemberOf(pid); !ok || m != (core.Mark(core.CallMark{ID: call})) {
 			t.Fatalf("MemberOf(%d) = %v %v, want the call", pid, m, ok)
@@ -347,62 +435,100 @@ func (s *suite) killCall(t *testing.T) {
 	}
 	grace := 300 * time.Millisecond
 	start := time.Now()
-	found, err := p.KillCall(call, "TERM", grace)
+	found, err := p.KillCall(call, platform.Groups{Leaders: groups}, "TERM", grace)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := pids(found); !slices.Contains(got, cmd.Process.Pid) || !slices.Contains(got, child) || !slices.Contains(got, stubborn.Process.Pid) || len(got) != 3 {
-		t.Errorf("KillCall found %v, want the command, its child and the stubborn one", got)
+	want := []int{cmd.Process.Pid, child, stubborn.Process.Pid, grp.Process.Pid, grpChild}
+	slices.Sort(want)
+	if got := pids(platform.Handles(found)); !slices.Equal(got, want) {
+		t.Errorf("KillCall found %v, want the command, its child, the stubborn one and the group's two, %v", got, want)
+	}
+	for _, m := range found {
+		if m.Name == "" {
+			t.Errorf("KillCall found pid %d with no name", m.H.Pid)
+		}
 	}
 	if took := time.Since(start); took < grace {
 		t.Errorf("KillCall took %v, under the %v grace a TERM-ignoring member gets", took, grace)
 	}
 	time.Sleep(50 * time.Millisecond)
-	for _, c := range []*exec.Cmd{cmd, stubborn} {
+	for _, c := range []*exec.Cmd{cmd, stubborn, grp} {
 		if !reaped(c) {
 			t.Errorf("pid %d of the call alive after KillCall", c.Process.Pid)
 		}
 	}
-	if alive(child) {
-		t.Errorf("the call's child %d alive after KillCall", child)
+	for _, pid := range []int{child, grpChild} {
+		if alive(pid) {
+			t.Errorf("the call's child %d alive after KillCall", pid)
+		}
 	}
 	if reaped(otherCmd) || reaped(foreign) {
 		t.Error("another call's process or a foreign one died")
 	}
+	if reaped(stale) {
+		t.Error("violates I3: a group whose recorded leader is not the process at its pid was killed")
+	}
 	if !p.Same(member) {
 		t.Error("a lease's member died with the call")
 	}
-	if again, err := p.KillCall(call, "TERM", grace); err != nil || len(again) != 0 {
+	if again, err := p.KillCall(call, platform.Groups{Leaders: groups}, "TERM", grace); err != nil || len(again) != 0 {
 		t.Errorf("a second KillCall: %v %v", again, err)
 	}
 }
 
 // exitWatch: a spawned process reports its code, also to a watch that comes
-// after its exit, and its killing signal; a
-// process the platform did not spawn reports its exit; a dead handle
-// reports at once.
+// after its exit, and its killing signal; a process the platform did not
+// spawn reports its exit; a dead handle reports at once. Each channel
+// carries one exit and stays open: a second receive gets nothing.
 func (s *suite) exitWatch(t *testing.T) {
 	p, _, k := s.setup(t)
 	h := s.spawn(t, p, k, "job", nil, "exit", "3")
 	time.Sleep(200 * time.Millisecond) // the executor may watch only after it journals
-	if e := recv(t, p.Watch(h)); e.Code != 3 || e.Signal != "" {
+	ch := p.Watch(h)
+	if e := recv(t, ch); e.Code != 3 || e.Signal != "" {
 		t.Errorf("exit 3 watched as %+v", e)
 	}
+	once(t, ch)
 	h = s.spawn(t, p, k, "web", nil, "sleep")
-	ch := p.Watch(h)
+	ch = p.Watch(h)
 	if err := p.Kill(k, "web", "KILL", 0); err != nil {
 		t.Fatal(err)
 	}
-	if e := recv(t, ch); e.Signal != "KILL" {
-		t.Errorf("SIGKILL watched as %+v", e)
+	if e := recv(t, ch); e.Signal != "KILL" || e.Code != 128+9 { // the shell's rule, which agents read in "exited N"
+		t.Errorf("SIGKILL watched as %+v, want KILL and code 137", e)
 	}
+	once(t, ch)
 	root := p.Layout().Root
 	other := s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(core.TmpDir(root, k, "carrier"))}, "sleep")
 	oh := memberHandle(t, p, other.Process.Pid)
 	ch = p.Watch(oh)
 	other.Process.Kill()
 	recv(t, ch)
-	recv(t, p.Watch(h)) // dead: at once
+	once(t, ch)
+	ch = p.Watch(h) // dead: at once
+	recv(t, ch)
+	once(t, ch)
+}
+
+// once: a watch's channel gave its one exit and gives nothing more; a
+// closed channel would give a zero ExitInfo, which reads as exit 0.
+func once(t *testing.T, ch <-chan core.ExitInfo) {
+	t.Helper()
+	select {
+	case e, open := <-ch:
+		t.Errorf("a second receive from a watch got %+v (open %v), want nothing", e, open)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func (s *suite) handle(t *testing.T, pid int) core.ProcHandle {
+	t.Helper()
+	h, ok := s.h.Handle(pid)
+	if !ok {
+		t.Fatalf("no handle of pid %d", pid)
+	}
+	return h
 }
 
 // memberHandle waits for pid to be a member: a process just started still
@@ -467,12 +593,13 @@ func (s *suite) listenerOf(t *testing.T) {
 		ports[uint16(port)] = h.Pid
 		s.spawn(t, p, k, "web", nil, "sleep")
 	}
-	s.outside(t, s.h.Helper, nil, "listen", filepath.Join(dir, "foreign"))
+	fl := s.outside(t, s.h.Helper, nil, "listen", filepath.Join(dir, "foreign"))
 	foreign, _ := strconv.Atoi(waitFile(t, filepath.Join(dir, "foreign")))
-	members, err := p.Members(k)
+	ms, err := p.Members(k)
 	if err != nil {
 		t.Fatal(err)
 	}
+	members := platform.Handles(ms)
 	mismatches := 0
 	for port, want := range ports {
 		got, ok := p.ListenerOf(port, members)
@@ -497,7 +624,27 @@ func (s *suite) listenerOf(t *testing.T) {
 		mismatches++
 		t.Errorf("free port %d found on %d", free, pid)
 	}
+	// `lease why <port>` of a port no lease claims: over every process
+	procs, err := p.Procs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pid, ok := p.ListenerOf(uint16(foreign), procHandles(procs)); !ok || pid != fl.Process.Pid {
+		mismatches++
+		t.Errorf("the foreign port %d over every process: %d %v, want %d", foreign, pid, ok, fl.Process.Pid)
+	}
+	if i := slices.IndexFunc(procs, func(x platform.Proc) bool { return x.H.Pid == fl.Process.Pid }); i < 0 || procs[i].Name != filepath.Base(s.h.Helper) {
+		t.Errorf("Procs names pid %d %+v, want %s", fl.Process.Pid, procs[max(i, 0)], filepath.Base(s.h.Helper))
+	}
 	t.Logf("ListenerOf: %d ports, %d mismatches against the OS", len(ports)+2, mismatches)
+}
+
+func procHandles(ps []platform.Proc) []core.ProcHandle {
+	out := make([]core.ProcHandle, len(ps))
+	for i, x := range ps {
+		out[i] = x.H
+	}
+	return out
 }
 
 func freePort(t *testing.T) uint16 {
@@ -581,6 +728,64 @@ func (s *suite) layoutAndLoad(t *testing.T) {
 	}
 }
 
+// cpu: two readings of the machine's CPU, a busy loop between them, move
+// forward, the busy share by at least what the loop used.
+func (s *suite) cpu(t *testing.T) {
+	p, _, _ := s.setup(t)
+	a, err := p.CPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	burn(200 * time.Millisecond)
+	b, err := p.CPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Cores != p.Load().Cores || a.Cores < 1 {
+		t.Errorf("CPU gives %d cores, Load %d", a.Cores, p.Load().Cores)
+	}
+	if b.Busy <= a.Busy || b.Idle < a.Idle {
+		t.Errorf("CPU went from %+v to %+v", a, b)
+	}
+}
+
+// callCPU: a call's CPU time is what its marked processes used, with what
+// the children they reaped used, and nothing of another call's.
+func (s *suite) callCPU(t *testing.T) {
+	p, root, _ := s.setup(t)
+	dir := t.TempDir()
+	call, other := core.CallID("4242@99"), core.CallID("4343@99")
+	env := []string{"TMPDIR=" + string(core.CallTmpDir(root, call))}
+	s.outside(t, s.h.Helper, env, "burn", "300ms", filepath.Join(dir, "a"))
+	s.outside(t, s.h.Helper, env, "reap-burn", "300ms", filepath.Join(dir, "b"))
+	s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(core.CallTmpDir(root, other))}, "sleep")
+	waitFile(t, filepath.Join(dir, "a"))
+	waitFile(t, filepath.Join(dir, "b"))
+	got, err := p.CallCPU([]core.CallID{call, other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[call] < 550*time.Millisecond || got[call] > 5*time.Second {
+		t.Errorf("CallCPU gives the call %v, want its 300 ms burn and its reaped child's 300 ms", got[call])
+	}
+	if d, ok := got[other]; !ok || d > 200*time.Millisecond {
+		t.Errorf("CallCPU gives the other call %v %v, want an idle process's", d, ok)
+	}
+}
+
+// burn keeps one core busy for d of this process's CPU time.
+func burn(d time.Duration) {
+	var ru syscall.Rusage
+	used := func() time.Duration {
+		syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+		return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+	}
+	for end := used() + d; used() < end; {
+		for i := 0; i < 1_000_000; i++ {
+		}
+	}
+}
+
 // Main runs a helper role when the binary was started as one, and returns
 // otherwise. Call it first in TestMain.
 func Main() {
@@ -614,6 +819,48 @@ func Main() {
 			os.Exit(1)
 		}
 		write(arg(0), strconv.Itoa(cmd.Process.Pid))
+		os.Exit(0)
+	case "term-spawns": // at TERM start a sleeping child, record how it ends, stay
+		term := make(chan os.Signal, 1)
+		signal.Notify(term, syscall.SIGTERM)
+		write(arg(0), "ready")
+		<-term
+		self, _ := os.Executable()
+		cmd := exec.Command(self, "conformance-helper", "sleep")
+		if cmd.Start() != nil {
+			os.Exit(1)
+		}
+		cmd.Wait()
+		ended := "exit"
+		if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			ended = strings.TrimPrefix(unix.SignalName(ws.Signal()), "SIG")
+		}
+		write(arg(1), ended)
+	case "spawn-argv": // start os.Args[4:] as a child without TMPDIR, report it, stay
+		cmd := exec.Command(os.Args[4], os.Args[5:]...)
+		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TMPDIR=") })
+		if cmd.Start() != nil {
+			os.Exit(1)
+		}
+		write(arg(0), strconv.Itoa(cmd.Process.Pid))
+	case "undumpable": // hide this process's environment from its own user
+		if err := hideEnv(); err != nil {
+			os.Exit(1)
+		}
+	case "burn": // use arg 0 of CPU time, report it, stay
+		d, _ := time.ParseDuration(arg(0))
+		burn(d)
+		write(arg(1), "burnt")
+	case "reap-burn": // run a child that burns arg 0, reap it, report it, stay
+		self, _ := os.Executable()
+		cmd := exec.Command(self, "conformance-helper", "burn-exit", arg(0))
+		if cmd.Run() != nil {
+			os.Exit(1)
+		}
+		write(arg(1), "reaped")
+	case "burn-exit":
+		d, _ := time.ParseDuration(arg(0))
+		burn(d)
 		os.Exit(0)
 	case "spawn": // start arg 0 as a sleeping child, report it, stay
 		cmd := exec.Command(arg(0), "conformance-helper", "sleep")

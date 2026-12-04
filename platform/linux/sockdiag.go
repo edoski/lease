@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"syscall"
+
+	"github.com/edoski/lease/core"
 )
 
 // listening returns the inodes of every TCP socket listening on port, from
@@ -71,4 +73,24 @@ func dumpListen(fam uint8, port uint16, out map[uint64]bool) error {
 			off += (l + 3) &^ 3
 		}
 	}
+}
+
+// ListenerOf matches the sockets of the given processes, each still the
+// same process, against the kernel's listening sockets on port.
+func (p *Linux) ListenerOf(port uint16, among []core.ProcHandle) (int, bool) {
+	inodes, err := listening(port)
+	if err != nil || len(inodes) == 0 {
+		return 0, false
+	}
+	for _, h := range among {
+		if !p.Same(h) {
+			continue
+		}
+		for _, ino := range sockets(h.Pid) {
+			if inodes[ino] {
+				return h.Pid, true
+			}
+		}
+	}
+	return 0, false
 }

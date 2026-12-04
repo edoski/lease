@@ -15,7 +15,7 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/daemon"
+	"github.com/edoski/lease/daemon/view"
 	"github.com/edoski/lease/kinds/container"
 	"github.com/edoski/lease/kinds/pg"
 	"github.com/edoski/lease/platform"
@@ -49,7 +49,7 @@ func doctor(args []string) int {
 		case a == "--strays":
 			strays = true
 		default:
-			fail(wire.ExitRefused, "refused: bad params; next: lease doctor [--strays] [--label L]", nil)
+			refused("bad params", "lease doctor [--strays] [--label L]")
 		}
 	}
 	root, err := config.Root()
@@ -119,7 +119,14 @@ func doctor(args []string) int {
 			report(procStrays(root, procs, cwds, rep.Members)...)
 		}
 		report(colimaProfiles()...)
-		report(foreignContainers()...)
+		var leases map[core.LeaseID]bool // nil: the daemon did not answer
+		if derr == nil {
+			leases = map[core.LeaseID]bool{}
+			for _, id := range rep.IDs {
+				leases[id] = true
+			}
+		}
+		report(foreignContainers(leases)...)
 		report(launchdStrays(root, labelOr(label))...)
 	}
 	for _, f := range out {
@@ -188,7 +195,7 @@ func configChecks(root core.AbsPath, cfg *config.Config) []finding {
 // pgChecks probes each [pg.bin] major, or the packaged ones, as the daemon
 // does, and wants pgvector beside each.
 func pgChecks(cfg *config.Config) []finding {
-	bins := daemon.PGBins(cfg)
+	bins := pg.Bins(cfg.PG.Bin)
 	if len(bins) == 0 {
 		return []finding{fix("pg", "no [pg.bin] and no packaged major", "lease setup pg 17")}
 	}
@@ -222,8 +229,8 @@ func pgChecks(cfg *config.Config) []finding {
 
 // askDaemon dials the socket, which activates the daemon, and reads its
 // report: its records, and which of ask are members.
-func askDaemon(root core.AbsPath, cfg *config.Config, cfgErr error, ask []int) (daemon.DoctorReport, error) {
-	var rep daemon.DoctorReport
+func askDaemon(root core.AbsPath, cfg *config.Config, cfgErr error, ask []int) (view.DoctorReport, error) {
+	var rep view.DoctorReport
 	if cfgErr != nil {
 		return rep, errors.New("not asked: the daemon cannot start with this config")
 	}
@@ -233,14 +240,14 @@ func askDaemon(root core.AbsPath, cfg *config.Config, cfgErr error, ask []int) (
 	}
 	defer c.conn.Close()
 	r := c.do(&wire.Request{Op: wire.OpDoctor, Pids: ask}, nil, nil)
-	if r.Code != wire.ExitOK {
-		return rep, errors.New(r.Line)
+	if r.Refusal != nil {
+		return rep, r.Refusal
 	}
 	err := json.Unmarshal(r.Body, &rep)
 	return rep, err
 }
 
-func folderStrays(root core.AbsPath, rep daemon.DoctorReport) []finding {
+func folderStrays(root core.AbsPath, rep view.DoctorReport) []finding {
 	if len(rep.Strays) == 0 {
 		return []finding{ok("lease folders: no stray")}
 	}
@@ -450,7 +457,7 @@ func postmasters(procs map[int]proc) []int {
 func cwdsIn(root core.AbsPath) map[int]string {
 	out := map[int]string{}
 	for pid, cwd := range cwds() {
-		if _, _, _, in := platform.MarkOfTmp(root, cwd); in && pid != os.Getpid() {
+		if _, in := platform.MarkOfTmp(root, cwd); in && pid != os.Getpid() {
 			out[pid] = cwd
 		}
 	}
@@ -537,16 +544,28 @@ func colimaProfiles() []finding {
 }
 
 // unmarked turns a container listing into findings: one per container
-// without lease's mark label.
-func unmarked(engine, rm string, objs []listed) []finding {
+// without lease's mark label, and one per container whose mark names a
+// lease the daemon no longer holds, which nothing would ever remove
+// (edoski/lease#13). leases is nil when the daemon did not answer.
+func unmarked(engine, rm string, objs []listed, leases map[core.LeaseID]bool) []finding {
 	var out []finding
 	for _, o := range objs {
-		if o.labelsRead && o.labels[container.LabelMark] != "" {
-			continue
-		}
 		problem := "no " + container.LabelMark + " label"
-		if !o.labelsRead {
+		switch {
+		case !o.labelsRead:
 			problem = "its labels could not be read while the engine is stopped"
+		case o.labels[container.LabelMark] != "":
+			m, ok := container.ParseMark(o.labels[container.LabelMark])
+			switch {
+			case !ok:
+				problem = "its " + container.LabelMark + " label " + o.labels[container.LabelMark] + " names no lease"
+			case leases == nil:
+				problem = "its lease " + string(m.ID) + " not checked without the daemon"
+			case leases[m.ID]:
+				continue
+			default:
+				problem = "its lease " + string(m.ID) + " is gone"
+			}
 		}
 		out = append(out, fix(engine+" container "+o.name, problem+" ("+o.state+")", rm+" "+o.name))
 	}

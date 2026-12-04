@@ -5,6 +5,7 @@ package darwin
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -14,10 +15,11 @@ import (
 // watcher waits on one kqueue for the exits of processes this daemon did
 // not spawn: members it adopted after a restart, and their descendants.
 type watcher struct {
-	kq   int
-	same func(core.ProcHandle) bool
-	mu   sync.Mutex
-	by   map[int][]waiter
+	kq       int
+	same     func(core.ProcHandle) bool
+	register func(pid int) error // NOTE_EXIT on kq; a field so a test can refuse it
+	mu       sync.Mutex
+	by       map[int][]waiter
 }
 
 type waiter struct {
@@ -32,18 +34,35 @@ func newWatcher(same func(core.ProcHandle) bool) (*watcher, error) {
 	}
 	unix.CloseOnExec(kq)
 	w := &watcher{kq: kq, same: same, by: map[int][]waiter{}}
+	w.register = w.arm
 	go w.loop()
 	return w, nil
 }
 
-// watch registers NOTE_EXIT first and checks the stamp second, so an exit
-// between the two is never missed; a reused pid is reported gone at once.
 func (w *watcher) watch(h core.ProcHandle, out chan<- core.ExitInfo) {
 	w.mu.Lock()
 	w.by[h.Pid] = append(w.by[h.Pid], waiter{h, out})
 	w.mu.Unlock()
-	if w.arm(h.Pid) != nil || !w.same(h) {
+	w.follow(h)
+}
+
+// follow registers NOTE_EXIT first and checks the stamp second, so an exit
+// between the two is never missed; a reused pid is reported gone at once. A
+// registration the kernel refuses while h still runs is no exit: a poll on
+// the stamp stands in for the event, so no waiter is stranded.
+func (w *watcher) follow(h core.ProcHandle) {
+	err := w.register(h.Pid)
+	if !w.same(h) {
 		w.fire(h.Pid, &h)
+		return
+	}
+	if err != nil {
+		go func() {
+			for w.same(h) {
+				time.Sleep(50 * time.Millisecond)
+			}
+			w.fire(h.Pid, &h)
+		}()
 	}
 }
 
@@ -83,14 +102,17 @@ func (w *watcher) fire(pid int, only *core.ProcHandle) {
 			keep = append(keep, x)
 		}
 	}
+	var next *core.ProcHandle
 	if len(keep) == 0 {
 		delete(w.by, pid)
 	} else {
 		w.by[pid] = keep
+		h := keep[0].h
+		next = &h
 	}
 	w.mu.Unlock()
-	if only == nil && len(keep) > 0 {
-		w.arm(pid) // the event was the old process's; watch the new one
+	if only == nil && next != nil {
+		w.follow(*next) // the event was the old process's; watch the new one
 	}
 	for _, x := range hit {
 		x.out <- core.ExitInfo{Code: -1}

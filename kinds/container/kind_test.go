@@ -3,7 +3,6 @@ package container
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -11,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/world"
 )
 
@@ -52,20 +52,19 @@ func (f *fake) Logs(context.Context, core.Key, core.LeaseMark, int) ([]string, e
 	return nil, nil
 }
 
-func lower(t *testing.T, k Kind, params string) (Lowered, error) {
+func lower(t *testing.T, k Kind, params string) (kind.Lowered, *core.Refusal) {
 	t.Helper()
 	var p map[string]any
 	if err := json.Unmarshal([]byte(params), &p); err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(p) // canonical, as the recipe freezer sends it
-	return k.Lower(context.Background(), raw, "/src/app")
+	return k.Lower(context.Background(), p, kind.Machine{Root: "/Users/edo/.lease", Checkout: "/src/app"})
 }
 
 // An object store's need lowers to scratch, data, one port and the object,
 // exports addr.api and id, and resolves every exact field it was asked.
 func TestLowerObjectStore(t *testing.T) {
-	k := Kind{Driver: &fake{}, Root: "/Users/edo/.lease", Platform: "linux/arm64", CPUs: 4, Memory: "4G"}
+	k := Kind{Driver: &fake{}, Platform: "linux/arm64", CPUs: 4, Memory: "4G"}
 	low, err := lower(t, k, `{"image":"cgr.dev/chainguard/minio:latest","cmd":["server","/data"],"ports":{"api":9000},"data":"/data",
 		"env":{"MINIO_ROOT_USER":"app","MINIO_ROOT_PASSWORD":"app-secret"},"ready":"http:api/minio/health/ready","memory":"1G"}`)
 	if err != nil {
@@ -95,7 +94,7 @@ func TestLowerObjectStore(t *testing.T) {
 	if !reflect.DeepEqual(s, want) {
 		t.Fatalf("spec\n%+v\nwant\n%+v", s, want)
 	}
-	if exp := low.Plan.Exports; len(exp) != 2 || exp[0] != (core.Export{Key: "addr.api", Value: "${out.addr.api}"}) || exp[1] != (core.Export{Key: "id", Value: "${out.id}"}) {
+	if exp := low.Plan.Exports; !reflect.DeepEqual(exp, []core.Export{{Key: "addr.api", Value: core.MustWord("${out.addr.api}")}, {Key: "id", Value: core.MustWord("${out.id}")}}) {
 		t.Fatalf("exports %v", exp)
 	}
 	r := low.Plan.Resolved
@@ -164,7 +163,8 @@ func TestLowerRefusals(t *testing.T) {
 		`{"image":"x","ports":{"api":70000}}`:                   "port api",
 		`{"image":"x","ports":{"API":80}}`:                      "port API",
 		`{"image":"x","ports":{"api":80},"ready":"tcp:web"}`:    "names no port",
-		`{"image":"x","ports":{"api":80},"ready":"grpc:api"}`:   "want tcp",
+		`{"image":"x","ports":{"api":80},"ready":"grpc:api"}`:   "is not tcp",
+		`{"image":"x","ports":{"api":80},"ready":"cmd:true"}`:   "a container's is tcp",
 		`{"image":"x","data":"data"}`:                           "absolute path",
 		`{"image":"x","env":{"A-B":"1"}}`:                       "env A-B",
 		`{"image":"x","ready_within":3601}`:                     "ready_within",
@@ -174,8 +174,8 @@ func TestLowerRefusals(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", params, err, want)
 		}
-		if c := CauseOf(err, "x"); c.Kind != "params" {
-			t.Errorf("%s: cause %+v", params, c)
+		if err != nil && (err.Class != core.ClassRefused || !strings.HasPrefix(err.Cause, "bad params: ")) {
+			t.Errorf("%s: %+v, want refused: bad params", params, err)
 		}
 	}
 }
@@ -193,14 +193,6 @@ func TestLowerBuild(t *testing.T) {
 	}
 	if low.Plan.Resolved["build"] != "/src/app/docker/minio" {
 		t.Fatalf("resolved %v", low.Plan.Resolved)
-	}
-}
-
-func TestMiB(t *testing.T) {
-	for in, want := range map[string]int64{"512M": 512, "512m": 512, "4G": 4096, "1T": 1 << 20, "2048K": 2} {
-		if got, err := MiB(in); err != nil || got != want {
-			t.Errorf("MiB(%s) = %d %v, want %d", in, got, err, want)
-		}
 	}
 }
 
@@ -306,42 +298,30 @@ func TestDestroyLease(t *testing.T) {
 	}
 }
 
-// A forwarder whose connection to the container failed accepts, then closes
-// at once: that is no answer. A server that keeps the connection open, or
-// speaks first, answers.
-func TestAnswers(t *testing.T) {
-	serve := func(f func(net.Conn)) string {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
+// A create keeps what carries its mark and spec, starts it if stopped,
+// replaces another spec's, and refuses an unlabelled look-alike (I3).
+func TestDecide(t *testing.T) {
+	m := core.LeaseMark{ID: "web-k2345", Step: Step}
+	s := Spec{Image: "busybox@sha256:00", Platform: "linux/arm64"}
+	mine := map[string]string{LabelMark: "web-k2345/ctr", LabelSpec: SpecHash(s)}
+	for _, c := range []struct {
+		name  string
+		o     Object
+		found bool
+		want  Action
+	}{
+		{"none", Object{}, false, Make},
+		{"same spec, running", Object{Labels: mine, Running: true}, true, Keep},
+		{"same spec, stopped", Object{Labels: mine}, true, Start},
+		{"other spec", Object{Labels: map[string]string{LabelMark: "web-k2345/ctr", LabelSpec: "other"}}, true, Replace},
+	} {
+		if got, err := Decide(c.o, c.found, m, s); err != nil || got != c.want {
+			t.Errorf("%s: Decide = %v %v, want %v", c.name, got, err, c.want)
 		}
-		t.Cleanup(func() { l.Close() })
-		go func() {
-			for {
-				c, err := l.Accept()
-				if err != nil {
-					return
-				}
-				go f(c)
-			}
-		}()
-		return l.Addr().String()
 	}
-	k := Kind{}
-	ctx := context.Background()
-	closes := serve(func(c net.Conn) { c.Close() })
-	if err := k.answers(ctx, closes, ""); err == nil {
-		t.Fatal("an at-once close answered")
-	}
-	waits := serve(func(c net.Conn) { buf := make([]byte, 1); c.Read(buf); c.Close() })
-	if err := k.answers(ctx, waits, ""); err != nil {
-		t.Fatalf("a server waiting for its client: %v", err)
-	}
-	speaks := serve(func(c net.Conn) { c.Write([]byte("+OK\r\n")); c.Close() })
-	if err := k.answers(ctx, speaks, ""); err != nil {
-		t.Fatalf("a server that speaks first: %v", err)
-	}
-	if err := k.answers(ctx, "127.0.0.1:1", ""); err == nil {
-		t.Fatal("a refused connection answered")
+	for _, labels := range []map[string]string{nil, {LabelMark: "other-k2345/ctr", LabelSpec: SpecHash(s)}} {
+		if _, err := Decide(Object{Name: "lease-k2345-ctr", Labels: labels, Running: true}, true, m, s); err == nil {
+			t.Errorf("a look-alike labelled %v was not refused", labels)
+		}
 	}
 }

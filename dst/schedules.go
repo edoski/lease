@@ -78,7 +78,7 @@ func newRace(seed uint64) *RaceSim {
 	var rep core.Reply
 	s.get(r.O, r.O, "", "app", func(x core.Reply) { rep = x })
 	s.drain()
-	if rep.Code != core.OK {
+	if rep.Refusal != nil {
 		s.violate("schedule", "the lease did not start: %+v", rep)
 		return r
 	}
@@ -191,10 +191,10 @@ func GetAtStage(seed uint64, i int) (Stage, error) {
 	}
 	switch {
 	case !committed:
-		if byName.Code != core.OK || byName.Lease != r.ID {
+		if byName.Refusal != nil || byName.Lease != r.ID {
 			return at, fmt.Errorf("stage %s: get app answered %+v, want the same lease %s", at, byName, r.ID)
 		}
-		if byID.Code != core.OK || byID.Lease != r.ID {
+		if byID.Refusal != nil || byID.Lease != r.ID {
 			return at, fmt.Errorf("stage %s: get %s answered %+v", at, r.ID, byID)
 		}
 		if ino := r.homeIno(); ino != r.Home {
@@ -204,10 +204,10 @@ func GetAtStage(seed uint64, i int) (Stage, error) {
 			return at, fmt.Errorf("stage %s: lease is %s after the get", at, kindOf(r.st.Leases[r.ID].State))
 		}
 	default:
-		if byName.Code != core.OK || byName.Lease == r.ID {
+		if byName.Refusal != nil || byName.Lease == r.ID {
 			return at, fmt.Errorf("stage %s: get app answered %+v, want a new lease", at, byName)
 		}
-		if byID.Code != core.Refused || !strings.HasPrefix(byID.Line, "gone") {
+		if byID.Refusal == nil || byID.Refusal.Class != core.ClassGone {
 			return at, fmt.Errorf("stage %s: get %s answered %+v, want gone", at, r.ID, byID)
 		}
 	}
@@ -226,7 +226,7 @@ func MisreadCorrects(seed uint64, window core.Instant) (reached string, err erro
 	}
 	r.onReduce = func(core.Input) {
 		switch st := r.st.Leases[r.ID].State.(type) {
-		case core.Shedding:
+		case core.Shedding, core.SheddingAdded:
 			reached = max(reached, "1 shed")
 		case core.Shed:
 			if st.EndedSeen != 0 {
@@ -260,7 +260,7 @@ func MisreadCorrects(seed uint64, window core.Instant) (reached string, err erro
 	var rep core.Reply
 	r.get(r.O, r.O, "", "app", func(x core.Reply) { rep = x })
 	r.drain()
-	if rep.Code != core.OK || rep.Lease != r.ID || r.homeIno() != r.Home {
+	if rep.Refusal != nil || rep.Lease != r.ID || r.homeIno() != r.Home {
 		return reached, fmt.Errorf("misread of %s: get answered %+v, home %d (was %d)", r.ID, rep, r.homeIno(), r.Home)
 	}
 	r.quiesce()

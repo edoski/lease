@@ -2,8 +2,10 @@ package dst
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/edoski/lease/core"
 )
@@ -22,6 +24,8 @@ type oracle struct {
 	lastAsked map[core.OwnerURI]uint64 // the last batch delivered that asked this owner
 	flights   map[core.LeaseID]flight
 	rerunBy   map[core.LeaseID]requester
+	stuck     map[core.CallID]bool // calls whose stop failed, until one succeeds
+	observed  core.Observed        // what the last restart read of the world
 }
 
 type requester struct {
@@ -41,7 +45,7 @@ func newOracle(s *Sim) *oracle {
 		s: s, deleting: map[core.LeaseID]bool{}, stopped: map[core.LeaseID]bool{}, uses: map[core.LeaseID]int{},
 		batches: map[uint64]core.AskOwners{}, truth: map[uint64]map[core.OwnerURI]bool{}, flights: map[core.LeaseID]flight{},
 		got: map[uint64]map[core.OwnerURI]core.Answer{}, lastAsked: map[core.OwnerURI]uint64{},
-		rerunBy: map[core.LeaseID]requester{},
+		rerunBy: map[core.LeaseID]requester{}, stuck: map[core.CallID]bool{},
 	}
 }
 
@@ -49,10 +53,20 @@ type snap struct {
 	kinds   map[core.LeaseID]string
 	holders map[core.LeaseID][]core.Holder
 	shed    map[core.LeaseID]uint64
+	calls   map[core.CallID]bool
+	held    map[core.CallID]core.QuietHeld // each held quiet
+	waits   map[core.CallID]core.ReqID     // each call's open still waiting
 }
 
 func (o *oracle) snapshot() snap {
-	sn := snap{kinds: map[core.LeaseID]string{}, holders: map[core.LeaseID][]core.Holder{}, shed: map[core.LeaseID]uint64{}}
+	sn := snap{kinds: map[core.LeaseID]string{}, holders: map[core.LeaseID][]core.Holder{}, shed: map[core.LeaseID]uint64{}, calls: map[core.CallID]bool{},
+		held: map[core.CallID]core.QuietHeld{}, waits: maps.Clone(o.s.st.CallWaits)}
+	for id, c := range o.s.st.Calls {
+		sn.calls[id] = true
+		if h, ok := c.Admission.(core.QuietHeld); ok {
+			sn.held[id] = h
+		}
+	}
 	for _, l := range sortedLeases(o.s.st) {
 		sn.kinds[l.ID] = kindOf(l.State)
 		for h := range l.Holds {
@@ -86,7 +100,7 @@ func (o *oracle) wantOf(l *core.Lease) core.Grade {
 				switch d.State.(type) {
 				case core.Shed:
 					g = max(g, core.GradeShed)
-				case core.Deleting:
+				case core.Deleting, core.Removing:
 				default:
 					g = max(g, core.GradeRun)
 				}
@@ -137,6 +151,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 			commits[l.ID] = true
 		}
 	}
+	o.stopsLeftNothing(in, effs)
 	for _, l := range sortedLeases(st) {
 		prev, existed := before.kinds[l.ID]
 		now := kindOf(l.State)
@@ -157,7 +172,8 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 		}
 		if now == "shed" && o.idle(l.ID) {
 			for _, pid := range sortedPids(s.w.procs) {
-				if p := s.w.procs[pid]; p.lease == l.ID && !p.foreign {
+				// an exec's command whose call's stop failed waits for that stop's retry
+				if p := s.w.procs[pid]; p.lease == l.ID && !p.foreign && !o.stuck[execCall(p.step)] {
 					s.violate("shed", "%s is shed, but pid %d of its step %s runs", l.ID, pid, p.step)
 				}
 			}
@@ -178,9 +194,133 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 	}
 	o.unique()
 	o.quiet()
+	o.admission(in, effs, before)
 	if e, ok := in.(core.End); ok {
 		o.ended(e.Call)
 	}
+}
+
+// stopsLeftNothing checks a stop's completion: a proc step or added proc the
+// core now reads stopped by the lease, nothing left (ByLease), has no live
+// member (L1). Otherwise needsStop trusts it, and nothing ever stops what runs.
+// A failed start's completion likewise: a step or added proc the core reads
+// as never started has no live member. A lease the core removed has no live
+// member either, nor a call whose record it ended.
+func (o *oracle) stopsLeftNothing(in core.Input, effs []core.Effect) {
+	s := o.s
+	check := func(l *core.Lease, name string, run core.StepRun) {
+		if down, ok := run.(core.ProcDown); ok && down.Exit.ByLease {
+			if ms := s.w.members(l.ID, name); len(ms) > 0 {
+				s.violate("L1", "%s's %s reads stopped by the lease, but pid %d of it runs", l.ID, name, ms[0].pid)
+			}
+		}
+	}
+	notStarted := func(l *core.Lease, name string, run core.StepRun) {
+		if _, ok := run.(core.NotYet); ok {
+			if ms := s.w.members(l.ID, name); len(ms) > 0 {
+				s.violate("L1", "%s's %s reads never started after its failed start, but pid %d of it runs", l.ID, name, ms[0].pid)
+			}
+		}
+		check(l, name, run)
+	}
+	switch in := in.(type) {
+	case core.StartFailed:
+		if l := s.st.Leases[in.ID]; l != nil && in.Index >= 0 && in.Index < len(l.Runs) {
+			switch l.Plan.Steps[in.Index].(type) {
+			case core.Proc, core.Job:
+				notStarted(l, l.Plan.Steps[in.Index].StepName(), l.Runs[in.Index])
+			default:
+			}
+		}
+	case core.AddedFailed:
+		if l := s.st.Leases[in.ID]; l != nil {
+			if a, ok := l.Added[in.Name]; ok {
+				notStarted(l, in.Name, a.Run)
+			}
+		}
+	case core.Stopped:
+		if l := s.st.Leases[in.ID]; l != nil && in.Index >= 0 && in.Index < len(l.Runs) {
+			name := l.Plan.Steps[in.Index].StepName()
+			switch l.Plan.Steps[in.Index].(type) {
+			case core.Proc:
+				check(l, name, l.Runs[in.Index])
+			case core.Object:
+				// a stop the engine refused leaves the object running: the
+				// core must keep it as one that runs
+				o := s.w.objects[objRef(core.LeaseMark{ID: l.ID, Step: name}, l.Key)]
+				if up, ok := l.Runs[in.Index].(core.ObjectUp); ok && !up.Running && o != nil && o.running && !o.foreign {
+					s.violate("L1", "%s's object %s reads stopped, but it runs", l.ID, name)
+				}
+			default:
+			}
+		}
+	case core.AddedStopped:
+		if l := s.st.Leases[in.ID]; l != nil {
+			if a, ok := l.Added[in.Name]; ok {
+				check(l, in.Name, a.Run)
+			}
+		}
+	case core.Deleted:
+		// a proc or job step the core now reads deleted (NotYet while
+		// Deleting) has no live member: RemoveLease's lease-wide kill would
+		// mask it, and the SysV ids only this step's delete reclaims would
+		// be forgotten
+		if l := s.st.Leases[in.ID]; l != nil && in.Index >= 0 && in.Index < len(l.Runs) {
+			if _, gone := l.Runs[in.Index].(core.NotYet); !gone {
+				break
+			}
+			name := l.Plan.Steps[in.Index].StepName()
+			switch l.Plan.Steps[in.Index].(type) {
+			case core.Proc, core.Job:
+				if ms := s.w.members(l.ID, name); len(ms) > 0 {
+					s.violate("L1", "%s's %s reads deleted, but pid %d of it runs", l.ID, name, ms[0].pid)
+				}
+			default: // an object a crash cut is destroyed lease-wide, at RemoveLease, by its label
+			}
+		}
+	case core.Removed:
+		if s.st.Leases[in.ID] != nil {
+			break
+		}
+		for _, pid := range sortedPids(s.w.procs) { // by truth: with its record gone, no mark resolves to it
+			if p := s.w.procs[pid]; p.lease == in.ID && !p.foreign {
+				s.violate("L1", "%s was removed, but pid %d of its step %s runs", in.ID, pid, p.step)
+				break
+			}
+		}
+	case core.CallStopped:
+		o.stuck[in.Call] = in.Err != nil
+		if in.Err == nil {
+			delete(o.stuck, in.Call)
+		}
+		if !slices.Contains(effs, core.Effect(core.Tombstone{Call: in.Call})) {
+			break
+		}
+		for _, pid := range sortedPids(s.w.procs) {
+			p := s.w.procs[pid]
+			if c := s.calls[in.Call]; p.call == in.Call && (c == nil || p != c.proc) || p.step == core.ExecStep(in.Call) {
+				s.violate("L1", "call %s's record ended, but pid %d carrying its mark runs", in.Call, pid)
+				break
+			}
+		}
+	default:
+	}
+}
+
+// stuck: something a failed stop or delete left waits for the retry the
+// next daemon start makes, and the daemon would exit idle: no call is open,
+// and every lease left is degraded by a failed stop or stuck deleting.
+func (o *oracle) stuckIdle() bool {
+	st := o.s.st
+	if st == nil || len(st.Calls) > 0 {
+		return false
+	}
+	for _, l := range sortedLeases(st) {
+		if core.Stuck(l) == nil {
+			return false
+		}
+	}
+	return len(st.Leases) > 0 || len(o.stuck) > 0
 }
 
 // idle: nothing of the lease is queued or in flight.
@@ -190,6 +330,7 @@ func (o *oracle) idle(id core.LeaseID) bool { return o.s.x.Idle(id) }
 // recorded ready with every process alive, and still wanted, stays ready, and
 // nothing is stopped, deleted or restarted on it.
 func (o *oracle) restarted(leases []core.Lease, obs core.Observed, effs []core.Effect) {
+	o.observed = obs
 	for _, l := range leases {
 		if _, ready := l.State.(core.Ready); !ready {
 			continue
@@ -206,6 +347,9 @@ func (o *oracle) restarted(leases []core.Lease, obs core.Observed, effs []core.E
 		}
 		if x := o.s.st.Leases[l.ID]; !alive || x != nil && o.wantOf(x) < core.GradeRun {
 			continue // a process died, or its owner or holder ended while the daemon was down
+		}
+		if x := o.s.st.Leases[l.ID]; x != nil && strings.HasPrefix(kindOf(x.State), "shed") {
+			o.s.violate("I4", "%s shed at the restart while wanted: owner %s %v", l.ID, x.Owner, o.s.st.Answers[x.Owner])
 		}
 		if x := o.s.st.Leases[l.ID]; x == nil || kindOf(x.State) != "ready" {
 			o.s.violate("I13", "%s was ready with every process alive, and the restart left it %v", l.ID, x)
@@ -226,7 +370,7 @@ func (o *oracle) restarted(leases []core.Lease, obs core.Observed, effs []core.E
 func (o *oracle) noteUses(in core.Input, effs []core.Effect) {
 	st := o.s.st
 	for _, e := range effs {
-		if rep, ok := e.(core.Reply); ok && (rep.Code == core.Refused || rep.Code == core.Mismatch) {
+		if rep, ok := e.(core.Reply); ok && (rep.Refusal != nil && (rep.Refusal.Class.Exit() == 2 || rep.Refusal.Class.Exit() == 6)) {
 			switch in := in.(type) {
 			case core.Get:
 				if rep.Req == in.Req {
@@ -349,7 +493,7 @@ func (o *oracle) liveHold(hs []core.Holder) bool {
 			}
 		case core.HeldByLease:
 			if d := st.Leases[h.ID]; d != nil {
-				if _, del := d.State.(core.Deleting); !del {
+				if !core.IsDeleting(d.State) {
 					return true
 				}
 			}
@@ -394,7 +538,7 @@ func (o *oracle) unique() {
 				claim(c.Port, string(l.ID))
 			}
 		}
-		if _, del := l.State.(core.Deleting); !del {
+		if !core.IsDeleting(l.State) {
 			k := l.Owner.String() + " " + l.Name
 			if other, ok := names[k]; ok {
 				o.s.violate("I7", "%s and %s share owner and name %q", other, l.ID, l.Name)
@@ -402,7 +546,7 @@ func (o *oracle) unique() {
 			names[k] = l.ID
 		}
 	}
-	for _, id := range sortedKeys(callIDs(st)) {
+	for _, id := range slices.Sorted(maps.Keys(callIDs(st))) {
 		for _, p := range st.Calls[core.CallID(id)].Ports {
 			claim(p, id)
 		}
@@ -417,29 +561,245 @@ func callIDs(st *core.State) map[string]bool {
 	return m
 }
 
-// quiet checks I15: nothing inside the holder's call tree waits on quiet.
+// quiet checks I15: nothing inside a running call's tree waits on
+// admission.
 func (o *oracle) quiet() {
 	st := o.s.st
-	if len(st.QuietQ) == 0 {
-		return
-	}
-	head := st.Calls[st.QuietQ[0]]
-	if head == nil {
-		return
-	}
-	if _, held := head.Quiet.(core.QuietHeld); !held {
-		return
-	}
-	for id := range st.CallWaits {
+	for _, id := range slices.Sorted(maps.Keys(st.CallWaits)) {
 		c := st.Calls[id]
-		for i := 0; c != nil && i < 64; i++ {
-			if c.ID == head.ID && c.ID != id {
-				o.s.violate("I15", "call %s waits on quiet held by its own tree %s", id, head.ID)
+		if c == nil || c.Exec != "" {
+			continue // an exec waits for its lease, not for admission
+		}
+		for a, i := st.Calls[c.Admitted], 0; a != nil && i < 64; a, i = st.Calls[a.Admitted], i+1 {
+			if core.Running(st, a) {
+				o.s.violate("I15", "call %s waits on admission inside running call %s's tree", id, a.ID)
 				return
 			}
-			c = st.Calls[c.Admitted]
 		}
 	}
+}
+
+// admission checks I17 to I19 after every step (§4.4).
+//
+// I17: a light run waits only behind a held quiet or the queue's head in
+// its drain window, and never past LightWaitMax from its open.
+// I18: a quiet is held only once no run from outside its tree runs and no
+// lease starts, and for at most QuietHoldMax; a run let in beside a hold
+// is counted on it; the queue's head waits only while outside work runs.
+// I19: quiet is held urgent first, then in the order calls opened, and a
+// hold ends only with its call or at QuietHoldMax.
+func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
+	s, st := o.s, o.s.st
+	now := st.Now()
+	var held *core.Call
+	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
+		if _, ok := st.Calls[id].Admission.(core.QuietHeld); ok {
+			if held != nil {
+				s.violate("I18", "quiet %s and %s held at once", held.ID, id)
+				return
+			}
+			held = st.Calls[id]
+		}
+	}
+	var head *core.Call
+	if len(st.Queue) > 0 {
+		head = st.Calls[st.Queue[0]]
+	}
+
+	// I17
+	for _, id := range slices.Sorted(maps.Keys(st.CallWaits)) {
+		c := st.Calls[id]
+		if c == nil || c.Exec != "" || o.inRunningTree(c) {
+			continue // an exec waits for its lease; I15 covers a tree
+		}
+		if _, light := c.Admission.(core.Light); !light {
+			continue
+		}
+		if now >= c.Opened.Add(core.LightWaitMax) {
+			s.violate("I17", "light %s still waits on quiet %v after its open", id, time.Duration(now-c.Opened)*time.Microsecond)
+			return
+		}
+		draining := false
+		if head != nil {
+			w, _ := head.Admission.(core.QuietWaiting)
+			draining = now < w.Head.Add(core.LightWaitMax)
+		}
+		if held == nil && !draining {
+			s.violate("I17", "light %s waits with no quiet held and no head draining", id)
+			return
+		}
+	}
+
+	// I18
+	if held != nil {
+		h := held.Admission.(core.QuietHeld)
+		if now >= h.Since.Add(core.QuietHoldMax) {
+			s.violate("I18", "quiet %s held past QuietHoldMax, since %d", held.ID, h.Since)
+			return
+		}
+		if was, ok := before.held[held.ID]; !ok {
+			for _, c := range slices.Sorted(maps.Keys(st.Calls)) {
+				if o.runs(c) && o.outside(c, held.ID) {
+					s.violate("I18", "quiet %s held while %s runs outside its tree", held.ID, c)
+					return
+				}
+			}
+			for _, l := range sortedLeases(st) {
+				if core.IsStarting(l.State) {
+					s.violate("I18", "quiet %s held while %s starts", held.ID, l.ID)
+					return
+				}
+			}
+		} else {
+			let := 0 // light runs let in this step, outside any running tree
+			waits := before.waits
+			if op, ok := in.(core.Open); ok { // a new call, or one re-attaching
+				waits = maps.Clone(waits)
+				waits[op.Call.ID] = op.Req
+			}
+			for _, e := range effs {
+				r, ok := e.(core.Reply)
+				if !ok || r.Refusal != nil {
+					continue
+				}
+				for id, req := range waits {
+					c := st.Calls[id]
+					if req != r.Req || c == nil || c.Exec != "" || o.inRunningTree(c) {
+						continue
+					}
+					if _, light := c.Admission.(core.Light); light {
+						let++
+					}
+				}
+			}
+			if h.Disturbed-was.Disturbed != let {
+				s.violate("I18", "quiet %s let in %d runs from outside its tree and counts %d", held.ID, let, h.Disturbed-was.Disturbed)
+				return
+			}
+			s.Stats.Disturbed += let
+		}
+	}
+	if head != nil {
+		if _, waiting := head.Admission.(core.QuietWaiting); !waiting {
+			s.violate("I18", "%s is queued, held or light", head.ID)
+			return
+		}
+		if !o.outsideWork(st, head) {
+			s.violate("I18", "quiet %s waits at the head with nothing outside its tree running", head.ID)
+			return
+		}
+	}
+
+	// I19
+	for _, id := range slices.Sorted(maps.Keys(before.held)) {
+		c := st.Calls[id]
+		if c == nil {
+			continue // it ended
+		}
+		switch a := c.Admission.(type) {
+		case core.QuietHeld:
+		case core.Light:
+			if a.Lapsed == nil || now < a.Lapsed.Since.Add(core.QuietHoldMax) {
+				s.violate("I19", "held quiet %s preempted", id)
+				return
+			}
+			s.Stats.Lapses++
+		case core.QuietWaiting:
+			s.violate("I19", "held quiet %s queued again", id)
+			return
+		}
+	}
+	if held != nil {
+		if _, was := before.held[held.ID]; !was {
+			if urgentOf(held) {
+				s.Stats.UrgentHolds++
+			}
+			for _, id := range st.Queue {
+				if w := st.Calls[id]; precedes(w, held) {
+					s.violate("I19", "quiet %s held while %s, ahead of it, waits", held.ID, id)
+					return
+				}
+			}
+		}
+	}
+}
+
+// precedes: quiet call a goes ahead of b, urgent first, then in the order
+// they opened.
+func precedes(a, b *core.Call) bool {
+	ua, ub := urgentOf(a), urgentOf(b)
+	if ua != ub {
+		return ua
+	}
+	if a.Opened != b.Opened {
+		return a.Opened < b.Opened
+	}
+	return a.ID < b.ID
+}
+
+func urgentOf(c *core.Call) bool {
+	switch a := c.Admission.(type) {
+	case core.QuietWaiting:
+		return a.Urgent != ""
+	case core.QuietHeld:
+		return a.Urgent != ""
+	case core.Light:
+	}
+	return false
+}
+
+// inRunningTree: some call c was started inside is running.
+func (o *oracle) inRunningTree(c *core.Call) bool {
+	st := o.s.st
+	for a, i := st.Calls[c.Admitted], 0; a != nil && i < 64; a, i = st.Calls[a.Admitted], i+1 {
+		if core.Running(st, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// runs: run c's open was answered and its CLI lives. A call the core
+// rebuilt at a restart reads as running until its CLI re-attaches; this is
+// what the CLI was told.
+func (o *oracle) runs(id core.CallID) bool {
+	c := o.s.calls[id]
+	return c != nil && c.in && c.proc.alive && o.s.st.Calls[id].Exec == ""
+}
+
+// outside: call c is from outside root's tree. A call whose parent ended
+// is that parent's work, stopping with its mark: never outside.
+func (o *oracle) outside(c, root core.CallID) bool {
+	st := o.s.st
+	for i := 0; i < 64; i++ {
+		if c == root {
+			return false
+		}
+		x := st.Calls[c]
+		if x == nil {
+			return false
+		}
+		if x.Admitted == "" {
+			return true
+		}
+		c = x.Admitted
+	}
+	return false
+}
+
+// outsideWork: a call runs, or a lease starts, from outside head's tree.
+func (o *oracle) outsideWork(st *core.State, head *core.Call) bool {
+	for _, c := range st.Calls {
+		if core.Running(st, c) && !core.InTree(st, c, head.ID) {
+			return true
+		}
+	}
+	for _, l := range st.Leases {
+		if core.IsStarting(l.State) {
+			return true
+		}
+	}
+	return false
 }
 
 // ended checks I12: a call's holds, ports and quiet go with its CLI.
@@ -454,12 +814,12 @@ func (o *oracle) ended(id core.CallID) {
 		}
 	}
 	for p, c := range st.Ports {
-		if c.Call == id {
+		if c == (core.ClaimedByCall{ID: id}) {
 			o.s.violate("I12", "port %d still claimed by ended call %s", p, id)
 		}
 	}
-	if slices.Contains(st.QuietQ, id) {
-		o.s.violate("I12", "ended call %s still queued for quiet", id)
+	if slices.Contains(st.Queue, id) {
+		o.s.violate("I12", "ended call %s still queued for admission", id)
 	}
 }
 
@@ -505,7 +865,7 @@ func (o *oracle) othersLive(l *core.Lease) bool {
 		case core.HeldByLease:
 			if d := o.s.st.Leases[h.ID]; d != nil {
 				switch d.State.(type) {
-				case core.Shed, core.Deleting:
+				case core.Shed, core.Deleting, core.Removing:
 				default:
 					return true
 				}
@@ -539,7 +899,7 @@ func (o *oracle) checkStart(e core.StartStep) {
 		o.checkSpawn("I10", st.Exe, e.Mark, e.Key, e.Env)
 	default:
 	}
-	if len(e.Env) == 0 || e.Env[0].Key != "PATH" || string(e.Env[0].Value) != l.Plan.PATH {
+	if len(e.Env) == 0 || e.Env[0].Key != "PATH" || e.Env[0].Value.String() != l.Plan.PATH {
 		o.s.violate("I10", "%s step %s does not get the frozen PATH", e.ID, e.Mark.Step)
 	}
 }
@@ -570,7 +930,7 @@ func (o *oracle) answered(a core.AskOwners, truth map[core.OwnerURI]bool, got ma
 // reply checks I6 and I8 on what a CLI is told.
 func (o *oracle) reply(rep core.Reply, r *req) {
 	s := o.s
-	if rep.Code != core.OK || rep.Lease == "" || rep.Exports == nil {
+	if rep.Refusal != nil || rep.Lease == "" || rep.Exports == nil {
 		return
 	}
 	if o.deleting[rep.Lease] {
@@ -580,12 +940,18 @@ func (o *oracle) reply(rep core.Reply, r *req) {
 	if l == nil {
 		return
 	}
+	// the oracle's own statement of "a lease it needs": its need steps' and
+	// its client's needs' children, at any depth (core.NeedClosure is the code's)
 	closure := map[core.LeaseID]bool{l.ID: true}
 	for changed := true; changed; {
 		changed = false
 		for id := range closure {
 			if x := s.st.Leases[id]; x != nil {
-				for _, run := range x.Runs {
+				runs := slices.Clone(x.Runs)
+				for _, a := range x.Added {
+					runs = append(runs, a.Run)
+				}
+				for _, run := range runs {
 					if h, ok := run.(core.NeedHeld); ok && !closure[h.ID] {
 						closure[h.ID], changed = true, true
 					}
@@ -608,7 +974,7 @@ func (o *oracle) reply(rep core.Reply, r *req) {
 func servedPorts(exports []core.EnvVar) []uint16 {
 	var ports []uint16
 	for _, e := range exports {
-		v := string(e.Value)
+		v := e.Value.String()
 		if i := strings.Index(v, "127.0.0.1:"); i >= 0 {
 			n := 0
 			for _, c := range v[i+len("127.0.0.1:"):] {
@@ -632,7 +998,7 @@ func (o *oracle) afterRecover() {
 	for id := range s.st.Calls {
 		c := s.calls[id]
 		switch {
-		case c != nil && !c.proc.alive && s.w.procs[c.proc.pid] != nil:
+		case c != nil && !c.proc.alive && s.w.procs[c.proc.pid] != nil && o.observed.CLIs[id]:
 			s.violate("I3", "call %s kept across a restart: its CLI's reused pid %d passed for the CLI", id, c.proc.pid)
 		case c == nil || !c.proc.alive:
 			s.violate("I12", "call %s outlived its CLI across a restart", id)
@@ -697,18 +1063,18 @@ func (o *oracle) quiescent() {
 			return
 		}
 	}
-	for _, ref := range sortedKeys(s.w.objects) {
+	for _, ref := range slices.Sorted(maps.Keys(s.w.objects)) {
 		if !s.w.objects[ref].foreign {
 			s.violate("L1", "object %s left", ref)
 		}
 	}
-	for _, path := range sortedKeys(s.w.folders) {
+	for _, path := range slices.Sorted(maps.Keys(s.w.folders)) {
 		if !s.w.folders[path].foreign {
 			s.violate("L1", "folder %s left", path)
 			return
 		}
 	}
-	for _, k := range sortedKeys(s.w.plans) {
+	for _, k := range slices.Sorted(maps.Keys(s.w.plans)) {
 		s.violate("L1", "plan.json of %s left", k)
 		return
 	}
@@ -732,4 +1098,10 @@ func (o *oracle) holds(l *core.Lease) string {
 	}
 	slices.Sort(hs)
 	return strings.Join(hs, ", ")
+}
+
+// execCall is the call an exec's step runs for; "" for any other step.
+func execCall(step string) core.CallID {
+	c, _ := core.ExecCall(step)
+	return c
 }

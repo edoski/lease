@@ -1,9 +1,9 @@
 // Package container is the `container` kind of docs/design.md §5.1: a generic
 // Linux container, one driver per platform (container/apple on the Mac,
 // container/docker on Linux). The kind lowers a need's params into a plan
-// whose one object step a driver makes; Start, Stop, Destroy and the reconcile
-// helpers here are what the executor calls for that step. A driver destroys
-// only an object whose label it has just reread (core.Labelled, I3).
+// whose one object step a driver makes; it is a kind.Objects, whose methods
+// the daemon calls for that step. A driver destroys only an object whose
+// label it has just reread (core.Labelled, I3).
 package container
 
 import (
@@ -111,6 +111,34 @@ func (o Object) Mark() (core.LeaseMark, bool) { return ParseMark(o.Labels[LabelM
 func (o Object) Carries(m core.LeaseMark) bool {
 	v, ok := o.Labels[LabelMark]
 	return ok && core.Labelled(m, LabelMark+"="+v)
+}
+
+// Action is what a create does with the object of its name (Decide).
+type Action uint8
+
+const (
+	Make    Action = iota + 1 // none is there: make it
+	Keep                      // made from this spec and running: nothing to do
+	Start                     // made from this spec and stopped: start it
+	Replace                   // made from another spec: remove it, then make it
+)
+
+// Decide is a create's decision over what the engine shows of the object's
+// name (I3): an object of that name without the mark is refused and left
+// alone; one carrying it is kept when made from the same spec, so a create
+// retried after a crash never makes a second one, and replaced otherwise.
+func Decide(o Object, found bool, m core.LeaseMark, s Spec) (Action, error) {
+	switch {
+	case !found:
+		return Make, nil
+	case !o.Carries(m):
+		return 0, fmt.Errorf("%s exists without the mark %s: left alone", o.Name, core.MarkLabel(m))
+	case o.Labels[LabelSpec] != SpecHash(s):
+		return Replace, nil
+	case o.Running:
+		return Keep, nil
+	}
+	return Start, nil
 }
 
 // Driver is one engine. Every call names the object by the lease's key and

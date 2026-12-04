@@ -2,6 +2,8 @@ package dst
 
 import (
 	"github.com/edoski/lease/core"
+	"maps"
+	"slices"
 )
 
 // maxEvents bounds one run; a run that does not go quiet within it is a
@@ -52,15 +54,22 @@ func (s *Sim) quiesce() {
 	}
 	s.misreadUntil, s.sourceDead = 0, false
 	s.w.toolGone = map[string]bool{}
+	s.w.killFails, s.w.killFailsUntil = 0, 0
+	s.w.engineFails, s.w.engineFailsUntil = 0, 0
 	s.drain()
 	for _, u := range s.ownerList() {
 		s.owners[u].active = false
 	}
-	for _, id := range sortedKeys(cliIDs(s.calls)) {
+	for _, id := range slices.Sorted(maps.Keys(cliIDs(s.calls))) {
 		s.cliExit(s.calls[core.CallID(id)])
 	}
-	for round := 0; round < 80 && s.err == nil; round++ {
+	for round, exits := 0, 0; round < 80 && s.err == nil; round++ {
 		s.drain()
+		if exits < 4 && s.o.stuckIdle() {
+			exits++
+			s.idleExit() // what a failed stop left is retried by the next start
+			continue
+		}
 		if s.st != nil && len(s.st.Leases) == 0 && len(s.st.Calls) == 0 {
 			break
 		}

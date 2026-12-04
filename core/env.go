@@ -26,7 +26,7 @@ func MarkLabel(m LeaseMark) string { return "lease.mark=" + string(m.ID) + "/" +
 // The caller's login variables, frozen at get, follow PATH. A runtime reads
 // the first TMPDIR, so the recipe's never comes first.
 func stepEnv(s *State, l *Lease, st Step) []EnvVar {
-	env := append([]EnvVar{{Key: "PATH", Value: Word(l.Plan.PATH)}}, l.Plan.Login...)
+	env := append([]EnvVar{{Key: "PATH", Value: Text(l.Plan.PATH)}}, l.Plan.Login...)
 	var vars []EnvVar
 	switch st := st.(type) {
 	case Proc:
@@ -45,7 +45,69 @@ func stepEnv(s *State, l *Lease, st Step) []EnvVar {
 		}
 		env = append(env, v)
 	}
-	return append(env, EnvVar{Key: "TMPDIR", Value: Word(TmpDir(l.Plan.Root, l.Key, st.StepName()))})
+	return append(env, EnvVar{Key: "TMPDIR", Value: Text(string(TmpDir(l.Plan.Root, l.Key, st.StepName())))})
+}
+
+// cwdOf is where a step runs: its cwd inside the lease's checkout, or the
+// lease's folder for a lease with no checkout.
+func cwdOf(l *Lease, st Step) AbsPath {
+	co := l.Plan.Source.Checkout
+	if co == "" {
+		return AbsPath(string(l.Plan.Root) + "/" + string(l.Key))
+	}
+	var rel RelPath
+	switch st := st.(type) {
+	case Proc:
+		rel = st.Cwd
+	case Job:
+		rel = st.Cwd
+	default:
+	}
+	if rel == "" {
+		return co
+	}
+	return AbsPath(string(co) + "/" + string(rel))
+}
+
+// readyPort is the port a step's tcp or http probe dials: a number, or a
+// port of the lease by name, claimed by now; 0 when it names none.
+func readyPort(l *Lease, st Step) uint16 {
+	var pr Probe = ProbeNone{}
+	switch st := st.(type) {
+	case Proc:
+		pr = st.Ready
+	case Job:
+		pr = st.Ready
+	default:
+	}
+	var name string
+	switch pr := pr.(type) {
+	case ProbeTCP:
+		name = pr.Port
+	case ProbeHTTP:
+		name = pr.Port
+	case ProbeNone, ProbeCmd:
+		return 0
+	}
+	if n, err := strconv.Atoi(name); err == nil {
+		if n > 0 && n < 65536 {
+			return uint16(n)
+		}
+		return 0
+	}
+	for i, st := range l.Plan.Steps {
+		if p, ok := st.(Port); ok && p.Name == name {
+			if c, ok := l.Runs[i].(PortClaimed); ok {
+				return c.Port
+			}
+		}
+	}
+	if a, ok := l.Added[name]; ok {
+		if c, ok := a.Run.(PortClaimed); ok {
+			return c.Port
+		}
+	}
+	return 0
 }
 
 // expandStep expands a step's runtime templates: port, dir, out, need and
@@ -101,7 +163,12 @@ func (x *expander) value(v any) any {
 	switch v := v.(type) {
 	case string:
 		if strings.HasPrefix(v, "${") && strings.IndexByte(v, '}') == len(v)-1 {
-			return string(x.word(Word(v)))
+			seg, err := parseRef(v[2 : len(v)-1])
+			if err != nil {
+				x.fail(err)
+				return v
+			}
+			return x.ref(seg)
 		}
 	case []any:
 		for i := range v {
@@ -118,7 +185,7 @@ func (x *expander) value(v any) any {
 // expandExports is what get prints and run merges.
 func expandExports(s *State, l *Lease) ([]EnvVar, error) {
 	x := expander{s: s, l: l}
-	out := []EnvVar{{Key: "LEASE", Value: Word(l.ID)}}
+	out := []EnvVar{{Key: "LEASE", Value: Text(string(l.ID))}}
 	for _, e := range l.Plan.Exports {
 		out = append(out, EnvVar{Key: e.Key, Value: x.word(e.Value)})
 	}
@@ -156,62 +223,64 @@ func (x *expander) env(vs []EnvVar) []EnvVar {
 	return out
 }
 
+// word is w with each reference resolved: literal text alone.
 func (x *expander) word(w Word) Word {
-	s := string(w)
 	var b strings.Builder
-	for {
-		i := strings.Index(s, "${")
-		if i < 0 {
-			b.WriteString(s)
-			return Word(b.String())
-		}
-		j := strings.IndexByte(s[i:], '}')
-		if j < 0 {
-			b.WriteString(s)
-			return Word(b.String())
-		}
-		b.WriteString(s[:i])
-		v, err := x.lookup(s[i+2 : i+j])
-		if err != nil && x.err == nil {
-			x.err = err
-		}
-		b.WriteString(v)
-		s = s[i+j+1:]
+	for _, s := range w {
+		b.WriteString(x.ref(s))
+	}
+	return Text(b.String())
+}
+
+func (x *expander) fail(err error) {
+	if x.err == nil {
+		x.err = err
 	}
 }
 
-func (x *expander) lookup(ref string) (string, error) {
+// ref is what s resolves to now; "" and the expander's error when the
+// lease has not made it yet, or the plan names what it lacks.
+func (x *expander) ref(s Seg) string {
+	v, err := x.lookup(s)
+	if err != nil {
+		x.fail(err)
+	}
+	return v
+}
+
+func (x *expander) lookup(s Seg) (string, error) {
 	l := x.l
-	head, rest, _ := strings.Cut(ref, ".")
-	switch head {
-	case "lease":
-		if rest == "id" {
-			return string(l.ID), nil
-		}
-	case "port":
+	switch s := s.(type) {
+	case Lit:
+		return string(s), nil
+	case LeaseIDRef:
+		return string(l.ID), nil
+	case PortRef:
 		for i, st := range l.Plan.Steps {
-			if p, ok := st.(Port); ok && p.Name == rest {
+			if p, ok := st.(Port); ok && p.Name == s.Name {
 				if c, ok := l.Runs[i].(PortClaimed); ok {
 					return strconv.Itoa(int(c.Port)), nil
 				}
-				return "", fmt.Errorf("port %s is not claimed", rest)
+				return "", fmt.Errorf("port %s is not claimed", s.Name)
 			}
 		}
-		if a, ok := l.Added[rest]; ok {
+		if a, ok := l.Added[s.Name]; ok {
 			if c, ok := a.Run.(PortClaimed); ok {
 				return strconv.Itoa(int(c.Port)), nil
 			}
 		}
-	case "dir":
+		return "", fmt.Errorf("no port %s", s.Name)
+	case DirRef:
 		for i, st := range l.Plan.Steps {
-			if d, ok := st.(Dir); ok && d.Name == rest {
+			if d, ok := st.(Dir); ok && d.Name == s.Name {
 				if m, ok := l.Runs[i].(DirMade); ok {
 					return string(m.Path), nil
 				}
-				return "", fmt.Errorf("dir %s is not made", rest)
+				return "", fmt.Errorf("dir %s is not made", s.Name)
 			}
 		}
-	case "out":
+		return "", fmt.Errorf("no dir %s", s.Name)
+	case OutRef:
 		for _, run := range l.Runs {
 			var out map[string]string
 			switch run := run.(type) {
@@ -221,32 +290,32 @@ func (x *expander) lookup(ref string) (string, error) {
 				out = run.Out
 			default:
 			}
-			if v, ok := out[rest]; ok {
+			if v, ok := out[s.Key]; ok {
 				return v, nil
 			}
 		}
-		return "", fmt.Errorf("no job output %s", rest)
-	case "need":
-		alias, key, _ := strings.Cut(rest, ".")
+		return "", fmt.Errorf("no job output %s", s.Key)
+	case NeedRef:
 		for i, st := range l.Plan.Steps {
-			if n, ok := st.(Need); ok && n.Name == alias {
+			if n, ok := st.(Need); ok && n.Name == s.Alias {
 				h, ok := l.Runs[i].(NeedHeld)
 				c := x.s.Leases[h.ID]
 				if !ok || c == nil || x.depth > 8 {
-					return "", fmt.Errorf("need %s is not held", alias)
+					return "", fmt.Errorf("need %s is not held", s.Alias)
 				}
 				sub := expander{s: x.s, l: c, depth: x.depth + 1}
 				for _, e := range c.Plan.Exports {
-					if e.Key == key {
+					if e.Key == s.Key {
 						v := sub.word(e.Value)
-						return string(v), sub.err
+						return v.String(), sub.err
 					}
 				}
-				return "", fmt.Errorf("need %s exports no %s", alias, key)
+				return "", fmt.Errorf("need %s exports no %s", s.Alias, s.Key)
 			}
 		}
+		return "", fmt.Errorf("no need %s", s.Alias)
 	}
-	return "", fmt.Errorf("unknown template ${%s}", ref)
+	return "", nil
 }
 
 // checkedPorts: every probed port and every exported loopback URL's port (I8).
@@ -257,7 +326,7 @@ func checkedPorts(s *State, l *Lease) []uint16 {
 			ports = append(ports, p)
 		}
 	}
-	portOf := func(name string) uint16 {
+	claimed := func(name string) uint16 {
 		for i, st := range l.Plan.Steps {
 			if p, ok := st.(Port); ok && p.Name == name {
 				if c, ok := l.Runs[i].(PortClaimed); ok {
@@ -278,15 +347,15 @@ func checkedPorts(s *State, l *Lease) []uint16 {
 		}
 		switch pr := pr.(type) {
 		case ProbeTCP:
-			add(portOf(pr.Port))
+			add(claimed(pr.Port))
 		case ProbeHTTP:
-			add(portOf(pr.Port))
+			add(claimed(pr.Port))
 		case ProbeNone, ProbeCmd:
 		}
 	}
 	exports, _ := expandExports(s, l)
 	for _, e := range exports {
-		add(loopbackPort(string(e.Value)))
+		add(loopbackPort(e.Value.String()))
 	}
 	slices.Sort(ports)
 	return ports

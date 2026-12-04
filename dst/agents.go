@@ -2,6 +2,7 @@ package dst
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -114,7 +115,7 @@ func (s *Sim) requestFrom(cliProc *wproc, kind string, max core.Instant, build f
 		if r, pending := s.reqs[id]; !pending || s.st == nil || r.cli != nil && !r.cli.alive {
 			return // answered, retried, or nobody waits any more
 		}
-		s.deliver(core.Expired{Req: id})
+		s.deliver(core.Expired{Req: id, Now: s.now})
 		if _, pending := s.reqs[id]; pending {
 			s.violate("I12", "request %d (%s) got no reply at its --max", id, kind)
 		}
@@ -135,14 +136,7 @@ func (s *Sim) replied(rep core.Reply) {
 
 // ---------- recipes ----------
 
-func (s *Sim) key() core.Key {
-	const b32 = "abcdefghijklmnopqrstuvwxyz234567"
-	var k [5]byte
-	for i := range k {
-		k[i] = b32[s.rng.IntN(32)]
-	}
-	return core.Key(k[:])
-}
+func (s *Sim) key() core.Key { return core.NewKey(s.rng.IntN, nil) }
 
 func (s *Sim) freeze(name string, params map[string]string, args []string) (core.FrozenPlan, string, error) {
 	in := core.FreezeInput{
@@ -270,10 +264,11 @@ type cli struct {
 	proc  *wproc
 	owner core.OwnerURI
 	cmd   *wproc
-	quiet bool
+	ask   core.Ask
+	in    bool // its open was answered: its command may run
 }
 
-func (s *Sim) recipeNames() []string { return sortedKeys(s.file.Recipes) }
+func (s *Sim) recipeNames() []string { return slices.Sorted(maps.Keys(s.file.Recipes)) }
 
 func (s *Sim) pickOwner(active bool) (core.OwnerURI, bool) {
 	var cands []core.OwnerURI
@@ -316,7 +311,7 @@ func (s *Sim) get(owner, caller core.OwnerURI, call core.CallID, name string, th
 	plan, ident, err := s.freeze(name, nil, args)
 	if err != nil {
 		if then != nil {
-			then(core.Reply{Code: core.Refused, Line: err.Error()})
+			then(core.Reply{Refusal: core.Refuse(core.ClassRefused, "%v", err)})
 		}
 		return
 	}
@@ -334,16 +329,16 @@ func (s *Sim) use(id core.LeaseID, caller core.OwnerURI, call core.CallID, then 
 	}, then)
 }
 
-// run is `lease run [--quiet] <recipe|id> -- cmd`: a call whose CLI lives in
-// the agent's tree, its command marked by the call's TMPDIR.
+// run is `lease run [--quiet] <recipe|id> -- cmd`: a call whose CLI
+// lives in the agent's tree, its command marked by the call's TMPDIR.
 func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 	tmp := "/tmp/agent/"
 	if parent != nil {
 		tmp = string(core.CallTmpDir(root, parent.id))
 	}
 	p := s.w.spawn(&wproc{tmpdir: tmp})
-	c := &cli{proc: p, owner: owner, quiet: parent == nil && s.rng.IntN(6) == 0}
-	c.id = core.CallID(fmt.Sprintf("%d@%d", p.pid, p.start))
+	c := &cli{proc: p, owner: owner, ask: s.pickAsk()}
+	c.id = core.CallIDOf(core.ProcHandle{Pid: p.pid, StartUs: p.start})
 	p.call = c.id
 	s.calls[c.id] = c
 	call := core.Call{ID: c.id, CLI: s.w.handle(p), Owner: owner}
@@ -351,29 +346,33 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 		call.Admitted = parent.id
 	}
 	life := s.dur(10, 8000)
+	if _, quiet := c.ask.(core.QuietWaiting); quiet && s.rng.IntN(4) == 0 {
+		life = s.dur(20_000, 2_400_000) // past LightWaitMax, and at times past QuietHoldMax
+	}
 	if s.cfg.Faults && s.rng.IntN(5) == 0 {
 		s.at(s.dur(1, 3000), false, func() { s.cliExit(c) }) // killed mid-call
 	}
 	maxWait := 100 * sec
-	if c.quiet {
+	if _, light := c.ask.(core.Light); !light {
 		maxWait = 3600 * sec
 	}
 	s.requestFrom(p, "open", maxWait, func(id core.ReqID) core.Input {
-		return core.Open{Req: id, Now: s.now, Call: call, Quiet: c.quiet, Ports: []string{"E2E"}}
+		return core.Open{Req: id, Now: s.now, Call: call, Ask: c.ask, Ports: []string{"E2E"}}
 	}, func(rep core.Reply) {
-		if rep.Code != core.OK || !p.alive {
+		if rep.Refusal != nil || !p.alive {
 			s.cliExit(c)
 			return
 		}
+		c.in = true
 		body := func(core.Reply) {
 			if !p.alive {
 				return
 			}
 			c.cmd = s.w.spawn(&wproc{tmpdir: string(core.CallTmpDir(root, c.id)), call: c.id})
-			if c.quiet && s.rng.IntN(2) == 0 {
+			if _, light := c.ask.(core.Light); !light && s.rng.IntN(2) == 0 || light && s.rng.IntN(4) == 0 {
 				s.at(s.dur(1, 100), false, func() {
 					if p.alive {
-						s.runCall(owner, c) // work inside the quiet tree
+						s.runCall(owner, c) // work inside the call's tree
 					}
 				})
 			}
@@ -388,18 +387,30 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 	})
 }
 
+// pickAsk is a run's class: mostly light, sometimes quiet, a third of
+// those urgent.
+func (s *Sim) pickAsk() core.Ask {
+	switch s.rng.IntN(18) {
+	case 0, 1:
+		return core.QuietWaiting{}
+	case 2:
+		return core.QuietWaiting{Urgent: "prod down"}
+	}
+	return core.Light{}
+}
+
 // exec is `lease exec <lease> -- cmd`.
 func (s *Sim) exec1(owner core.OwnerURI, id core.LeaseID) {
 	p := s.w.spawn(&wproc{tmpdir: "/tmp/agent/"})
 	c := &cli{proc: p, owner: owner}
-	c.id = core.CallID(fmt.Sprintf("%d@%d", p.pid, p.start))
+	c.id = core.CallIDOf(core.ProcHandle{Pid: p.pid, StartUs: p.start})
 	p.call = c.id
 	s.calls[c.id] = c
 	call := core.Call{ID: c.id, CLI: s.w.handle(p), Owner: owner, Exec: id}
 	s.requestFrom(p, "exec", 100*sec, func(rid core.ReqID) core.Input {
 		return core.Open{Req: rid, Now: s.now, Call: call}
 	}, func(rep core.Reply) {
-		if rep.Code != core.OK {
+		if rep.Refusal != nil {
 			s.cliExit(c)
 			return
 		}
@@ -414,7 +425,7 @@ func (s *Sim) cliExit(c *cli) {
 		return
 	}
 	s.w.exit(c.proc)
-	s.at(s.dur(0, 3), true, func() { s.deliver(core.End{Call: c.id}) })
+	s.at(s.dur(0, 3), true, func() { s.deliver(core.End{Call: c.id, Now: s.now}) })
 }
 
 // ---------- the schedule ----------
@@ -514,7 +525,7 @@ func (s *Sim) client() {
 		if s.cfg.Faults && s.rng.IntN(5) == 0 {
 			exe = "svc"
 		}
-		m = core.ClientSpawn{Proc: core.Proc{Name: name, Exe: exe, Argv: []core.Word{core.Word(exe)}, StopSignal: "TERM"}}
+		m = core.ClientSpawn{Proc: core.Proc{Name: name, Exe: exe, Argv: []core.Word{core.Text(string(exe))}, StopSignal: "TERM"}}
 	case 1:
 		m = core.ClientPort{Name: "cp" + name}
 	default:
@@ -526,7 +537,7 @@ func (s *Sim) client() {
 }
 
 func (s *Sim) fault() {
-	switch s.rng.IntN(11) {
+	switch s.rng.IntN(13) {
 	case 0: // a member dies
 		if l := s.pickLease(); l != nil {
 			if ms := s.w.members(l.ID, ""); len(ms) > 0 {
@@ -537,7 +548,7 @@ func (s *Sim) fault() {
 		}
 	case 1: // a foreign listener takes a leased port that nothing serves
 		for _, p := range sortedPorts(s.st) {
-			if _, served := s.w.listen[p]; !served && s.st.Ports[p].Lease != "" && s.rng.IntN(3) == 0 {
+			if _, served := s.w.listen[p]; !served && isLeaseClaim(s.st.Ports[p]) && s.rng.IntN(3) == 0 {
 				f := s.w.spawn(&wproc{foreign: true, tmpdir: "/tmp/other/"})
 				s.w.bind(f, p)
 				s.at(s.dur(100, 20000), false, func() { s.w.exit(f) })
@@ -550,7 +561,7 @@ func (s *Sim) fault() {
 			s.at(s.dur(10, 60000), false, func() { s.w.exit(f) })
 		}
 	case 3: // a data folder replaced by a link to a foreign folder
-		for _, path := range sortedKeys(s.w.folders) {
+		for _, path := range slices.Sorted(maps.Keys(s.w.folders)) {
 			if strings.HasSuffix(path, "/home") && s.rng.IntN(3) == 0 {
 				s.w.inode++
 				s.w.folders[path] = &wfolder{dev: 9, ino: s.w.inode, foreign: true}
@@ -558,7 +569,7 @@ func (s *Sim) fault() {
 			}
 		}
 	case 4: // a look-alike object, unlabelled, under a lease object's name
-		for _, ref := range sortedKeys(s.w.objects) {
+		for _, ref := range slices.Sorted(maps.Keys(s.w.objects)) {
 			if !s.w.objects[ref].foreign {
 				s.w.objects[ref] = &wobj{foreign: true, running: true}
 				break
@@ -584,6 +595,18 @@ func (s *Sim) fault() {
 		s.misreadUntil = s.now + s.dur(1, 60)
 	case 10: // the source dies, or comes back
 		s.sourceDead = !s.sourceDead
+	case 11: // a kill fails: once or twice, or every kill for a while
+		if s.rng.IntN(2) == 0 {
+			s.w.killFails = 1 + s.rng.IntN(2)
+		} else {
+			s.w.killFailsUntil = s.now + s.dur(5000, 120000)
+		}
+	case 12: // the container engine refuses: once or twice, or for a while
+		if s.rng.IntN(2) == 0 {
+			s.w.engineFails = 1 + s.rng.IntN(2)
+		} else {
+			s.w.engineFailsUntil = s.now + s.dur(5000, 120000)
+		}
 	}
 }
 
@@ -601,6 +624,8 @@ func (s *Sim) killLeased() {
 		s.watchExit(p)
 	}
 }
+
+func isLeaseClaim(c core.Claim) bool { _, ok := c.(core.ClaimedByLease); return ok }
 
 func sortedPorts(st *core.State) []uint16 {
 	var out []uint16

@@ -1,6 +1,7 @@
 package journal
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,8 +15,9 @@ const compactAt = 1 << 20
 
 // Open replays the journal at path, creating it if missing, and returns a
 // log that appends after its last valid record. A tail cut short by a crash
-// is truncated away. os.File.Sync is fsync(2) on Linux and F_FULLFSYNC on
-// darwin, the flush E4 measured.
+// is truncated away, and a log of an older major is rewritten in this one.
+// os.File.Sync is fsync(2) on Linux and F_FULLFSYNC on darwin, the flush E4
+// measured.
 func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
@@ -26,8 +28,9 @@ func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 		return nil, nil, nil, fmt.Errorf("%s: %w", path, err)
 	}
 	cut := len(data) - valid
-	if valid > compactAt {
-		if live := Compact(leases, calls); len(live)*4 < valid {
+	older := valid > 0 && !bytes.HasPrefix(data, []byte(header)) // Replay converted an older major
+	if older || valid > compactAt {
+		if live := Compact(leases, calls); older || len(live)*4 < valid {
 			if err := replace(path, live); err != nil {
 				return nil, nil, nil, err
 			}

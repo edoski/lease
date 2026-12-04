@@ -15,7 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/edoski/lease/core"
-	"github.com/edoski/lease/daemon"
+	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/wire"
 )
@@ -102,9 +102,9 @@ func printJSON(v any) {
 // admitted is the call whose folder the caller's TMPDIR lies in, if any:
 // the call tree it belongs to (§4.4).
 func admitted(root core.AbsPath) string {
-	_, _, call, ok := platform.MarkOfTmp(root, os.Getenv("TMPDIR"))
-	if ok && call != "" {
-		return string(call)
+	t, _ := platform.MarkOfTmp(root, os.Getenv("TMPDIR"))
+	if c, ok := t.(platform.CallTag); ok {
+		return string(c.Call)
 	}
 	return ""
 }
@@ -120,57 +120,72 @@ func run(args []string) int {
 		}
 	}
 	if len(cmd) == 0 {
-		fail(wire.ExitRefused, "refused: bad params: no command; next: lease run <recipe> -- <cmd…>", nil)
+		refused("bad params: no command", "lease run <recipe> -- <cmd…>")
 	}
 	var targets, ports []string
 	params := map[string]string{}
 	var passed []string
-	quiet := false
+	quiet, urgent, urgentSet := false, "", false
 	max := 0.0
 	for i := 0; i < len(pre); i++ {
 		a := pre[i]
 		switch {
 		case a == "--quiet":
 			quiet = true
+		case a == "--urgent" && i+1 < len(pre):
+			i++
+			urgent, urgentSet = pre[i], true
+		case strings.HasPrefix(a, "--urgent="):
+			urgent, urgentSet = strings.TrimPrefix(a, "--urgent="), true
 		case a == "--ports" && i+1 < len(pre):
 			i++
 			ports = append(ports, strings.Split(pre[i], ",")...)
 		case strings.HasPrefix(a, "--ports="):
 			ports = append(ports, strings.Split(strings.TrimPrefix(a, "--ports="), ",")...)
-		case a == "--max" && i+1 < len(pre):
-			i++
-			max, _ = strconv.ParseFloat(pre[i], 64)
-		case strings.HasPrefix(a, "--max="):
-			max, _ = strconv.ParseFloat(strings.TrimPrefix(a, "--max="), 64)
+		case a == "--max" || strings.HasPrefix(a, "--max="):
+			v, has := strings.CutPrefix(a, "--max=")
+			if !has && i+1 < len(pre) {
+				i++
+				v = pre[i]
+			}
+			var ok bool
+			if max, ok = seconds(v); !ok {
+				badMax("lease run <recipe> -- <cmd…>")
+			}
 		case strings.HasPrefix(a, "-") && len(targets) > 0:
 			passed = append(passed, a)
 		case strings.HasPrefix(a, "-"):
-			fail(wire.ExitRefused, "refused: bad params: no flag "+a+" before the target", nil)
+			refused("bad params: no flag "+a+" before the target", "")
 		case strings.Contains(a, "=") && len(targets) > 0:
 			k, v, _ := strings.Cut(a, "=")
 			params[k] = v
 		case len(targets) == 0:
 			targets = strings.Split(a, ",")
 		default:
-			fail(wire.ExitRefused, "refused: bad params: unexpected word "+a, nil)
+			refused("bad params: unexpected word "+a, "")
+		}
+	}
+	if urgentSet {
+		if rf := core.CheckUrgent(urgent, quiet); rf != nil {
+			refuse(rf)
 		}
 	}
 	c := newClient()
 	owner := c.owner()
 	start := time.Now()
-	load0 := ""
-	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Max: max, Admitted: admitted(c.root)}
+	var load0 *core.LoadStamp
+	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Work: workOf(cmd), Max: max, Admitted: admitted(c.root)}
 	reattach := func() error {
+		open.Reattach = true // the open was answered: the call was let in
 		rep := c.do(open, nil, nil)
-		if rep.Code != wire.ExitOK {
-			return fmt.Errorf("%s", rep.Line)
+		if rep.Refusal != nil {
+			return rep.Refusal
 		}
 		return nil
 	}
 	rep := c.do(open, nil, nil)
-	if rep.Code != wire.ExitOK {
-		failLine(rep.Line, rep.Log)
-		return rep.Code
+	if rep.Refusal != nil {
+		return failed(rep)
 	}
 	load0 = rep.Load
 	env := os.Environ()
@@ -192,13 +207,10 @@ func run(args []string) int {
 	ctx := context()
 	for _, t := range targets {
 		g := c.do(&wire.Request{Op: wire.OpGet, Owner: owner, Target: t, Params: params, Args: passed, Max: max, Ctx: ctx, InCall: true}, nil, reattach)
-		if g.Code != wire.ExitOK {
-			failLine(g.Line, g.Log)
+		if g.Refusal != nil {
+			code := callFailed(g)
 			c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
-			if g.Code == wire.ExitWaiting {
-				return g.Code
-			}
-			return wire.ExitRunFailed
+			return code
 		}
 		for _, kv := range g.Exports {
 			set(kv[0], kv[1])
@@ -213,9 +225,32 @@ func run(args []string) int {
 	}
 	code := runChild(cmd, env, rep.Tmp)
 	end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
-	reportStopped(end.Stopped)
-	fmt.Fprintf(os.Stderr, "lease: exit=%d %s load=%s→%s\n", code, dur(time.Since(start)), strings.Split(load0, "/")[0], end.Load)
+	reportEnd(end)
+	fmt.Fprintf(os.Stderr, "lease: exit=%d %s load=%s→%s\n", code, dur(time.Since(start)), loadAvg(load0), loadText(end.Load))
 	return code
+}
+
+// loadAvg is a reply's load average alone, "9.8"; "" when it carries none.
+func loadAvg(l *core.LoadStamp) string {
+	if l == nil {
+		return ""
+	}
+	return l.Avg()
+}
+
+// workOf is the key a run's CPU use is recorded by (§4.4): the command's
+// program, as PATH finds it, and its first argument.
+func workOf(cmd []string) string {
+	prog := cmd[0]
+	if p, err := exec.LookPath(prog); err == nil {
+		if abs, err := filepath.Abs(p); err == nil {
+			prog = abs
+		}
+	}
+	if len(cmd) > 1 {
+		return prog + " " + cmd[1]
+	}
+	return prog
 }
 
 func dur(d time.Duration) string {
@@ -225,7 +260,12 @@ func dur(d time.Duration) string {
 	return fmt.Sprintf("%ds", int(d.Seconds()))
 }
 
-func reportStopped(stopped []string) {
+// reportEnd prints what the call's end stopped, and a stop that failed.
+func reportEnd(end wire.Reply) {
+	for _, w := range end.Warn {
+		fmt.Fprintln(os.Stderr, "WARN="+w)
+	}
+	stopped := end.Stopped
 	if len(stopped) == 0 {
 		return
 	}
@@ -241,7 +281,7 @@ func reportStopped(stopped []string) {
 func runChild(argv []string, env []string, tmp string) int {
 	path, err := exec.LookPath(argv[0])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "lease: refused: %s: %v\n", argv[0], err)
+		printRefusal(core.Refuse(core.ClassRefused, "%s: %v", argv[0], err), nil)
 		return 127
 	}
 	cmd := exec.Command(path, argv[1:]...)
@@ -259,11 +299,11 @@ func runChild(argv []string, env []string, tmp string) int {
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(sigs)
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "lease: refused: %v\n", err)
+		printRefusal(core.Refuse(core.ClassRefused, "%v", err), nil)
 		return 126
 	}
 	if setpgid {
-		if h, ok := daemon.HandleOf(cmd.Process.Pid); ok {
+		if h, ok := machine.HandleOf(cmd.Process.Pid); ok {
 			writePgid(tmp, h.Pid, h.StartUs)
 		}
 	}
@@ -317,16 +357,16 @@ func execVerb(args []string) int {
 		}
 	}
 	if target == "" || len(cmd) == 0 {
-		fail(wire.ExitRefused, "refused: bad params; next: lease exec <lease> -- <cmd…>", nil)
+		refused("bad params", "lease exec <lease> -- <cmd…>")
 	}
 	exe := cmd[0]
 	if !filepath.IsAbs(exe) {
 		p, err := exec.LookPath(exe)
 		if err != nil {
-			fail(wire.ExitRefused, fmt.Sprintf("refused: %s is not on your PATH", exe), nil)
+			refused(exe+" is not on your PATH", "")
 		}
 		if exe, err = filepath.Abs(p); err != nil {
-			fail(wire.ExitRefused, "refused: "+err.Error(), nil)
+			refused(err.Error(), "")
 		}
 	}
 	argv := append([]string{exe}, cmd[1:]...)
@@ -342,13 +382,12 @@ func execVerb(args []string) int {
 	}()
 	for {
 		rep := c.do(open, stdio, nil)
-		if rep.Code != wire.ExitOK {
-			failLine(rep.Line, rep.Log)
-			return rep.Code
+		if rep.Refusal != nil {
+			return callFailed(rep)
 		}
 		if rep.Exit != nil {
 			end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
-			reportStopped(end.Stopped)
+			reportEnd(end)
 			return *rep.Exit
 		}
 		for {
@@ -360,7 +399,7 @@ func execVerb(args []string) int {
 			}
 			if r.ID == open.ID && r.Exit != nil {
 				end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
-				reportStopped(end.Stopped)
+				reportEnd(end)
 				return *r.Exit
 			}
 		}
@@ -380,7 +419,7 @@ func execWrap(args []string) int {
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "lease: exec: %v\n", err)
+		printRefusal(&core.Refusal{Class: core.ClassToolchain, Cause: err.Error(), Next: "install it, or fix PATH"}, nil)
 		writeStatus(status, 127)
 		return 127
 	}

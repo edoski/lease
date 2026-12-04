@@ -25,6 +25,10 @@ func NewStore(p platform.Platform) *Store {
 	return &Store{Dir: core.AbsPath(filepath.Join(string(p.Layout().Root), "tpl")), Clone: p.Clone}
 }
 
+// ErrLeftovers: what an earlier start left could not be stopped, so it may
+// still run, and nothing was started over it.
+var ErrLeftovers = errors.New("leftovers survive")
+
 // Start runs a pg Template step, its templates expanded: it stops what a
 // start a crash cut left, then clones the template into <Into>/pg, building
 // it in the step's unit when the store has none. env is the step's
@@ -37,13 +41,13 @@ func NewStore(p platform.Platform) *Store {
 // it) or the lease was rebuilt from a plan.json written before it.
 func (s *Store) Start(ctx context.Context, p platform.Platform, k core.Key, t core.Template, env []string) (core.Cloned, Got, error) {
 	if err := p.Kill(k, t.Name, "INT", StopGrace); err != nil {
-		return core.Cloned{}, Got{}, err
+		return core.Cloned{}, Got{}, fmt.Errorf("%w: %v", ErrLeftovers, err)
 	}
 	var sp spec
 	if err := json.Unmarshal(t.Spec, &sp); err != nil {
 		return core.Cloned{}, Got{}, fmt.Errorf("template spec: %w", err)
 	}
-	into := string(t.Into)
+	into := t.Into.String()
 	lease := filepath.Join(string(p.Layout().Root), string(k))
 	if fi, err := os.Lstat(into); err != nil || !fi.IsDir() || filepath.Dir(into) != lease { // I14: a real folder of the lease
 		return core.Cloned{}, Got{}, fmt.Errorf("template %s: %s is not a folder of %s (%v)", t.Name, into, lease, err)
@@ -60,7 +64,7 @@ func (s *Store) Start(ctx context.Context, p platform.Platform, k core.Key, t co
 	}
 	vars := map[string]string{}
 	for _, v := range t.Vars {
-		vars[v.Key] = string(v.Value)
+		vars[v.Key] = v.Value.String()
 	}
 	tmp := filepath.Join(into, fmt.Sprintf(".clone-%d", time.Now().UnixNano()))
 	b := builder{p: p, k: k, step: t.Name, env: env, sp: sp, port: vars["port"], sock: vars["sock"]}
@@ -160,7 +164,7 @@ func (b *builder) build(ctx context.Context, dst core.AbsPath) (err error) {
 		env := append([]string(nil), b.env...)
 		u := dbURL(sp.User, sp.Password, b.port, first)
 		for _, v := range r.Env {
-			env = setEnv(env, v.Key, strings.ReplaceAll(string(v.Value), "${url}", u))
+			env = setEnv(env, v.Key, strings.ReplaceAll(v.Value.String(), "${url}", u))
 		}
 		if err := b.run(ctx, r.Argv[0], r.Argv, env, string(r.Cwd)); err != nil {
 			return fmt.Errorf("template run %s: %w", strings.Join(r.Argv, " "), err)
@@ -194,21 +198,19 @@ func (b *builder) bin(name string) string { return filepath.Join(string(b.sp.Bin
 // run starts one program in the step's unit and waits for it to exit 0.
 func (b *builder) run(ctx context.Context, exe string, argv, env []string, dir string) error {
 	fmt.Fprintf(b.log, "$ %s\n", strings.Join(argv, " "))
-	h, err := b.p.Spawn(b.k, b.step, platform.SpawnSpec{
+	x, err := platform.RunToExit(ctx, b.p, b.k, b.step, platform.SpawnSpec{
 		Exe: core.AbsPath(exe), Argv: argv, Env: env, Dir: core.AbsPath(dir), Stdio: [3]*os.File{nil, b.log, b.log},
-	})
-	if err != nil {
-		return err
-	}
-	select {
-	case x := <-b.p.Watch(h):
-		if x.Code != 0 || x.Signal != "" {
-			return fmt.Errorf("%s exited %d%s", filepath.Base(argv[0]), x.Code, sig(x.Signal))
-		}
-		return nil
-	case <-ctx.Done():
+	}, platform.LeaveUnit) // build's failure stops the unit by INT
+	var over *platform.Overran
+	switch {
+	case errors.As(err, &over):
 		return context.Cause(ctx)
+	case err != nil:
+		return err
+	case x.Code != 0 || x.Signal != "":
+		return fmt.Errorf("%s exited %d%s", filepath.Base(argv[0]), x.Code, sig(x.Signal))
 	}
+	return nil
 }
 
 // psql runs a script on db over the socket, stopping at its first error.

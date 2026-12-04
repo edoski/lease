@@ -1,9 +1,15 @@
-// Package platform is the OS boundary of docs/design.md §6: ten operations,
-// one backend per OS (platform/linux, platform/darwin), and what both share.
-// The core never imports it; the daemon composes a backend with the executor.
+// Package platform is the OS boundary of docs/design.md §6: the Platform
+// interface, one backend per OS (platform/linux, platform/darwin) that reads
+// and acts on its OS, and the code that decides, which both backends and
+// platform/fake run: the membership rules (Resolver), the kill loop (Kill),
+// a call's kill targets (CallTargets), the step names a mark can carry
+// (CheckStep), the signal table and the exit code (ExitOf). The core never
+// imports it; the daemon composes a backend with the executor.
 package platform
 
 import (
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,32 +19,43 @@ import (
 	"github.com/edoski/lease/core"
 )
 
-// Platform is §6's ten operations, plus KillCall, the kill by a call's mark
-// that §2.3's call cleanup needs. Membership follows §6's four rules in
-// order: the daemon's own stamp, the cgroup (Linux), a readable TMPDIR, then
-// the closure over parents and process-group leaders for an unreadable
-// environment. A process whose executable, or an ancestor's, is in machine
-// config's [members] skip is no member.
+// Platform is §6's fifteen operations. Membership follows §6's four rules
+// in order (Resolver): the daemon's own stamp, the scope (Linux), a
+// readable TMPDIR, then the closure over parents and process-group leaders
+// for an unreadable environment. A process whose executable, or an
+// ancestor's, is in machine config's [members] skip is no member.
 type Platform interface {
 	// Spawn starts s in the step's unit, with TMPDIR set to the step's mark
-	// and the drop list removed before exec (StepEnv).
+	// and the drop list removed before exec (StepEnv). A step CheckStep
+	// refuses starts nothing.
 	Spawn(l core.Key, step string, s SpawnSpec) (core.ProcHandle, error)
-	// Members is every live process of the lease.
-	Members(l core.Key) ([]core.ProcHandle, error)
+	// Members is every live process of the lease, with its step, ordered by
+	// pid: one scan, where a MemberOf per member would scan once each.
+	Members(l core.Key) ([]Member, error)
 	// MemberOf names the lease and step, or the call, that pid belongs to.
 	MemberOf(pid int) (core.Mark, core.ProcHandle, bool)
 	// Kill sends sig to the step's members ("" is the whole lease), waits up
 	// to grace, then kills what is left, until none is left. Every signal is
 	// sent by verified identity (I3).
 	Kill(l core.Key, step string, sig core.Signal, grace time.Duration) error
-	// KillCall is Kill for everything carrying a call's mark: what a
-	// `lease run` or `lease exec` command left when its CLI exits (§2.3).
-	// It returns the processes it found carrying the mark.
-	KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error)
+	// KillCall is Kill for what a `lease run` or `lease exec` command left
+	// when its CLI exits (§2.3): everything carrying the call's mark, and
+	// every process in one of g's groups, the process groups its command
+	// and its exec's wrap lead, each named by its leader's handle as
+	// recorded (CallTargets). It returns what its first read found.
+	KillCall(c core.CallID, g Groups, sig core.Signal, grace time.Duration) ([]Member, error)
 	// Watch reports h's exit once; at once if h is no longer that process.
+	// The channel carries that one ExitInfo and is never closed, so a second
+	// receive blocks instead of reading a zero ExitInfo, which is exit 0.
 	Watch(h core.ProcHandle) <-chan core.ExitInfo
+	// Peer is the process at the other end of a connection to the daemon,
+	// read by a handle that a reused pid cannot match (§5.4).
+	Peer(c *net.UnixConn) (core.ProcHandle, error)
 	// Same reports whether h is still this pid with this start time.
 	Same(h core.ProcHandle) bool
+	// Procs is every live process of this user, as the platform reads it:
+	// what `lease why` names for a pid or a port no lease claims.
+	Procs() ([]Proc, error)
 	// ListenerOf finds which of among owns a socket listening on port; only
 	// those processes' own sockets count.
 	ListenerOf(port uint16, among []core.ProcHandle) (pid int, ok bool)
@@ -46,6 +63,19 @@ type Platform interface {
 	Clone(src, dst core.AbsPath) (core.CloneMode, error)
 	Layout() core.Layout
 	Load() core.LoadStamp
+	// CPU is the machine's CPU time since boot, summed over its cores, in
+	// the OS's ticks: an interval's idle share is read from two readings.
+	CPU() (CPUTimes, error)
+	// CallCPU is, for each call, the CPU time its marked processes used,
+	// with what the children they reaped used, from one scan (§4.4).
+	CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error)
+}
+
+// CPUTimes is one reading of the machine's CPU: its cores, and its busy and
+// idle ticks since boot, summed over them.
+type CPUTimes struct {
+	Cores      int
+	Busy, Idle uint64
 }
 
 // SpawnSpec is one process to start in a step's unit.
@@ -79,35 +109,33 @@ func StepEnv(env []string, root core.AbsPath, k core.Key, step string, drop []st
 	return append(out, "TMPDIR="+string(core.TmpDir(root, k, step)))
 }
 
-// MarkOfTmp reads a TMPDIR under root: a step's mark names its lease and
-// step; elsewhere in a lease's folder it names the lease alone (step "");
-// a call's folder names the call. Anything else names nothing.
-func MarkOfTmp(root core.AbsPath, tmp string) (k core.Key, step string, call core.CallID, ok bool) {
-	rest, under := strings.CutPrefix(filepath.Clean(tmp)+"/", string(root)+"/")
-	if !under {
-		return "", "", "", false
+// CheckStep refuses what Spawn cannot mark: a key that is not a lease key,
+// and a step name that MarkOfTmp would read back as another, one that is
+// empty, "." or "..", or holds a "/".
+func CheckStep(k core.Key, step string) error {
+	if _, ok := core.ParseKey(string(k)); !ok || step == "" || step == "." || step == ".." || strings.Contains(step, "/") {
+		return fmt.Errorf("spawn: bad step %q of %q", step, k)
 	}
-	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
-	switch {
-	case parts[0] == "c" && len(parts) >= 2:
-		return "", "", core.CallID(parts[1]), true
-	case !isKey(parts[0]):
-		return "", "", "", false
-	case len(parts) >= 3 && parts[1] == "tmp":
-		return core.Key(parts[0]), parts[2], "", true
-	}
-	return core.Key(parts[0]), "", "", true
+	return nil
 }
 
-// isKey: 5 base32 characters, the shape of a lease key.
-func isKey(s string) bool {
-	if len(s) != 5 {
-		return false
+// MarkOfTmp reads a TMPDIR under root: a step's mark names its lease and
+// step; elsewhere in a lease's folder it names the lease alone (Step "");
+// a call's folder names the call. Anything else names nothing.
+func MarkOfTmp(root core.AbsPath, tmp string) (Tag, bool) {
+	rest, under := strings.CutPrefix(filepath.Clean(tmp)+"/", string(root)+"/")
+	if !under {
+		return nil, false
 	}
-	for _, c := range s {
-		if (c < 'a' || c > 'z') && (c < '2' || c > '7') {
-			return false
-		}
+	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
+	key, isKey := core.ParseKey(parts[0])
+	switch {
+	case parts[0] == "c" && len(parts) >= 2:
+		return CallTag{core.CallID(parts[1])}, true
+	case !isKey:
+		return nil, false
+	case len(parts) >= 3 && parts[1] == "tmp":
+		return StepTag{key, parts[2]}, true
 	}
-	return true
+	return StepTag{Key: key}, true
 }

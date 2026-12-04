@@ -55,6 +55,8 @@ func TestConformance(t *testing.T) {
 		},
 		Helper:    self,
 		Listeners: lsofListeners,
+		Handle:    HandleOf,
+		Hidden:    []string{"/bin/sleep", "3600"}, // an Apple binary: macOS 27 hides its environment from a non-root reader
 	})
 }
 
@@ -264,7 +266,7 @@ func (m *mac) step(step string) map[int]core.ProcHandle {
 	}
 	out := map[int]core.ProcHandle{}
 	for _, x := range ms {
-		out[x.h.Pid] = x.h
+		out[x.H.Pid] = x.H
 	}
 	return out
 }
@@ -310,7 +312,7 @@ func TestClosure(t *testing.T) {
 		t.Error("the orphan is no member once its parent exited")
 	}
 	p2 := newPlatform(t, m.root, nil)
-	if hs, _ := p2.Members(m.key); !slices.ContainsFunc(hs, func(h core.ProcHandle) bool { return h.Pid == child }) {
+	if ms, _ := p2.Members(m.key); !slices.ContainsFunc(ms, func(x platform.Member) bool { return x.H.Pid == child }) {
 		t.Error("a restarted daemon lost the orphan")
 	}
 	before, _ := m.p.Members(m.key)
@@ -321,8 +323,8 @@ func TestClosure(t *testing.T) {
 	if err := p2.Kill(m.key, "", "TERM", 2*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	for _, h := range before {
-		if m.p.Same(h) {
+	for _, x := range before {
+		if h := x.H; m.p.Same(h) {
 			t.Errorf("pid %d survived the restarted daemon's Kill", h.Pid)
 		}
 	}
@@ -369,7 +371,7 @@ func TestListenersAgainstLsof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mism, checked, mine := compareLsof(t, m.p, among)
+	mism, checked, mine := compareLsof(t, m.p, platform.Handles(among))
 	t.Logf("ListenerOf against lsof: %d ports, %d of the lease, %d mismatches", checked, mine, mism)
 	if mism != 0 || mine != 3 {
 		t.Fatalf("%d mismatches, %d lease ports (want 0 and 3)", mism, mine)

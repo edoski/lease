@@ -11,69 +11,69 @@ import (
 func (r *red) client(in Client) {
 	m, member := in.Peer.(LeaseMark)
 	if !in.PeerOK || !member {
-		r.refuse(in.Req, "", Refused, "refused: not a member")
+		r.refuse(in.Req, "", ClassRefused, "not a member")
 		return
 	}
 	l := r.s.Leases[m.ID]
 	if l == nil || isDeleting(l) {
-		r.refuse(in.Req, m.ID, Refused, "gone: %s", m.ID)
+		r.refuse(in.Req, m.ID, ClassGone, "%s", m.ID)
 		return
 	}
 	if _, release := in.Method.(ClientRelease); !release && !live(l) {
-		r.refuse(in.Req, l.ID, StillWait, "waiting: %s is %s; rerun after its next start", l.ID, kindOf(l.State))
+		r.refuse(in.Req, l.ID, ClassWaiting, "%s is %s; rerun after its next start", l.ID, kindOf(l.State))
 		return
 	}
 	switch c := in.Method.(type) {
 	case ClientPort:
 		if err := r.addable(l, c.Name); err != nil {
-			r.refuse(in.Req, l.ID, Refused, "refused: %v", err)
+			r.refuse(in.Req, l.ID, ClassRefused, "%v", err)
 			return
 		}
 		if a, ok := l.Added[c.Name]; ok {
 			if p, ok := a.Run.(PortClaimed); ok {
-				r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Ports: []uint16{p.Port}})
+				r.reply(Reply{Req: in.Req, Lease: l.ID, Ports: []uint16{p.Port}})
 				return
 			}
-			r.refuse(in.Req, l.ID, Refused, "conflict: %s is not a port", c.Name)
+			r.refuse(in.Req, l.ID, ClassConflict, "%s is not a port", c.Name)
 			return
 		}
-		p, ok := r.claim(Claim{Lease: l.ID})
+		p, ok := r.claim(ClaimedByLease{l.ID})
 		if !ok {
-			r.refuse(in.Req, l.ID, Refused, "refused: no free port in the band")
+			r.refuse(in.Req, l.ID, ClassRefused, "no free port in the band")
 			return
 		}
 		l.Added[c.Name] = Added{Step: Port{Name: c.Name}, Run: PortClaimed{Port: p}}
 		r.touch(l)
-		r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Ports: []uint16{p}})
+		r.reply(Reply{Req: in.Req, Lease: l.ID, Ports: []uint16{p}})
 	case ClientSpawn:
 		if !strings.HasPrefix(string(c.Proc.Exe), "/") { // guard:I10
-			r.refuse(in.Req, l.ID, Refused, "refused: argv[0] %q is not absolute", c.Proc.Exe)
+			r.refuse(in.Req, l.ID, ClassRefused, "argv[0] %q is not absolute", c.Proc.Exe)
 			return
 		}
 		if err := r.spawnable(l, &c.Proc); err != nil {
-			r.refuse(in.Req, l.ID, Refused, "refused: %v", err)
+			r.refuse(in.Req, l.ID, ClassRefused, "%v", err)
 			return
 		}
 		name := c.Proc.Name
 		if a, ok := l.Added[name]; ok {
 			if _, proc := a.Step.(Proc); !proc {
-				r.refuse(in.Req, l.ID, Refused, "conflict: %s is not a proc", name)
+				r.refuse(in.Req, l.ID, ClassConflict, "%s is not a proc", name)
 				return
 			}
 			if _, up := a.Run.(ProcUp); up {
-				r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
+				r.reply(Reply{Req: in.Req, Lease: l.ID})
 				return
 			}
 		}
 		l.Added[name] = Added{Step: c.Proc, Run: NotYet{}}
-		r.s.Waits[l.ID] = append(r.s.Waits[l.ID], Wait{Req: in.Req, Added: name})
-		r.emit(l, StartAdded{ID: l.ID, Key: l.Key, Name: name, Proc: c.Proc, Mark: LeaseMark{l.ID, name}, Env: stepEnv(r.s, l, c.Proc), Epoch: l.Epoch})
+		r.s.Waits[l.ID] = append(r.s.Waits[l.ID], SpawnWait{Req: in.Req, Name: name})
+		r.emit(l, StartAdded{ID: l.ID, Key: l.Key, Name: name, Proc: c.Proc, Mark: LeaseMark{l.ID, name}, Env: stepEnv(r.s, l, c.Proc), ReadyPort: readyPort(l, c.Proc), Epoch: l.Epoch})
 	case ClientNeed:
 		r.clientNeed(l, in.Req, c.Need)
 	case ClientRelease:
 		a, ok := l.Added[c.Name]
 		if !ok {
-			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
+			r.reply(Reply{Req: in.Req, Lease: l.ID})
 			return
 		}
 		switch run := a.Run.(type) {
@@ -81,19 +81,26 @@ func (r *red) client(in Client) {
 			delete(r.s.Ports, run.Port)
 			delete(l.Added, c.Name)
 			r.touch(l)
-			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
-		case ProcUp:
-			r.s.Waits[l.ID] = append(r.s.Waits[l.ID], Wait{Req: in.Req, Added: c.Name, Release: true})
-			r.emit(l, StopAdded{ID: l.ID, Key: l.Key, Epoch: l.Epoch, Name: c.Name, Run: run, Mark: LeaseMark{l.ID, c.Name}, Hook: true, Release: true})
+			r.reply(Reply{Req: in.Req, Lease: l.ID})
+		case ProcUp, ProcDown, Lost:
+			if down, ok := run.(ProcDown); ok && down.Exit.ByLease {
+				delete(l.Added, c.Name) // stopped, nothing left
+				r.touch(l)
+				r.reply(Reply{Req: in.Req, Lease: l.ID})
+				return
+			}
+			// up, or down with what it left, or a stop that failed, still running
+			r.s.Waits[l.ID] = append(r.s.Waits[l.ID], ReleaseWait{Req: in.Req, Name: c.Name})
+			r.emit(l, stopAdded(r.s, l, c.Name, a, true))
 		case NeedHeld:
 			delete(l.Added, c.Name)
 			r.touch(l)
 			r.dropNeed(l, run.ID)
-			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
+			r.reply(Reply{Req: in.Req, Lease: l.ID})
 		default:
 			delete(l.Added, c.Name)
 			r.touch(l)
-			r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK})
+			r.reply(Reply{Req: in.Req, Lease: l.ID})
 		}
 	}
 }
@@ -101,9 +108,9 @@ func (r *red) client(in Client) {
 // live: a lease a client may add to; a shedding or shed one is not.
 func live(l *Lease) bool {
 	switch l.State.(type) {
-	case Starting, Ready, Degraded:
+	case Starting, Checking, Ready, Degraded:
 		return true
-	case Failed, Shedding, Shed, Deleting:
+	case Failed, Shedding, SheddingAdded, Shed, Deleting, Removing:
 	}
 	return false
 }
@@ -111,7 +118,7 @@ func live(l *Lease) bool {
 // addable: a name a client may add under, its own mark, apart from every
 // step's and every exec's (I2, I14).
 func (r *red) addable(l *Lease, name string) error {
-	if !validName(name) || strings.HasPrefix(name, "exec-") {
+	if !validName(name) || strings.HasPrefix(name, execPrefix) {
 		return fmt.Errorf("bad name %q", name)
 	}
 	for _, st := range l.Plan.Steps {
@@ -135,7 +142,7 @@ func (r *red) spawnable(l *Lease, p *Proc) error {
 		return fmt.Errorf("ready_within %d is over %d", p.ReadyWithin, MaxReadyWithin)
 	}
 	if len(p.Stop.Argv) > 0 {
-		if !strings.HasPrefix(string(p.Stop.Argv[0]), "/") {
+		if !strings.HasPrefix(p.Stop.Argv[0].String(), "/") {
 			return fmt.Errorf("stop %q is not absolute", p.Stop.Argv[0])
 		}
 		if p.Stop.Within == 0 {
@@ -145,9 +152,11 @@ func (r *red) spawnable(l *Lease, p *Proc) error {
 			return fmt.Errorf("stop_within %d is over %d", p.Stop.Within, MaxStopWithin)
 		}
 	}
-	if p.StopSignal == "" {
-		p.StopSignal = "TERM"
+	sig, err := ParseSignal(string(p.StopSignal))
+	if err != nil {
+		return err
 	}
+	p.StopSignal = sig
 	return nil
 }
 
@@ -158,7 +167,7 @@ func (r *red) addedUp(l *Lease, in AddedUp) {
 	}
 	l.Added[in.Name] = Added{Step: a.Step, Run: in.Run}
 	r.touch(l)
-	r.answerAdded(l, in.Name, OK, "")
+	r.answerAdded(l, in.Name, nil)
 	if !live(l) { // a shed or a failed start's cleanup began while it started
 		r.stopOneAdded(l, in.Name)
 	}
@@ -166,10 +175,14 @@ func (r *red) addedUp(l *Lease, in AddedUp) {
 
 func (r *red) addedFailed(l *Lease, in AddedFailed) {
 	if a, ok := l.Added[in.Name]; ok {
-		l.Added[in.Name] = Added{Step: a.Step, Run: NotYet{}}
+		var run StepRun = NotYet{}
+		if in.Cause.Kind == KindStopFailed { // guard:L1
+			run = Lost{} // the kill of what it left failed: a shed or a release stops it
+		}
+		l.Added[in.Name] = Added{Step: a.Step, Run: run}
 		r.touch(l)
 	}
-	r.answerAdded(l, in.Name, StartFail, in.Cause.Kind+": "+in.Cause.Line)
+	r.answerAdded(l, in.Name, Refuse(ClassStartFailed, "%s: %s", in.Cause.Kind, in.Cause.Line))
 }
 
 // addedStopped: a release removes the name; a shed keeps it, down, so the
@@ -193,36 +206,58 @@ func (r *red) addedStopped(l *Lease, in AddedStopped) {
 		l.Added[in.Name] = Added{Step: a.Step, Run: down}
 	}
 	r.touch(l)
-	r.answerAdded(l, in.Name, OK, "")
+	r.answerAdded(l, in.Name, nil)
 	if len(addedRunning(l)) > 0 {
 		return // the walk goes on once every added proc is stopped
 	}
 	switch st := l.State.(type) {
-	case Shedding:
-		if st.Next != len(l.Plan.Steps) {
-			return
-		}
-		if st.Resume {
-			r.next(l)
-			return
-		}
-		r.shedNext(l)
+	case SheddingAdded:
+		r.afterInFlight(l, st.Resume)
 	case Failed:
 		r.cleanupNext(l)
 	default:
 	}
 }
 
-// releasing: a client's release of the added proc waits on its stop.
-func (r *red) releasing(l *Lease, name string) bool {
-	return slices.ContainsFunc(r.s.Waits[l.ID], func(w Wait) bool { return w.Added == name && w.Release })
+// addedStopFailed: an added proc's stop left it running. It reads as one
+// that may run. A release is refused and the name stays; a shed or a failed
+// start's cleanup stops walking, as at a step's failed stop.
+func (r *red) addedStopFailed(l *Lease, name string, c Cause) {
+	a, ok := l.Added[name]
+	if !ok {
+		return
+	}
+	if run, up := a.Run.(ProcUp); up {
+		l.Added[name] = Added{Step: a.Step, Run: ProcDown{Last: run.H}}
+	}
+	r.touch(l)
+	if r.releasing(l, name) {
+		r.answerAdded(l, name, Refuse(ClassRefused, "%s: %s %s", KindStopFailed, name, c.Line))
+		return
+	}
+	switch l.State.(type) {
+	case SheddingAdded, Failed:
+	default:
+		return
+	}
+	r.stopFailedLease(l, name, c)
 }
 
-func (r *red) answerAdded(l *Lease, name string, code Code, line string) {
+// releasing: a client's release of the added proc waits on its stop.
+func (r *red) releasing(l *Lease, name string) bool {
+	return slices.ContainsFunc(r.s.Waits[l.ID], func(w Waiter) bool { rw, ok := w.(ReleaseWait); return ok && rw.Name == name })
+}
+
+// answerAdded answers the client requests waiting on the added name: with
+// rf, or nil for done.
+func (r *red) answerAdded(l *Lease, name string, rf *Refusal) {
+	if rf != nil {
+		rf.Lease = l.ID
+	}
 	ws := r.s.Waits[l.ID][:0]
 	for _, w := range r.s.Waits[l.ID] {
-		if w.Added == name {
-			r.reply(Reply{Req: w.Req, Lease: l.ID, Code: code, Line: line})
+		if addedName(w) == name {
+			r.reply(Reply{Req: reqOf(w), Lease: l.ID, Refusal: rf})
 			continue
 		}
 		ws = append(ws, w)
@@ -230,29 +265,42 @@ func (r *red) answerAdded(l *Lease, name string, code Code, line string) {
 	r.s.Waits[l.ID] = ws
 }
 
+// addedName is the added proc a client's spawn or release waits on; "" for
+// any other waiter.
+func addedName(w Waiter) string {
+	switch w := w.(type) {
+	case SpawnWait:
+		return w.Name
+	case ReleaseWait:
+		return w.Name
+	case GetWait, ExecWait:
+	}
+	return ""
+}
+
 // clientNeed: the same name and need give the same child lease, made by a
 // Lower like a need step's; other params are a conflict (§5.4).
 func (r *red) clientNeed(l *Lease, req ReqID, n Need) {
 	if err := r.addable(l, n.Name); err != nil {
-		r.refuse(req, l.ID, Refused, "refused: %v", err)
+		r.refuse(req, l.ID, ClassRefused, "%v", err)
 		return
 	}
 	if a, ok := l.Added[n.Name]; ok {
 		old, isNeed := a.Step.(Need)
 		if !isNeed || !sameNeed(old, n) {
-			r.refuse(req, l.ID, Refused, "conflict: %s was added with other params", n.Name)
+			r.refuse(req, l.ID, ClassConflict, "%s was added with other params", n.Name)
 			return
 		}
 		if h, held := a.Run.(NeedHeld); held {
 			if c := r.s.Leases[h.ID]; c != nil && !isDeleting(c) {
-				r.use(c, Wait{Req: req}, nil, OwnerURI{}, "")
+				r.use(c, GetWait{Req: req}, nil, OwnerURI{}, "")
 				return
 			}
 		}
 	}
 	l.Added[n.Name] = Added{Step: n, Run: NotYet{}}
 	r.touch(l)
-	r.emit(l, Lower{ID: l.ID, Index: -1, Added: n.Name, Req: req, Need: n, Owner: l.Owner, Name: l.Name + "." + n.Name})
+	r.emit(l, lowerOf(l, n, ForAdded{Name: n.Name, Req: req}))
 }
 
 func sameNeed(a, b Need) bool {
@@ -277,53 +325,51 @@ func sameNeed(a, b Need) bool {
 
 // addedLowered: a client's need is lowered; its child lease is made or
 // found, held by l, and used, so its reply comes when it is ready.
-func (r *red) addedLowered(l *Lease, in Lowered) {
-	a, ok := l.Added[in.Added]
+func (r *red) addedLowered(l *Lease, f ForAdded, in Lowered) {
+	a, ok := l.Added[f.Name]
 	if h, held := a.Run.(NeedHeld); held && in.Err == nil {
 		if c := r.s.Leases[h.ID]; c != nil && !isDeleting(c) && c.Ident == in.Ident {
-			r.use(c, Wait{Req: in.Req}, nil, OwnerURI{}, "") // asked again while it was lowered
+			r.use(c, GetWait{Req: f.Req}, nil, OwnerURI{}, "") // asked again while it was lowered
 			return
 		}
 	}
 	if _, notYet := a.Run.(NotYet); !ok || !notYet {
-		r.refuse(in.Req, l.ID, Refused, "refused: %s changed while it was lowered; rerun", in.Added)
+		r.refuse(f.Req, l.ID, ClassRefused, "%s changed while it was lowered; rerun", f.Name)
 		return
 	}
 	if in.Err != nil {
-		delete(l.Added, in.Added)
+		delete(l.Added, f.Name)
 		r.touch(l)
-		code := StartFail
-		if in.Err.Kind == "mismatch" || strings.HasPrefix(in.Err.Line, "unsatisfiable") {
-			code = Mismatch
-		}
-		r.refuse(in.Req, l.ID, code, "%s", in.Err.Line)
+		rf := *in.Err
+		rf.Lease = l.ID
+		r.refuseWith(f.Req, &rf)
 		return
 	}
 	if !live(l) {
-		delete(l.Added, in.Added)
+		delete(l.Added, f.Name)
 		r.touch(l)
-		r.refuse(in.Req, l.ID, StillWait, "waiting: %s is %s; rerun after its next start", l.ID, kindOf(l.State))
+		r.refuse(f.Req, l.ID, ClassWaiting, "%s is %s; rerun after its next start", l.ID, kindOf(l.State))
 		return
 	}
-	name := l.Name + "." + in.Added
-	c := r.byName(l.Owner, name)
+	name := l.Name + "." + f.Name
+	c := ByName(r.s, l.Owner, name)
 	if c == nil {
 		if c = r.create(0, l.Owner, name, in.Ident, in.Plan, in.Asked, in.Key); c == nil {
-			delete(l.Added, in.Added)
+			delete(l.Added, f.Name)
 			r.touch(l)
-			r.refuse(in.Req, l.ID, Refused, "refused: %s", name)
+			r.refuse(f.Req, l.ID, ClassRefused, "%s", name)
 			return
 		}
 	} else if c.Ident != in.Ident {
-		delete(l.Added, in.Added)
+		delete(l.Added, f.Name)
 		r.touch(l)
-		r.refuse(in.Req, l.ID, Refused, "conflict: %s was made with %q", c.ID, c.Ident)
+		r.refuse(f.Req, l.ID, ClassConflict, "%s was made with %q", c.ID, c.Ident)
 		return
 	}
-	l.Added[in.Added] = Added{Step: a.Step, Run: NeedHeld{ID: c.ID}}
+	l.Added[f.Name] = Added{Step: a.Step, Run: NeedHeld{ID: c.ID}}
 	r.touch(l)
 	r.hold(c, HeldByLease{l.ID})
-	r.use(c, Wait{Req: in.Req}, nil, OwnerURI{}, "")
+	r.use(c, GetWait{Req: f.Req}, nil, OwnerURI{}, "")
 }
 
 // dropNeed lets go of a child l made: its hold goes, and with no

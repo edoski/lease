@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/journal"
 )
 
 // Job is one effect handed to the machine; Seq numbers effects in the order
@@ -40,12 +41,12 @@ type Plans interface {
 }
 
 // Observer sees each step of the executor; the daemon logs, the simulation
-// checks.
-type Observer interface {
-	Reduced(in core.Input, effs []core.Effect)  // after the reducer, before the journal
-	Executed(in core.Input, effs []core.Effect) // once its records are written and its effects handed on
-	Queued(j Job)                               // its record is written, and synced if asked
-	Recovered(r Recovery, effs []core.Effect)   // the state is rebuilt, before its effects run
+// checks. A nil func is a step nobody watches.
+type Observer struct {
+	Reduced   func(in core.Input, effs []core.Effect) // after the reducer, before the journal
+	Executed  func(in core.Input, effs []core.Effect) // once its records are written and its effects handed on
+	Queued    func(j Job)                             // its record is written, and synced if asked
+	Recovered func(r Recovery, effs []core.Effect)    // the state is rebuilt, before its effects run
 }
 
 // Executor owns the state. It is not safe for concurrent use: the daemon
@@ -104,19 +105,40 @@ func (x *Executor) Recover(leases []core.Lease, calls []core.Call, scan Scan) er
 	if err != nil {
 		return err
 	}
+	for _, l := range r.Leases {
+		if err := x.upgradePlan(l.Key, scan); err != nil {
+			return err
+		}
+	}
 	st, effs := core.Recover(r.Leases, r.Calls, r.Observed)
 	x.st = st
 	for _, l := range r.Leases {
 		_, shed := l.State.(core.Shed)
 		x.shed[l.ID] = shed
 	}
-	if x.obs != nil {
+	if x.obs.Recovered != nil {
 		x.obs.Recovered(r, effs)
 	}
 	x.busy = true
 	x.execute(effs)
 	x.drain()
 	return x.err
+}
+
+// upgradePlan rewrites a lease's plan.json of an older major in this one,
+// as it reads, so the release that drops the older major's converter reads
+// it (docs/design.md §3, Storage). One that cannot be read or decoded is
+// left as it is: the start goes on, as it did before.
+func (x *Executor) upgradePlan(k core.Key, scan Scan) error {
+	b, ok, err := scan.ReadPlan(k)
+	if err != nil || !ok || journal.Current(b) {
+		return nil
+	}
+	l, err := journal.DecodeLease(b)
+	if err != nil {
+		return nil
+	}
+	return x.plans.WritePlan(&l)
 }
 
 // Deliver reduces one input and executes what it returns. An error means a
@@ -141,14 +163,14 @@ func (x *Executor) drain() {
 			}
 		}
 		effs := core.Reduce(x.st, p.in)
-		if x.obs != nil {
+		if x.obs.Reduced != nil {
 			x.obs.Reduced(p.in, effs)
 		}
 		x.execute(effs)
 		if p.free != nil && x.err == nil {
 			x.pump(*p.free)
 		}
-		if x.obs != nil && x.err == nil {
+		if x.obs.Executed != nil && x.err == nil {
 			x.obs.Executed(p.in, effs)
 		}
 	}
@@ -171,7 +193,7 @@ func (x *Executor) execute(effs []core.Effect) {
 		default:
 		}
 	}
-	if len(recs) > 0 {
+	if len(recs) > 0 { // guard:I1
 		if err := x.log.Append(recs, sync); err != nil {
 			x.err = err
 			return
@@ -199,7 +221,7 @@ func (x *Executor) execute(effs []core.Effect) {
 				x.m.Run(j, x.done(nil))
 				continue
 			}
-			if x.obs != nil {
+			if x.obs.Queued != nil {
 				x.obs.Queued(j)
 			}
 			qu := x.queues[q]

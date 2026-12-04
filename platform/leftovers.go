@@ -14,15 +14,13 @@ func Leftovers(p Platform, folders world.Leftovers) (world.Leftovers, error) {
 	out := world.Leftovers{Leases: map[core.Key][]string{}, Calls: slices.Clone(folders.Calls)}
 	for k, steps := range folders.Leases {
 		out.Leases[k] = slices.Clone(steps)
-		hs, err := p.Members(k)
+		ms, err := p.Members(k)
 		if err != nil {
 			return out, err
 		}
-		for _, h := range hs {
-			m, _, ok := p.MemberOf(h.Pid)
-			lm, isLease := m.(core.LeaseMark)
-			if ok && isLease && lm.Step != "" && !slices.Contains(out.Leases[k], lm.Step) {
-				out.Leases[k] = append(out.Leases[k], lm.Step)
+		for _, m := range ms {
+			if s, ok := m.Tag.(StepTag); ok && s.Step != "" && !slices.Contains(out.Leases[k], s.Step) {
+				out.Leases[k] = append(out.Leases[k], s.Step)
 			}
 		}
 	}

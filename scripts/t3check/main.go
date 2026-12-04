@@ -28,13 +28,13 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"os"
-	osexec "os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/edoski/lease/internal/check"
 	"github.com/edoski/lease/t3"
 )
 
@@ -45,10 +45,10 @@ func main() {
 	ctx := context.Background()
 
 	raw, err := sql.Open("sqlite", "file:"+(&url.URL{Path: *dbPath}).EscapedPath()+"?mode=ro&_pragma=query_only(1)")
-	check(err)
+	check.Must(err)
 	raw.SetMaxOpenConns(1)
 	r, err := t3.Open(*dbPath)
-	check(err)
+	check.Must(err)
 
 	failed := false
 	fmt.Printf("# lease-t3 check on %s\n\n", *dbPath)
@@ -113,7 +113,7 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 		CASE WHEN event_type IN ('run.created', 'run.updated') THEN json_extract(payload_json, '$.id') END,
 		CASE WHEN event_type IN ('run.created', 'run.updated') THEN json_extract(payload_json, '$.status') END
 		FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' ORDER BY sequence`)
-	check(err)
+	check.Must(err)
 	defer rows.Close()
 	rep := &replayed{byType: map[string]int{}, work: map[string]int{}}
 	recs := map[string]t3.Thread{}         // each thread's last snapshot
@@ -136,7 +136,7 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 		var title, kind, settled, agent, status, child, itemType, runID, runStatus sql.NullString
 		var at string
 		var deleted, open, migrated sql.NullBool
-		check(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &child, &itemType, &at, &migrated, &runID, &runStatus))
+		check.Must(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &child, &itemType, &at, &migrated, &runID, &runStatus))
 		rep.events++
 		rep.maxSeq = seq
 		if !seen[id] {
@@ -212,7 +212,7 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 			}
 		}
 	}
-	check(rows.Err())
+	check.Must(rows.Err())
 	return rep
 }
 
@@ -253,17 +253,17 @@ func list(ss []string) {
 func live(ctx context.Context, raw *sql.DB, r *t3.Reader) bool {
 	rows, err := raw.QueryContext(ctx, `SELECT thread_id, json_extract(payload_json, '$.settledAt') IS NULL AND deleted_at IS NULL
 		FROM orchestration_v2_projection_threads`)
-	check(err)
+	check.Must(err)
 	var ids []string
 	open := map[string]bool{}
 	for rows.Next() {
 		var id string
 		var o bool
-		check(rows.Scan(&id, &o))
+		check.Must(rows.Scan(&id, &o))
 		ids = append(ids, id)
 		open[id] = o
 	}
-	check(rows.Err())
+	check.Must(rows.Err())
 	rows.Close()
 	counts := map[t3.Phase]int{}
 	var endedOpen, activeClosed []string
@@ -354,7 +354,7 @@ func altered(ctx context.Context, live string, raw *sql.DB) bool {
 
 func answers(ctx context.Context, path string, owners []string) []t3.Phase {
 	r, err := t3.Open(path)
-	check(err)
+	check.Must(err)
 	defer r.Close()
 	var out []t3.Phase
 	for _, res := range r.Phases(ctx, owners) {
@@ -374,19 +374,19 @@ func answersOnCopy(ctx context.Context, live string, threads map[string]bool, st
 // read-only.
 func scratchCopy(ctx context.Context, live string, threads map[string]bool, stmt string) string {
 	dir, err := os.MkdirTemp("", "t3check-")
-	check(err)
+	check.Must(err)
 	path := filepath.Join(dir, "statev2.sqlite")
 	db, err := sql.Open("sqlite", path)
-	check(err)
+	check.Must(err)
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	conn, err := db.Conn(ctx)
-	check(err)
+	check.Must(err)
 	defer conn.Close()
 	exec := func(q string, args ...any) {
 		if _, err := conn.ExecContext(ctx, q, args...); err != nil {
 			os.RemoveAll(dir) // it holds copies of real thread rows
-			fail("%s: %v", q, err)
+			check.Fatal("%s: %v", q, err)
 		}
 	}
 	exec("ATTACH DATABASE ? AS live", "file:"+(&url.URL{Path: live}).EscapedPath()+"?mode=ro")
@@ -395,7 +395,7 @@ func scratchCopy(ctx context.Context, live string, threads map[string]bool, stmt
 		var ddl string
 		if err := conn.QueryRowContext(ctx, "SELECT sql FROM live.sqlite_master WHERE type = 'table' AND name = ?", tbl).Scan(&ddl); err != nil {
 			os.RemoveAll(dir)
-			fail("%s: %v", tbl, err)
+			check.Fatal("%s: %v", tbl, err)
 		}
 		exec(ddl)
 	}
@@ -454,27 +454,27 @@ func timing(ctx context.Context, raw *sql.DB, r *t3.Reader, runs int) {
 	}
 	t0 := time.Now()
 	r2, err := t3.Open(r.Path)
-	check(err)
+	check.Must(err)
 	r2.Phases(ctx, pick(10))
 	r2.Close()
-	fmt.Printf("\nA first batch of 10 on a freshly opened reader: %s. Load %s.\n", ms(time.Since(t0)), loadavg())
+	fmt.Printf("\nA first batch of 10 on a freshly opened reader: %s. Load %s.\n", ms(time.Since(t0)), check.LoadAvg())
 }
 
 // ---------- helpers ----------
 
 func column(ctx context.Context, db *sql.DB, q string) []string {
 	rows, err := db.QueryContext(ctx, q)
-	check(err)
+	check.Must(err)
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
 		var s sql.NullString
-		check(rows.Scan(&s))
+		check.Must(rows.Scan(&s))
 		if s.Valid {
 			out = append(out, s.String)
 		}
 	}
-	check(rows.Err())
+	check.Must(rows.Err())
 	return out
 }
 
@@ -486,22 +486,6 @@ func size(p string) string {
 		return "absent"
 	}
 	return fmt.Sprintf("%.1f GB", float64(fi.Size())/1e9)
-}
-
-func loadavg() string {
-	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
-		return strings.Join(strings.Fields(string(b))[:3], " ")
-	}
-	out, err := execOut("sysctl", "-n", "vm.loadavg")
-	if err != nil {
-		return "unread"
-	}
-	return strings.Trim(strings.TrimSpace(out), "{} ")
-}
-
-func execOut(name string, args ...string) (string, error) {
-	b, err := osexec.Command(name, args...).Output()
-	return string(b), err
 }
 
 type helperState struct {
@@ -538,14 +522,3 @@ func seconds(from, to string) float64 {
 }
 
 func first(ss []string, n int) []string { return ss[:min(n, len(ss))] }
-
-func check(err error) {
-	if err != nil {
-		fail("%v", err)
-	}
-}
-
-func fail(f string, a ...any) {
-	fmt.Fprintf(os.Stderr, "t3check: "+f+"\n", a...)
-	os.Exit(2)
-}

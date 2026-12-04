@@ -34,6 +34,8 @@ Without a recipe, ask for a kind: `lease get pg major=17 extensions=vector` prin
 
 **Errors** are one line, `lease: <code>: <cause>; next: <command>`: run the `next`. Exit 3 means still waiting (starting, shedding, or behind a quiet run): rerun the same command. Exit 5 means something outside lease answers on its port: `lease why <port>`.
 
-**Timing work** (benchmarks, renders, perf runs): `lease run --quiet -- <cmd>` waits until no other lease work runs and keeps new lease work waiting until it ends. It can wait minutes: use `run_in_background` and `--max 3600`.
+**Renders, film and trial work, builds and test suites run plain**: `lease run -- <cmd>`, never `--quiet`. They start at once, however busy the machine is; behind a quiet run they wait at most 30 s.
+
+**Timing measurements only** (timings, benchmarks, frame-paced recordings: the result depends on an idle machine): `lease run --quiet -- <cmd>`. It waits until no other lease work runs and holds the machine for at most 30 minutes; a `WARN=quiet …` at exit means the timing was disturbed or ran past that. It can wait minutes: use `run_in_background` and `--max 3600`. Add `--urgent "<why>"` only when a production problem or a user blocked right now waits on the timing, never for an ordinary render, trial or benchmark.
 
 **Killing.** Before `kill`, `pkill` or `killall` on a process you did not start, run `lease why <pid>`: a leased process belongs to its owner, and the kill guard refuses a kill that would hit another thread's lease.

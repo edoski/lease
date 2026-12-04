@@ -1,11 +1,16 @@
 package dst
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
 )
 
 // exec is the fake executor: one effect against the fake world, completed by
@@ -18,52 +23,72 @@ func (s *Sim) exec(it item) {
 		s.o.onDisk(it, "a stop")
 		hook := core.Instant(0)
 		if h := hookOf(e.Step); len(h.Argv) > 0 {
+			s.o.checkSpawn("", "", e.Mark, e.Key, e.Env) // the hook runs with what the effect carries
 			hook = s.dur(1, int(h.Within)*100)
 		}
 		s.at(hook+s.dur(1, 10), true, func() {
+			var err *core.Cause
 			switch e.Step.(type) {
 			case core.Dir:
 				if d, ok := e.Run.(core.DirMade); ok {
 					s.w.rmdir(d, e.Key)
 				}
 			case core.Object:
+				var objs []*wobj
 				if o := s.w.objects[objRef(e.Mark, e.Key)]; o != nil && core.Labelled(e.Mark, o.label) {
-					o.running = false
+					objs = append(objs, o)
 				}
+				err = s.w.tryEngine(objs, "stop", func(o *wobj) { o.running = false })
 			default:
-				s.w.kill(s.w.members(e.ID, e.Mark.Step), "stop")
+				err = s.w.tryKill(s.w.members(e.ID, e.Mark.Step), "stop")
 			}
-			it.done(core.Stopped{ID: e.ID, Index: e.Index})
+			it.done(core.Stopped{ID: e.ID, Index: e.Index, Err: err})
 		})
 	case core.DeleteStep:
 		s.o.onDisk(it, "a delete")
 		s.at(s.dur(1, 20), true, func() {
+			var err *core.Cause
 			switch e.Step.(type) {
 			case core.Dir:
 				if d, ok := e.Run.(core.DirMade); ok {
 					s.w.rmdir(d, e.Key)
 				}
 			case core.Object:
-				if o, ok := e.Run.(core.ObjectUp); ok {
-					s.w.destroy(o.H, e.Mark)
+				if o, ok := e.Run.(core.ObjectUp); ok && s.w.objects[o.H.Ref] != nil {
+					err = s.w.tryEngine([]*wobj{s.w.objects[o.H.Ref]}, "destroy", func(*wobj) { s.w.destroy(o.H, e.Mark) })
 				}
 			default:
-				s.w.kill(s.w.members(e.ID, e.Mark.Step), "delete")
+				err = s.w.tryKill(s.w.members(e.ID, e.Mark.Step), "delete")
 			}
-			it.done(core.Deleted{ID: e.ID, Index: e.Index})
+			it.done(core.Deleted{ID: e.ID, Index: e.Index, Err: err})
 		})
 	case core.RemoveLease:
 		s.o.onDisk(it, "the lease folder's removal")
 		s.at(s.dur(1, 20), true, func() {
-			s.w.kill(s.w.members(e.ID, ""), "delete")
-			for _, ref := range sortedKeys(s.w.objects) {
+			if err := s.w.tryKill(s.w.members(e.ID, ""), "delete"); err != nil {
+				it.done(core.Removed{ID: e.ID, Err: err}) // the folder and plan.json stay for the retry
+				return
+			}
+			if ms := s.w.members(e.ID, ""); len(ms) > 0 {
+				s.violate("L1", "%s's folder and plan.json removed while pid %d of its step %s runs", e.ID, ms[0].pid, ms[0].step)
+			}
+			var refs []string
+			var objs []*wobj
+			for _, ref := range slices.Sorted(maps.Keys(s.w.objects)) {
 				o := s.w.objects[ref]
 				if !o.foreign && o.lease == e.ID && strings.HasPrefix(o.label, "lease.mark="+string(e.ID)+"/") {
-					delete(s.w.objects, ref)
+					refs, objs = append(refs, ref), append(objs, o)
 				}
 			}
+			if err := s.w.tryEngine(objs, "destroy", func(*wobj) {}); err != nil {
+				it.done(core.Removed{ID: e.ID, Err: err}) // the folder and plan.json stay with the objects
+				return
+			}
+			for _, ref := range refs {
+				delete(s.w.objects, ref)
+			}
 			s.w.sweep(e.Key)
-			it.done(core.Deleted{ID: e.ID, Index: -1})
+			it.done(core.Removed{ID: e.ID})
 		})
 	case core.Lower:
 		s.at(s.dur(1, 5), true, func() { it.done(s.lower(e)) })
@@ -77,24 +102,31 @@ func (s *Sim) exec(it item) {
 		})
 	case core.StartAdded:
 		s.o.checkSpawn("I10", e.Proc.Exe, e.Mark, e.Key, e.Env)
-		// idempotent by mark: what a start lost in a crash left goes first; the
-		// proc runs before its answer, so a crash can fall between the two
-		s.w.kill(s.w.members(e.ID, e.Name), "restart")
+		// idempotent by mark: what a start lost in a crash left goes first,
+		// and a kill that fails fails the start; the proc runs before its
+		// answer, so a crash can fall between the two
+		if c := s.w.tryKill(s.w.members(e.ID, e.Name), "restart"); c != nil {
+			s.at(s.dur(1, 30), true, func() { it.done(core.AddedFailed{ID: e.ID, Name: e.Name, Cause: *c}) })
+			return
+		}
 		p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: e.Name})
 		s.at(s.dur(1, 30), true, func() {
 			if !p.alive {
-				it.done(core.AddedFailed{ID: e.ID, Name: e.Name, Cause: core.Cause{Kind: "exit", Line: "exited before ready"}})
+				it.done(core.AddedFailed{ID: e.ID, Name: e.Name, Cause: core.Cause{Kind: core.KindExit, Line: "exited before ready"}})
 				return
 			}
 			it.done(core.AddedUp{ID: e.ID, Name: e.Name, Run: core.ProcUp{H: s.w.handle(p), Since: s.now}})
 		})
 	case core.StopAdded:
 		s.o.onDisk(it, "an added proc's stop")
+		if e.Hook && len(e.Proc.Stop.Argv) > 0 {
+			s.o.checkSpawn("", "", e.Mark, e.Key, e.Env)
+		}
 		s.at(s.dur(1, 30), true, func() {
 			// by mark, as the daemon stops it, so it also covers a proc whose
 			// start a crash cut off and a restart adopted down
-			s.w.kill(s.w.members(e.ID, e.Name), "stop")
-			it.done(core.AddedStopped{ID: e.ID, Name: e.Name})
+			err := s.w.tryKill(s.w.members(e.ID, e.Name), "stop")
+			it.done(core.AddedStopped{ID: e.ID, Name: e.Name, Err: err})
 		})
 	case core.StartExec:
 		s.o.checkSpawn("", "/usr/bin/exec", e.Mark, e.Key, e.Env)
@@ -113,12 +145,11 @@ func (s *Sim) exec(it item) {
 				if cm, isCall := m.(core.CallMark); ok && isCall && cm.ID == e.Call {
 					ps = append(ps, p)
 				}
-				if lm, isLease := m.(core.LeaseMark); ok && isLease && e.Exec != "" && lm.ID == e.Exec && lm.Step == "exec-"+string(e.Call) {
+				if lm, isLease := m.(core.LeaseMark); ok && isLease && e.Exec != "" && lm.ID == e.Exec && lm.Step == core.ExecStep(e.Call) {
 					ps = append(ps, p)
 				}
 			}
-			s.w.kill(ps, "call")
-			it.done(core.CallStopped{Call: e.Call})
+			it.done(core.CallStopped{Call: e.Call, Err: s.w.tryKill(ps, "call")})
 		})
 	case core.JournalLease, core.JournalCall, core.Tombstone, core.AskOwners, core.Reply:
 	}
@@ -139,7 +170,7 @@ func hookOf(st core.Step) core.Hook {
 func firstTmp(env []core.EnvVar) string {
 	for _, v := range env {
 		if v.Key == "TMPDIR" {
-			return string(v.Value)
+			return v.Value.String()
 		}
 	}
 	return ""
@@ -147,8 +178,8 @@ func firstTmp(env []core.EnvVar) string {
 
 func portArg(argv []core.Word) uint16 {
 	for i, w := range argv {
-		if w == "--port" && i+1 < len(argv) {
-			if n, err := strconv.Atoi(string(argv[i+1])); err == nil {
+		if w.String() == "--port" && i+1 < len(argv) {
+			if n, err := strconv.Atoi(argv[i+1].String()); err == nil {
 				return uint16(n)
 			}
 		}
@@ -156,19 +187,46 @@ func portArg(argv []core.Word) uint16 {
 	return 0
 }
 
+// leftovers is what the daemon does with what an earlier run of a proc or
+// job step left: it stops them only on Restart, and a converging
+// launcher's rerun keeps them. A start without Restart over live members
+// runs a second copy beside them. With an error, the kill failed and they
+// still run.
+func (s *Sim) leftovers(it item, e core.StartStep, keep bool) *core.Cause {
+	if !e.Restart {
+		if ps := s.w.members(e.ID, e.Mark.Step); len(ps) > 0 {
+			s.violate("restart", "%s step %s started without Restart over pid %d of it", e.ID, e.Mark.Step, ps[0].pid)
+		}
+		return nil
+	}
+	if keep {
+		return nil
+	}
+	return s.killLeftovers(it, e)
+}
+
+// spawnable checks that what an earlier run of the step left is gone before
+// a start spawns it again, but for a converging launcher's.
+func (s *Sim) spawnable(e core.StartStep, keep bool) {
+	if ps := s.w.members(e.ID, e.Mark.Step); len(ps) > 0 && !keep {
+		s.violate("restart", "%s step %s started over pid %d of it, which its restart did not stop", e.ID, e.Mark.Step, ps[0].pid)
+	}
+}
+
 // killLeftovers stops what an earlier run of the step left. Over live
 // processes that is a destroy, so its record must be on disk (I1); a
-// launcher's must have had its hook, unless it converges (P3).
-func (s *Sim) killLeftovers(it item, e core.StartStep) {
+// launcher's must have had its hook, unless it converges (P3). The kill may
+// fail, as any kill.
+func (s *Sim) killLeftovers(it item, e core.StartStep) *core.Cause {
 	ps := s.w.members(e.ID, e.Mark.Step)
 	if len(ps) == 0 {
-		return
+		return nil
 	}
 	s.o.onDisk(it, "a restart over live processes")
 	if j, ok := e.Step.(core.Job); ok && j.Leaves && !e.Hook {
 		s.violate("hook", "%s launcher %s killed for a restart without its stop hook", e.ID, j.Name)
 	}
-	s.w.kill(ps, "restart")
+	return s.w.tryKill(ps, "restart")
 }
 
 // startStep brings one step up, bounded by Within (I16). Within 0 is no
@@ -191,8 +249,11 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			if _, waiting := s.launcherWaits[e.ID]; waiting {
 				s.violate("client", "%s step %s waited on its own spawn until its start bound", e.ID, e.Mark.Step)
 			}
-			s.w.kill(s.w.members(e.ID, e.Mark.Step), "start bound")
-			done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "not-ready", Line: fmt.Sprintf("not ready within %ds", e.Within)}})
+			c := core.Cause{Kind: core.KindNotReady, Line: fmt.Sprintf("not ready within %ds", e.Within)}
+			if kc := s.w.tryKill(s.w.members(e.ID, e.Mark.Step), "start bound"); kc != nil {
+				c = core.Cause{Kind: core.KindStopFailed, Line: kc.Line + ", after " + string(c.Kind) + ": " + c.Line}
+			}
+			done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: c})
 		})
 	}
 	hook := core.Instant(0)
@@ -213,8 +274,11 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			if *token {
 				return
 			}
-			s.killLeftovers(it, e)
-			into := string(st.Into)
+			if c := s.killLeftovers(it, e); c != nil {
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: *c})
+				return
+			}
+			into := st.Into.String()
 			if !strings.HasPrefix(into, fmt.Sprintf("%s/%s/", root, e.Key)) {
 				s.violate("I14", "template %s cloned into %s, outside the lease folder", st.Name, into)
 			}
@@ -233,7 +297,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			s.o.onDisk(it, "a new object")
 			h, ok := s.w.create(e.Mark, e.Key)
 			if !ok {
-				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "job", Line: "name taken"}})
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: core.KindJob, Line: "name taken"}})
 				return
 			}
 			done(core.Started{ID: e.ID, Index: e.Index, Run: core.ObjectUp{H: h, Running: true}})
@@ -243,9 +307,13 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			if *token {
 				return
 			}
-			s.killLeftovers(it, e)
+			if c := s.leftovers(it, e, false); c != nil {
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: *c}) // never a second copy over what still runs
+				return
+			}
+			s.spawnable(e, false)
 			if s.w.toolGone[string(st.Exe)] {
-				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "toolchain", Line: string(st.Exe) + " is gone"}})
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: core.KindToolchain, Line: string(st.Exe) + " is gone"}})
 				return
 			}
 			p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: st.Name})
@@ -271,11 +339,13 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 			if *token {
 				return
 			}
-			if !(st.Leaves && st.Converges && e.Restart) {
-				s.killLeftovers(it, e)
+			if c := s.leftovers(it, e, st.Leaves && st.Converges); c != nil {
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: *c})
+				return
 			}
+			s.spawnable(e, st.Leaves && st.Converges)
 			if s.w.toolGone[string(st.Exe)] {
-				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "toolchain", Line: string(st.Exe) + " is gone"}})
+				done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: core.KindToolchain, Line: string(st.Exe) + " is gone"}})
 				return
 			}
 			p := s.w.spawn(&wproc{tmpdir: firstTmp(e.Env), lease: e.ID, step: st.Name})
@@ -289,7 +359,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 				}
 				s.w.exit(p)
 				if strings.HasPrefix(st.Name, "bad") {
-					done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: "job", Line: "exit 1"}})
+					done(core.StartFailed{ID: e.ID, Index: e.Index, Cause: core.Cause{Kind: core.KindJob, Line: "exit 1"}})
 					return
 				}
 				out := map[string]string{}
@@ -308,7 +378,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 				peer := core.LeaseMark{ID: e.ID, Step: st.Name}
 				s.requestFrom(p, "spawn", 100*sec, func(id core.ReqID) core.Input {
 					return core.Client{Req: id, Now: s.now, Peer: peer, PeerOK: true, Method: core.ClientSpawn{Proc: core.Proc{
-						Name: "svc-" + st.Name, Exe: "/usr/bin/svc", Argv: []core.Word{"/usr/bin/svc"}}}}
+						Name: "svc-" + st.Name, Exe: "/usr/bin/svc", Argv: []core.Word{core.Text("/usr/bin/svc")}}}}
 				}, func(core.Reply) {
 					delete(s.launcherWaits, e.ID)
 					answered = true
@@ -329,7 +399,7 @@ func (s *Sim) startStep(it item, e core.StartStep) {
 // the daemon is down, in which case the restart observes it.
 func (s *Sim) watchExit(p *wproc) {
 	if c := s.calls[p.call]; c != nil && c.proc == p {
-		s.at(s.dur(0, 3), true, func() { s.deliver(core.End{Call: c.id}) })
+		s.at(s.dur(0, 3), true, func() { s.deliver(core.End{Call: c.id, Now: s.now}) })
 		return
 	}
 	if s.st == nil || p.foreign || p.lease == "" {
@@ -372,46 +442,35 @@ func (s *Sim) watchExit(p *wproc) {
 	})
 }
 
-// lower is the fake kinds and the recipe freezer behind a need step.
+// lower is the fake kinds (kinds.go) and the recipe freezer behind a need
+// step.
 func (s *Sim) lower(e core.Lower) core.Input {
-	out := core.Lowered{ID: e.ID, Index: e.Index, Key: s.key()}
+	out := core.Lowered{ID: e.ID, For: e.For, Key: s.key()}
 	switch t := e.Need.Of.(type) {
 	case core.NeedRecipe:
 		plan, ident, err := s.freeze(t.Recipe, t.Params, nil)
 		if err != nil {
-			out.Err = &core.Cause{Kind: "need", Line: err.Error()}
+			out.Err = core.Refuse(core.ClassStartFailed, "%v", err)
 			return out
 		}
 		out.Plan, out.Ident = plan, ident
 	case core.NeedKind:
-		out.Plan, out.Ident, out.Asked = s.kindPlan(t)
+		k, ok := s.kinds.Kind(t.Kind)
+		if !ok {
+			out.Err = core.Refuse(core.ClassNoRecipe, "no kind %s", t.Kind)
+			return out
+		}
+		var params map[string]any
+		if err := json.Unmarshal(t.Params, &params); err != nil {
+			out.Err = core.Refuse(core.ClassRefused, "params: %v", err)
+			return out
+		}
+		lw, rf := k.Lower(context.Background(), params, kind.Machine{Root: root, PATH: "/usr/bin:/bin"})
+		if rf != nil {
+			out.Err = rf
+			return out
+		}
+		out.Plan, out.Ident, out.Asked = lw.Plan, lw.Ident, lw.Asked
 	}
 	return out
-}
-
-func (s *Sim) kindPlan(t core.NeedKind) (core.FrozenPlan, string, map[string]string) {
-	asked := map[string]string{}
-	plan := core.FrozenPlan{Root: root, PATH: "/usr/bin:/bin", Resolved: map[string]string{}}
-	switch t.Kind {
-	case "pg":
-		asked["major"] = "17"
-		major := "17"
-		if s.cfg.Faults && s.rng.IntN(10) == 0 {
-			major = "18" // a kind that substitutes: I9 must refuse it
-		}
-		plan.Resolved["major"] = major
-		plan.Steps = []core.Step{
-			core.Dir{Name: "scratch"}, core.Dir{Name: "data", Class: core.Data}, core.Port{Name: "pg"},
-			core.Template{Name: "template", Key: "k17", Family: "pg17", Into: "${dir.data}", Kind: "pg",
-				Vars: []core.EnvVar{{Key: "port", Value: "${port.pg}"}}, ReadyWithin: core.DefaultReadyWithin},
-			core.Proc{Name: "postgres", Exe: "/opt/pg/17/bin/postgres", Argv: []core.Word{"/opt/pg/17/bin/postgres", "--port", "${port.pg}"},
-				Ready: core.ProbeTCP{Port: "pg"}, ReadyWithin: core.DefaultReadyWithin, StopSignal: "INT"},
-		}
-		plan.Exports = []core.Export{{Key: "url", Value: "postgres://127.0.0.1:${port.pg}/db"}}
-		return plan, "pg major=17", asked
-	default:
-		plan.Steps = []core.Step{core.Dir{Name: "scratch"}, core.Port{Name: "api"}, core.Object{Name: "ctr", Driver: "fake"}}
-		plan.Exports = []core.Export{{Key: "addr.api", Value: "ctr:${port.api}"}}
-		return plan, "container image=x", asked
-	}
 }

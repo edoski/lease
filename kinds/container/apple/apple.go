@@ -7,7 +7,6 @@
 package apple
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +33,7 @@ type Config struct {
 // builds in flight to know when the system and the builder may stop.
 type Driver struct {
 	cfg    Config
+	cli    container.CLI
 	mu     sync.Mutex // held while the system starts or stops
 	active int
 	builds int
@@ -43,39 +43,14 @@ func New(cfg Config) *Driver {
 	if cfg.Bin == "" {
 		cfg.Bin = "container"
 	}
-	return &Driver{cfg: cfg}
+	return &Driver{cfg: cfg, cli: container.CLI{Bin: cfg.Bin, Trace: cfg.Trace, NotFound: "not found"}}
 }
 
 func (d *Driver) Name() string { return "apple" }
 func (d *Driver) Version() int { return 1 }
 
-// errNotFound is the CLI's answer for a missing container or image.
-var errNotFound = errors.New("not found")
-
 func (d *Driver) run(ctx context.Context, args ...string) ([]byte, error) {
-	if d.cfg.Trace != nil {
-		d.cfg.Trace(args)
-	}
-	cmd := exec.CommandContext(ctx, d.cfg.Bin, args...)
-	cmd.WaitDelay = 5 * time.Second // a helper the CLI starts may hold its pipes open
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(errb.String())
-		if strings.Contains(msg, "not found") {
-			return nil, fmt.Errorf("%w: %s", errNotFound, firstLine(msg))
-		}
-		if msg == "" {
-			msg = err.Error()
-		}
-		return nil, fmt.Errorf("container %s: %s", strings.Join(args[:min(2, len(args))], " "), firstLine(msg))
-	}
-	return out.Bytes(), nil
-}
-
-func firstLine(s string) string {
-	line, _, _ := strings.Cut(s, "\n")
-	return line
+	return d.cli.Run(ctx, args...)
 }
 
 type status struct {
@@ -115,7 +90,7 @@ func (d *Driver) begin(ctx context.Context) error {
 		return err
 	}
 	if s.Status != "running" {
-		if _, err := d.run(ctx, "system", "start", "--disable-kernel-install"); err != nil {
+		if _, err := d.cli.Run(ctx, "system", "start", "--disable-kernel-install"); err != nil {
 			return err
 		}
 	}
@@ -136,7 +111,7 @@ func (d *Driver) end() {
 	if err != nil || s.Status != "running" || s.Resources.ContainersRunning > 0 {
 		return
 	}
-	d.run(ctx, "system", "stop") // stops every running container: only reached when none runs
+	d.cli.Run(ctx, "system", "stop") // stops every running container: only reached when none runs
 }
 
 func (d *Driver) Resolve(ctx context.Context, ref, platform string) (string, error) {
@@ -144,10 +119,10 @@ func (d *Driver) Resolve(ctx context.Context, ref, platform string) (string, err
 		return "", err
 	}
 	defer d.end()
-	if _, err := d.run(ctx, "image", "pull", "--platform", platform, "--progress", "none", ref); err != nil {
+	if _, err := d.cli.Run(ctx, "image", "pull", "--platform", platform, "--progress", "none", ref); err != nil {
 		return "", err
 	}
-	out, err := d.run(ctx, "image", "inspect", ref)
+	out, err := d.cli.Run(ctx, "image", "inspect", ref)
 	if err != nil {
 		return "", err
 	}
@@ -174,17 +149,17 @@ func (d *Driver) Create(ctx context.Context, k core.Key, m core.LeaseMark, s con
 	if err != nil {
 		return h, err
 	}
-	if found {
-		if !o.Carries(m) {
-			return h, fmt.Errorf("%s exists without the mark %s: left alone", name, core.MarkLabel(m))
-		}
-		if o.Labels[container.LabelSpec] == want {
-			if !o.Running {
-				_, err = d.run(ctx, "start", name)
-			}
-			return h, err
-		}
-		if _, err := d.run(ctx, "delete", "--force", name); err != nil {
+	act, err := container.Decide(o, found, m, s)
+	switch {
+	case err != nil:
+		return h, err
+	case act == container.Keep:
+		return h, nil
+	case act == container.Start:
+		_, err = d.cli.Run(ctx, "start", name)
+		return h, err
+	case act == container.Replace:
+		if _, err := d.cli.Run(ctx, "delete", "--force", name); err != nil {
 			return h, err
 		}
 	}
@@ -216,7 +191,7 @@ func (d *Driver) Create(ctx context.Context, k core.Key, m core.LeaseMark, s con
 		args = append(args, "-e", e)
 	}
 	args = append(args, "--progress", "none", image)
-	_, err = d.run(ctx, append(args, s.Cmd...)...)
+	_, err = d.cli.Run(ctx, append(args, s.Cmd...)...)
 	return h, err
 }
 
@@ -232,14 +207,14 @@ func (d *Driver) build(ctx context.Context, name string, m core.LeaseMark, s con
 		if d.builds--; d.builds == 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // bounded: it holds the lock
 			defer cancel()
-			d.run(ctx, "builder", "stop")
+			d.cli.Run(ctx, "builder", "stop")
 		}
 	}()
 	args := []string{"build", "--platform", s.Platform, "--label", core.MarkLabel(m), "-t", name, "--progress", "plain"}
 	if s.Build.File != "" {
 		args = append(args, "-f", s.Build.File)
 	}
-	if _, err := d.run(ctx, append(args, s.Build.Context)...); err != nil {
+	if _, err := d.cli.Run(ctx, append(args, s.Build.Context)...); err != nil {
 		return "", err
 	}
 	return name, nil
@@ -267,7 +242,7 @@ func (d *Driver) Stop(ctx context.Context, k core.Key, m core.LeaseMark) error {
 	if err != nil || !found || !o.Running || !o.Carries(m) {
 		return err
 	}
-	_, err = d.run(ctx, "stop", name)
+	_, err = d.cli.Run(ctx, "stop", name)
 	return err
 }
 
@@ -282,7 +257,7 @@ func (d *Driver) Destroy(ctx context.Context, k core.Key, m core.LeaseMark) erro
 		return err
 	}
 	if found && o.Carries(m) { // reread in this call (I3)
-		if _, err := d.run(ctx, "delete", "--force", name); err != nil && !errors.Is(err, errNotFound) {
+		if _, err := d.cli.Run(ctx, "delete", "--force", name); err != nil && !errors.Is(err, container.ErrNotFound) {
 			return err
 		}
 	}
@@ -292,8 +267,8 @@ func (d *Driver) Destroy(ctx context.Context, k core.Key, m core.LeaseMark) erro
 // dropBuilt removes the image built for this object: tagged with its name
 // and labelled with its mark. A pulled image never carries either.
 func (d *Driver) dropBuilt(ctx context.Context, name string, m core.LeaseMark) error {
-	out, err := d.run(ctx, "image", "inspect", name)
-	if errors.Is(err, errNotFound) {
+	out, err := d.cli.Run(ctx, "image", "inspect", name)
+	if errors.Is(err, container.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
@@ -319,8 +294,8 @@ func (d *Driver) dropBuilt(ctx context.Context, name string, m core.LeaseMark) e
 			return nil // not built by this lease: left alone
 		}
 	}
-	_, err = d.run(ctx, "image", "delete", name)
-	if errors.Is(err, errNotFound) {
+	_, err = d.cli.Run(ctx, "image", "delete", name)
+	if errors.Is(err, container.ErrNotFound) {
 		return nil
 	}
 	return err
@@ -334,7 +309,7 @@ func (d *Driver) List(ctx context.Context, all bool) ([]container.Object, error)
 			return nil, err
 		}
 		defer d.end()
-		out, err = d.run(ctx, "ls", "-a", "--format", "json")
+		out, err = d.cli.Run(ctx, "ls", "-a", "--format", "json")
 	} else {
 		out, err = d.running(ctx)
 	}
@@ -364,7 +339,7 @@ func (d *Driver) Logs(ctx context.Context, k core.Key, m core.LeaseMark, n int) 
 	if err != nil || !found || !o.Carries(m) {
 		return nil, err
 	}
-	out, err := d.run(ctx, "logs", "-n", strconv.Itoa(n), name)
+	out, err := d.cli.Run(ctx, "logs", "-n", strconv.Itoa(n), name)
 	if err != nil {
 		return nil, err
 	}
@@ -387,12 +362,12 @@ func (d *Driver) running(ctx context.Context) ([]byte, error) {
 	if s.Status != "running" {
 		return nil, nil
 	}
-	return d.run(ctx, "ls", "--format", "json")
+	return d.cli.Run(ctx, "ls", "--format", "json")
 }
 
 func (d *Driver) inspect(ctx context.Context, name string) (container.Object, bool, error) {
-	out, err := d.run(ctx, "inspect", name)
-	if errors.Is(err, errNotFound) {
+	out, err := d.cli.Run(ctx, "inspect", name)
+	if errors.Is(err, container.ErrNotFound) {
 		return container.Object{}, false, nil
 	}
 	if err != nil {

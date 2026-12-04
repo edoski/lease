@@ -1,10 +1,12 @@
 package pg
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"regexp"
@@ -12,36 +14,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
 )
-
-// Machine is what Lower reads besides the params: the machine's toolchains
-// and the requester's frozen context. Look and Inputs are the only I/O, and
-// only a template with a run calls them.
-type Machine struct {
-	Root        core.AbsPath
-	SocketLimit int
-	PATH        string
-	Checkout    core.AbsPath // the requester's git top level; "" for a bare `lease get pg`
-	Family      string       // the recipe that asks, such as "<lease.toml>#db.pg"; "" for a bare request
-	Toolchains  map[string]Toolchain
-	Look        func(name string) (core.AbsPath, error) // argv[0] on PATH (I10)
-	Inputs      func(globs []string) (core.Hash, error) // the bytes the globs match in Checkout
-}
-
-// Lowered is a pg lease's plan, its identity, and the exact fields asked (I9).
-type Lowered struct {
-	Plan  core.FrozenPlan
-	Ident string
-	Asked map[string]string
-}
-
-// Unsatisfiable: the packages cannot give what was asked. Line names what
-// they can give, Next the nearest request that works.
-type Unsatisfiable struct{ Field, Line, Next string }
-
-func (u *Unsatisfiable) Error() string { return "unsatisfiable: " + u.Line + "; next: " + u.Next }
 
 // Step names in a pg lease's plan.
 const (
@@ -77,18 +54,20 @@ type run struct {
 
 // Lower turns a pg request into its plan (docs/design.md §5.1): Dir scratch,
 // Dir data, Dir sock, Port pg, the template's clone into data, and the
-// postmaster, stopped by INT, ready when pg_isready answers.
-func Lower(params map[string]any, m Machine) (Lowered, error) {
+// postmaster, stopped by INT, ready when pg_isready answers. A request it
+// cannot plan is refused: bad params, or unsatisfiable when the machine's
+// packages cannot give it, naming the nearest request that works.
+func (k *Kind) Lower(_ context.Context, params map[string]any, m kind.Machine) (kind.Lowered, *core.Refusal) {
 	p, err := parse(params)
 	if err != nil {
-		return Lowered{}, err
+		return kind.Lowered{}, core.Refuse(core.ClassRefused, "%v", err)
 	}
-	tc, err := pick(p, m.Toolchains)
-	if err != nil {
-		return Lowered{}, err
+	tc, rf := pick(p, k.toolchains())
+	if rf != nil {
+		return kind.Lowered{}, rf
 	}
 	if n := len(m.Root) + 1 + 5 + 1 + len("sock") + 1 + socketTail; n > m.SocketLimit { // I11
-		return Lowered{}, fmt.Errorf("socket path: %s/<key>/sock plus %d bytes is %d, over %d", m.Root, socketTail, n, m.SocketLimit)
+		return kind.Lowered{}, core.Refuse(core.ClassRefused, "socket path: %s/<key>/sock plus %d bytes is %d, over %d", m.Root, socketTail, n, m.SocketLimit)
 	}
 	sp := spec{
 		Major: tc.Major, Bin: tc.Bin, User: p.user, Password: p.password,
@@ -96,11 +75,11 @@ func Lower(params map[string]any, m Machine) (Lowered, error) {
 	}
 	if t := p.template; t != nil && len(t.run) > 0 {
 		if m.Checkout == "" {
-			return Lowered{}, fmt.Errorf("bad params: a pg template's run needs a checkout")
+			return kind.Lowered{}, core.Refuse(core.ClassRefused, "bad params: a pg template's run needs a checkout")
 		}
 		exe, err := m.Look(t.run[0])
 		if err != nil {
-			return Lowered{}, fmt.Errorf("toolchain: template run %s: %w", t.run[0], err)
+			return kind.Lowered{}, core.Refuse(core.ClassToolchain, "template run %s: %v", t.run[0], err)
 		}
 		r := &run{Argv: append([]string{string(exe)}, t.run[1:]...), Env: t.env, Cwd: m.Checkout, Glob: t.inputs}
 		if t.cwd != "" {
@@ -108,15 +87,12 @@ func Lower(params map[string]any, m Machine) (Lowered, error) {
 		}
 		if len(t.inputs) > 0 {
 			if r.Hash, err = m.Inputs(t.inputs); err != nil {
-				return Lowered{}, fmt.Errorf("template inputs: %w", err)
+				return kind.Lowered{}, core.Refuse(core.ClassRefused, "template inputs: %v", err)
 			}
 		}
 		sp.Run = r
 	}
-	b, err := json.Marshal(sp)
-	if err != nil {
-		return Lowered{}, err
-	}
+	b, _ := json.Marshal(sp) // strings and lists of them: it cannot fail
 	key, family := keys(tc, sp, p.template, m.Family)
 
 	first := p.databases[0]
@@ -135,21 +111,23 @@ func Lower(params map[string]any, m Machine) (Lowered, error) {
 			core.Dir{Name: "sock", Class: core.Scratch},
 			core.Port{Name: "pg"},
 			core.Template{
-				Name: StepTemplate, Key: key, Family: family, Into: "${dir.data}", Kind: "pg", Spec: b,
-				Vars:        []core.EnvVar{{Key: "port", Value: "${port.pg}"}, {Key: "sock", Value: "${dir.sock}"}},
+				Name: StepTemplate, Key: key, Family: family, Into: core.MustWord("${dir.data}"), Kind: KindName, Spec: b,
+				Vars:        []core.EnvVar{{Key: "port", Value: core.MustWord("${port.pg}")}, {Key: "sock", Value: core.MustWord("${dir.sock}")}},
 				ReadyWithin: p.readyWithin,
 			},
 			core.Proc{
 				Name: StepPostgres, Exe: core.AbsPath(bin + "/postgres"),
 				Argv: []core.Word{
-					core.Word(bin + "/postgres"), "-D", "${dir.data}/" + ClusterDir, "-p", "${port.pg}", "-k", "${dir.sock}",
-					"-c", "listen_addresses=127.0.0.1", "-c", core.Word("max_connections=" + strconv.Itoa(p.maxConn)),
+					core.Text(bin + "/postgres"), core.Text("-D"), core.MustWord("${dir.data}/" + ClusterDir), core.Text("-p"), core.MustWord("${port.pg}"), core.Text("-k"), core.MustWord("${dir.sock}"),
+					core.Text("-c"), core.Text("listen_addresses=127.0.0.1"), core.Text("-c"), core.Text("max_connections=" + strconv.Itoa(p.maxConn)),
 				},
 				Ready: core.ProbeCmd{Argv: []core.Word{
-					core.Word(bin + "/pg_isready"), "-q", "-h", "${dir.sock}", "-p", "${port.pg}", "-U", core.Word(p.user), "-d", core.Word(first),
+					core.Text(bin + "/pg_isready"), core.Text("-q"), core.Text("-h"), core.MustWord("${dir.sock}"), core.Text("-p"), core.MustWord("${port.pg}"), core.Text("-U"), core.Text(p.user), core.Text("-d"), core.Text(first),
 				}},
 				ReadyWithin: core.DefaultReadyWithin,
 				StopSignal:  "INT", // a fast shutdown removes its own SysV ids (P2)
+				StopGrace:   core.Seconds(StopGrace / time.Second),
+				Kind:        KindName, // its SysV ids are recorded at ready (AtReady)
 			},
 		},
 	}
@@ -157,19 +135,30 @@ func Lower(params map[string]any, m Machine) (Lowered, error) {
 		plan.Resolved["ext."+ext] = tc.Ext[ext]
 	}
 	for _, db := range p.databases {
-		plan.Exports = append(plan.Exports, core.Export{Key: "url." + db, Value: core.Word(dbURL(p.user, p.password, "${port.pg}", db))})
+		plan.Exports = append(plan.Exports, core.Export{Key: "url." + db, Value: dbURLWord(p.user, p.password, db)})
 	}
-	plan.Exports = append(plan.Exports, core.Export{Key: "port", Value: "${port.pg}"}, core.Export{Key: "sock", Value: "${dir.sock}"})
-	return Lowered{Plan: plan, Ident: p.ident(), Asked: core.AskedOf(p.asked)}, nil
+	plan.Exports = append(plan.Exports, core.Export{Key: "port", Value: core.MustWord("${port.pg}")}, core.Export{Key: "sock", Value: core.MustWord("${dir.sock}")})
+	return kind.Lowered{Plan: plan, Ident: p.ident(), Asked: kind.Asked(p.asked, exact...)}, nil
+}
+
+// dbURLWord is a database's URL on the loopback address, its port the
+// lease's pg port when the lease runs.
+func dbURLWord(user, password, db string) core.Word {
+	return core.Word{core.Lit(dbHost(user, password)), core.PortRef{Name: "pg"}, core.Lit("/" + db)}
 }
 
 // dbURL is a database's URL on the loopback address, which I8 checks.
 func dbURL(user, password, port, db string) string {
+	return dbHost(user, password) + port + "/" + db
+}
+
+// dbHost is a database URL up to its port.
+func dbHost(user, password string) string {
 	u := url.User(user)
 	if password != "" {
 		u = url.UserPassword(user, password)
 	}
-	return "postgres://" + u.String() + "@127.0.0.1:" + port + "/" + db
+	return "postgres://" + u.String() + "@127.0.0.1:"
 }
 
 // keys: the content key is everything the template holds, and nothing of
@@ -211,7 +200,7 @@ func keys(tc Toolchain, sp spec, t *template, recipe string) (core.Hash, string)
 
 // pick is the toolchain of the asked major with every asked extension, or
 // the refusal that names what the machine's packages give.
-func pick(p params, tcs map[string]Toolchain) (Toolchain, error) {
+func pick(p params, tcs map[string]Toolchain) (Toolchain, *core.Refusal) {
 	has := func(tc Toolchain) bool {
 		for _, e := range p.extensions {
 			if _, ok := tc.Ext[e]; !ok {
@@ -230,19 +219,16 @@ func pick(p params, tcs map[string]Toolchain) (Toolchain, error) {
 		}
 	}
 	sort.Slice(fit, func(i, j int) bool { return num(fit[i]) < num(fit[j]) })
-	with, field := "", "major"
+	with := ""
 	if len(p.extensions) > 0 {
 		with = " with " + strings.Join(p.extensions, ",")
-		if _, ok := tcs[p.major]; ok {
-			field = "extensions"
-		}
 	}
 	asked := "pg major=" + p.major
 	if len(p.extensions) > 0 {
 		asked += " extensions=" + strings.Join(p.extensions, ",")
 	}
 	if len(fit) == 0 {
-		return Toolchain{}, &Unsatisfiable{Field: field, Line: asked + ": this machine's packages give no major" + with, Next: "lease setup pg " + p.major}
+		return Toolchain{}, &core.Refusal{Class: core.ClassUnsatisfiable, Cause: asked + ": this machine's packages give no major" + with, Next: "lease setup pg " + p.major}
 	}
 	near := fit[0]
 	for _, m := range fit {
@@ -254,7 +240,7 @@ func pick(p params, tcs map[string]Toolchain) (Toolchain, error) {
 	if len(p.extensions) > 0 {
 		next += " extensions=" + strings.Join(p.extensions, ",")
 	}
-	return Toolchain{}, &Unsatisfiable{Field: field, Line: asked + ": this machine's packages give " + and(fit) + with, Next: next}
+	return Toolchain{}, &core.Refusal{Class: core.ClassUnsatisfiable, Cause: asked + ": this machine's packages give " + and(fit) + with, Next: next}
 }
 
 func num(s string) int { n, _ := strconv.Atoi(s); return n }
@@ -324,6 +310,9 @@ func (p params) ident() string {
 
 // ident is the only SQL name a request may use: unquoted, lower case.
 var ident = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+
+// exact are the params the plan must resolve to as asked (I9).
+var exact = []string{"major", "extensions", "max_connections"}
 
 var known = []string{"major", "extensions", "user", "password", "databases", "max_connections", "ready_within", "comment", "template"}
 
@@ -452,7 +441,7 @@ func parseTemplate(v any) (*template, error) {
 			if !ok {
 				return nil, fmt.Errorf("bad params: template env is not a table")
 			}
-			for _, name := range sortedKeys(env) {
+			for _, name := range slices.Sorted(maps.Keys(env)) {
 				s, ok := env[name].(string)
 				if !ok {
 					return nil, fmt.Errorf("bad params: template env %s is not a string", name)
@@ -460,7 +449,7 @@ func parseTemplate(v any) (*template, error) {
 				if name == "TMPDIR" {
 					return nil, fmt.Errorf("bad params: template env TMPDIR is lease's mark")
 				}
-				t.env = append(t.env, core.EnvVar{Key: name, Value: core.Word(s)})
+				t.env = append(t.env, core.EnvVar{Key: name, Value: core.Text(s)})
 			}
 		default:
 			return nil, fmt.Errorf("bad params: template takes no %s", k)
@@ -532,13 +521,4 @@ func stringList(v any, what string) ([]string, error) {
 		out = append(out, s)
 	}
 	return out, nil
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	sort.Strings(ks)
-	return ks
 }

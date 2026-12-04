@@ -89,19 +89,19 @@ func setupPG(root core.AbsPath, major string) int {
 	if _, err := os.Stat("/etc/apt/sources.list.d/pgdg.sources"); err != nil {
 		if _, err := os.Stat("/etc/apt/sources.list.d/pgdg.list"); err != nil {
 			if err := runShown("sudo", "/usr/share/postgresql-common/pgdg/apt.postgresql.org.sh", "-y"); err != nil {
-				fail(4, "start-failed: adding PGDG's apt repository: "+err.Error()+"; next: sudo apt-get install -y postgresql-common", nil)
+				refuse(&core.Refusal{Class: core.ClassStartFailed, Cause: "adding PGDG's apt repository: " + err.Error(), Next: "sudo apt-get install -y postgresql-common"})
 			}
 		}
 	}
 	if err := runShown("sudo", "apt-get", "install", "-y", "postgresql-"+major, "postgresql-"+major+"-pgvector"); err != nil {
-		fail(4, "start-failed: apt-get install postgresql-"+major+": "+err.Error(), nil)
+		refuse(core.Refuse(core.ClassStartFailed, "apt-get install postgresql-%s: %v", major, err))
 	}
 	bin := "/usr/lib/postgresql/" + major + "/bin"
 	if _, err := os.Stat(filepath.Join(bin, "postgres")); err != nil {
-		fail(6, fmt.Sprintf("unsatisfiable: PGDG has no PostgreSQL %s at %s", major, bin), nil)
+		refuse(core.Refuse(core.ClassUnsatisfiable, "PGDG has no PostgreSQL %s at %s", major, bin))
 	}
-	if err := setConfigLine(root, "pg.bin", fmt.Sprintf("%q", major), fmt.Sprintf("%q", bin)); err != nil {
-		fail(2, "refused: "+err.Error(), nil)
+	if err := recordPGBin(root, major, bin); err != nil {
+		refused(err.Error(), "")
 	}
 	fmt.Printf("PG=%s BIN=%s\n", major, bin)
 	return 0
@@ -111,10 +111,10 @@ func setupPG(root core.AbsPath, major string) int {
 // outside lease (§5.1).
 func setupContainer() int {
 	if _, err := lookExe("docker"); err != nil {
-		fail(6, "unsatisfiable: no docker on PATH; next: install Docker Engine and add yourself to the docker group", nil)
+		refuse(&core.Refusal{Class: core.ClassUnsatisfiable, Cause: "no docker on PATH", Next: "install Docker Engine and add yourself to the docker group"})
 	}
 	if _, err := output("docker", "info", "--format", "{{.ServerVersion}}"); err != nil {
-		fail(6, "unsatisfiable: docker answers no daemon: "+err.Error()+"; next: sudo systemctl start docker, and the docker group", nil)
+		refuse(&core.Refusal{Class: core.ClassUnsatisfiable, Cause: "docker answers no daemon: " + err.Error(), Next: "sudo systemctl start docker, and the docker group"})
 	}
 	fmt.Println("CONTAINER=ready")
 	return 0

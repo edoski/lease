@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -75,36 +76,71 @@ func Socket(root core.AbsPath) string { return filepath.Join(string(root), "d.so
 
 // Load reads root's config; a missing file is the empty config.
 func Load(root core.AbsPath) (*Config, error) {
-	c := &Config{}
 	b, err := os.ReadFile(Path(root))
 	if errors.Is(err, os.ErrNotExist) {
+		c := &Config{}
 		c.Owner.From = DefaultFrom
 		return c, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	md, err := toml.Decode(string(b), c)
+	c, err := parse(b)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %v", Path(root), err)
 	}
+	return c, nil
+}
+
+// parse reads a config's text and checks it as Load does: no unknown key,
+// absolute paths, sizes as the code that uses them reads them.
+func parse(b []byte) (*Config, error) {
+	c := &Config{}
+	md, err := toml.Decode(string(b), c)
+	if err != nil {
+		return nil, err
+	}
 	if un := md.Undecoded(); len(un) > 0 {
-		return nil, fmt.Errorf("%s: unknown key %s", Path(root), un[0])
+		return nil, fmt.Errorf("unknown key %s", un[0])
 	}
 	if c.Owner.From == nil {
 		c.Owner.From = DefaultFrom
 	}
 	for _, p := range append(slices.Clone(c.Owner.Sources), c.Members.Skip...) {
 		if !filepath.IsAbs(p) {
-			return nil, fmt.Errorf("%s: %q is not an absolute path", Path(root), p)
+			return nil, fmt.Errorf("%q is not an absolute path", p)
 		}
 	}
 	for m, b := range c.PG.Bin {
 		if !filepath.IsAbs(b) {
-			return nil, fmt.Errorf("%s: [pg.bin] %s = %q is not absolute", Path(root), m, b)
+			return nil, fmt.Errorf("[pg.bin] %s = %q is not absolute", m, b)
 		}
 	}
+	if err := c.checkSizes(); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+// MaxSliceWeight is systemd's largest CPUWeight; its smallest is 1.
+const MaxSliceWeight = 10000
+
+// checkSizes reads the sizes as the code that uses them does: [container]
+// memory as a container's memory (core.MiB), cpus from 1 to this machine's,
+// [linux] slice_weight in systemd's CPUWeight range. 0 and "" are unset.
+func (c *Config) checkSizes() error {
+	if m := c.Container.Memory; m != "" {
+		if _, err := core.MiB(m); err != nil {
+			return fmt.Errorf("[container] memory = %q: %v", m, err)
+		}
+	}
+	if n := c.Container.CPUs; n < 0 || n > runtime.NumCPU() {
+		return fmt.Errorf("[container] cpus = %d: want 1 to this machine's %d", n, runtime.NumCPU())
+	}
+	if w := c.Linux.SliceWeight; w < 0 || w > MaxSliceWeight {
+		return fmt.Errorf("[linux] slice_weight = %d: want 1 to %d", w, MaxSliceWeight)
+	}
+	return nil
 }
 
 // Skip is [members] skip as the platforms take it.
@@ -136,4 +172,25 @@ func OwnerFrom(from []string, lookup func(string) (string, bool)) string {
 		}
 	}
 	return ""
+}
+
+// NoOwner is the cause of a refusal for want of an owner: the variables
+// [owner] from reads, none of whose templates is complete.
+func (c *Config) NoOwner() string {
+	var vars []string
+	for _, t := range c.Owner.From {
+		os.Expand(t, func(k string) string {
+			if !slices.Contains(vars, k) {
+				vars = append(vars, k)
+			}
+			return ""
+		})
+	}
+	switch len(vars) {
+	case 0:
+		return "no owner ([owner] from is empty)"
+	case 1:
+		return "no owner (" + vars[0] + " is unset)"
+	}
+	return "no owner (" + strings.Join(vars[:len(vars)-1], ", ") + " and " + vars[len(vars)-1] + " are unset)"
 }

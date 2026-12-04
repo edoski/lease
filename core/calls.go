@@ -3,7 +3,9 @@ package core
 import "slices"
 
 // open starts a `lease run` or `lease exec` call. A call that re-attaches
-// after a daemon restart is already open and answers at once (I13).
+// after a daemon restart is already open and answers at once (I13): a
+// light call whose open was answered runs its command, so it never waits
+// again; one whose open the restart cut goes through admission again.
 func (r *red) open(in Open) {
 	s := r.s
 	if c := s.Calls[in.Call.ID]; c != nil {
@@ -16,7 +18,7 @@ func (r *red) open(in Open) {
 			if c.Exec == "" && in.Call.Exec != "" {
 				l := s.Leases[in.Call.Exec]
 				if l == nil || isDeleting(l) {
-					r.refuse(in.Req, in.Call.Exec, Refused, "gone: %s", in.Call.Exec)
+					r.refuse(in.Req, in.Call.Exec, ClassGone, "%s", in.Call.Exec)
 					return
 				}
 				c.Exec = in.Call.Exec
@@ -28,30 +30,31 @@ func (r *red) open(in Open) {
 			// an exec re-attaching: its command may never have started, so it
 			// waits for its lease again; StartExec is idempotent by its mark
 			s.CallWaits[c.ID] = in.Req
-			r.use(l, Wait{Call: c.ID}, nil, c.Owner, c.ID)
+			r.use(l, ExecWait{c.ID}, nil, c.Owner, c.ID)
 			return
 		}
-		s.CallWaits[c.ID] = in.Req // admit answers, so quiet still holds
+		if _, light := c.Admission.(Light); light && in.Reattach {
+			r.reply(Reply{Req: in.Req, Ports: c.Ports})
+			return
+		}
+		s.CallWaits[c.ID] = in.Req // admit answers, so a grant still holds
 		return
 	}
 	r.heard(in.Call.Owner)
 	c := in.Call
-	c.Uses, c.Ports, c.Quiet = nil, nil, NoQuiet{}
+	c.Uses, c.Ports, c.Admission, c.Opened = nil, nil, Light{}, s.now
 	for range in.Ports {
-		p, ok := r.claim(Claim{Call: c.ID})
+		p, ok := r.claim(ClaimedByCall{c.ID})
 		if !ok {
 			for _, q := range c.Ports {
 				delete(s.Ports, q)
 			}
-			r.refuse(in.Req, "", Refused, "refused: no free port in the band")
+			r.refuse(in.Req, "", ClassRefused, "no free port in the band")
 			return
 		}
 		c.Ports = append(c.Ports, p)
 	}
-	if in.Quiet {
-		c.Quiet = QuietWaiting{}
-		s.QuietQ = append(s.QuietQ, c.ID)
-	}
+	r.queue(&c, in.Ask)
 	s.Calls[c.ID] = &c
 	s.CallWaits[c.ID] = in.Req
 	if c.Exec == "" {
@@ -62,11 +65,11 @@ func (r *red) open(in Open) {
 	if l == nil || isDeleting(l) {
 		r.calls = append(r.calls, JournalCall{Call: c.Clone()})
 		r.end(c.ID)
-		r.refuse(in.Req, c.Exec, Refused, "gone: %s", c.Exec)
+		r.refuse(in.Req, c.Exec, ClassGone, "%s", c.Exec)
 		return
 	}
 	r.holdByCall(l, c.ID)
-	r.use(l, Wait{Call: c.ID}, nil, c.Owner, c.ID)
+	r.use(l, ExecWait{c.ID}, nil, c.Owner, c.ID)
 }
 
 // end: the call's CLI exited. Its holds, ports and quiet go now (I12);
@@ -78,13 +81,6 @@ func (r *red) end(id CallID) {
 	if c == nil {
 		return
 	}
-	stop := StopCall{Call: id}
-	if l := s.Leases[c.Exec]; l != nil {
-		stop.Exec, stop.Key = l.ID, l.Key
-		r.emit(l, stop)
-	} else {
-		r.global = append(r.global, stop)
-	}
 	for _, l := range sortedLeases(s) {
 		r.unhold(l, HeldByCall{id})
 		if len(s.Waits[l.ID]) == 0 {
@@ -92,7 +88,7 @@ func (r *red) end(id CallID) {
 		}
 		ws := s.Waits[l.ID][:0]
 		for _, w := range s.Waits[l.ID] {
-			if w.Call != id {
+			if w != (ExecWait{id}) {
 				ws = append(ws, w)
 			}
 		}
@@ -101,93 +97,93 @@ func (r *red) end(id CallID) {
 	for _, p := range c.Ports {
 		delete(s.Ports, p)
 	}
-	if i := slices.Index(s.QuietQ, id); i >= 0 {
-		s.QuietQ = slices.Delete(s.QuietQ, i, i+1)
+	if i := slices.Index(s.Queue, id); i >= 0 {
+		s.Queue = slices.Delete(s.Queue, i, i+1)
 	}
 	delete(s.Calls, id)
 	delete(s.CallWaits, id)
 	// the record left until CallStopped claims nothing, so a restart only
 	// stops what carries its mark
-	r.calls = append(r.calls, JournalCall{Call: Call{ID: id, CLI: c.CLI, Owner: c.Owner, Exec: c.Exec, Quiet: NoQuiet{}}})
+	rec := Call{ID: id, CLI: c.CLI, Owner: c.Owner, Exec: c.Exec, Admission: Light{}}
+	s.ending[id] = rec
+	r.calls = append(r.calls, JournalCall{Call: rec})
+	r.stopCall(rec)
 	r.trig = true
 }
 
-// admit grants quiet to the queue's head once no shared work from outside its
-// tree is in flight, and lets waiting calls in once quiet allows them (§4.4).
-func (r *red) admit() {
-	s := r.s
-	if len(s.QuietQ) > 0 {
-		head := s.Calls[s.QuietQ[0]]
-		if _, waiting := head.Quiet.(QuietWaiting); waiting && !r.outsideWork(head) {
-			head.Quiet = QuietHeld{Since: s.now}
-			r.calls = append(r.calls, JournalCall{Call: head.Clone()})
-		}
+// stopCall stops what carries an ended call's mark, on its exec lease's
+// queue when it has one.
+func (r *red) stopCall(rec Call) {
+	stop := StopCall{Call: rec.ID}
+	if l := r.s.Leases[rec.Exec]; l != nil {
+		stop.Exec, stop.Key = l.ID, l.Key
+		r.emit(l, stop)
+		return
 	}
-	ids := make([]CallID, 0, len(s.CallWaits))
-	for id := range s.CallWaits {
+	r.global = append(r.global, stop)
+}
+
+func sortedEnding(s *State) []CallID {
+	ids := make([]CallID, 0, len(s.ending))
+	for id := range s.ending {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
-	for _, id := range ids {
-		c := s.Calls[id]
-		if c == nil || c.Exec != "" {
-			continue // an exec answers when its command starts
-		}
-		switch c.Quiet.(type) {
-		case QuietHeld:
-		case QuietWaiting:
-			continue
-		case NoQuiet:
-			if !r.admitted(c) {
-				continue
-			}
-		}
-		req := s.CallWaits[id]
-		delete(s.CallWaits, id)
-		r.reply(Reply{Req: req, Code: OK, Ports: c.Ports})
-	}
+	return ids
 }
 
-// admitted: no quiet request is queued, or c belongs to the head's tree.
-func (r *red) admitted(c *Call) bool {
-	if len(r.s.QuietQ) == 0 {
+// Running: the call was let in and its command may run.
+func Running(s *State, c *Call) bool {
+	switch c.Admission.(type) {
+	case QuietHeld:
 		return true
+	case Light:
+		_, waiting := s.CallWaits[c.ID]
+		return !waiting
+	case QuietWaiting:
 	}
-	if r.inTree(c, r.s.QuietQ[0]) { // guard:I15
-		return true
+	return false
+}
+
+// inRunningTree: some call c was started inside, at any depth, is running.
+func (r *red) inRunningTree(c *Call) bool {
+	for i, a := 0, r.s.Calls[c.Admitted]; a != nil && i <= len(r.s.Calls); i, a = i+1, r.s.Calls[a.Admitted] {
+		if Running(r.s, a) {
+			return true
+		}
 	}
 	return false
 }
 
 // inTree: c is root or was started, at any depth, inside root's TMPDIR.
-func (r *red) inTree(c *Call, root CallID) bool {
-	for i := 0; c != nil && i <= len(r.s.Calls); i++ {
+func (r *red) inTree(c *Call, root CallID) bool { return InTree(r.s, c, root) }
+
+// InTree: c is root or was started, at any depth, inside root's TMPDIR.
+func InTree(s *State, c *Call, root CallID) bool {
+	for i := 0; c != nil && i <= len(s.Calls); i++ {
 		if c.ID == root {
 			return true
 		}
 		if c.Admitted == "" {
 			return false
 		}
-		c = r.s.Calls[c.Admitted]
+		c = s.Calls[c.Admitted]
 	}
 	return false
 }
 
-// outsideWork: an admitted call without quiet, or a starting lease, from
-// outside head's tree.
+// outsideWork: a running call, or a starting lease, from outside head's
+// tree.
 func (r *red) outsideWork(head *Call) bool {
 	s := r.s
 	for _, id := range sortedCalls(s) {
 		c := s.Calls[id]
-		if _, plain := c.Quiet.(NoQuiet); !plain || r.inTree(c, head.ID) {
-			continue
-		}
-		if _, waiting := s.CallWaits[id]; !waiting {
+		if Running(s, c) && !r.inTree(c, head.ID) {
 			return true
 		}
 	}
 	for _, l := range sortedLeases(s) {
-		if _, starting := l.State.(Starting); starting && !r.leaseInTree(l, head.ID) {
+		if IsStarting(l.State) && !r.leaseInTree(l, head.ID) {
 			return true
 		}
 	}

@@ -16,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -45,7 +44,7 @@ type Darwin struct {
 	w    *watcher
 
 	mu     sync.Mutex
-	stamps []member       // persisted in <root>/stamps.json
+	stamps []stamp        // persisted in <root>/stamps.json
 	seq    uint64         // bumped at every stamp added and every table read
 	kids   map[int]*child // processes this daemon spawned, until reaped
 	exited map[core.ProcHandle]core.ExitInfo
@@ -73,7 +72,7 @@ func New(cfg Config) (*Darwin, error) {
 	if err := os.MkdirAll(string(cfg.Root), 0o700); err != nil {
 		return nil, err
 	}
-	d := &Darwin{cfg: cfg, skip: skipSet(cfg.Skip), tab: newTable(), kids: map[int]*child{}, exited: map[core.ProcHandle]core.ExitInfo{}}
+	d := &Darwin{cfg: cfg, skip: platform.SkipSet(cfg.Skip), tab: newTable(), kids: map[int]*child{}, exited: map[core.ProcHandle]core.ExitInfo{}}
 	w, err := newWatcher(d.Same)
 	if err != nil {
 		return nil, err
@@ -91,8 +90,8 @@ func (d *Darwin) Layout() core.Layout { return core.Layout{Root: d.cfg.Root, Soc
 // stops the daemon's group or session reaches it, with the step's mark in
 // TMPDIR from its first instruction (I2).
 func (d *Darwin) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.ProcHandle, error) {
-	if len(k) != 5 || step == "" || strings.Contains(step, "/") {
-		return core.ProcHandle{}, fmt.Errorf("spawn: bad step %s/%s", k, step)
+	if err := platform.CheckStep(k, step); err != nil {
+		return core.ProcHandle{}, err
 	}
 	if err := os.MkdirAll(string(core.TmpDir(d.cfg.Root, k, step)), 0o700); err != nil {
 		return core.ProcHandle{}, err
@@ -129,7 +128,7 @@ func (d *Darwin) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.Proc
 	d.kids[h.Pid] = c // before Spawn returns, so Watch finds it
 	go d.reap(pr, c)
 	d.seq++
-	stamps := append(slices.Clone(d.stamps), member{h: h, m: mark{key: k, step: step}, seq: d.seq})
+	stamps := append(slices.Clone(d.stamps), stamp{Member: platform.Member{H: h, Tag: platform.StepTag{Key: k, Step: step}}, seq: d.seq})
 	if err := writeStamps(d.stampsPath(), stamps); err != nil {
 		unix.Kill(h.Pid, unix.SIGKILL) // a spawn a restarted daemon could not adopt is no spawn
 		return core.ProcHandle{}, err
@@ -139,18 +138,7 @@ func (d *Darwin) Spawn(k core.Key, step string, s platform.SpawnSpec) (core.Proc
 }
 
 func (d *Darwin) reap(pr *os.Process, c *child) {
-	st, err := pr.Wait()
-	info := core.ExitInfo{Code: -1}
-	if err == nil {
-		if ws, ok := st.Sys().(syscall.WaitStatus); ok {
-			switch {
-			case ws.Exited():
-				info.Code = ws.ExitStatus()
-			case ws.Signaled():
-				info.Signal = signalName(ws.Signal())
-			}
-		}
-	}
+	info := platform.ExitOf(pr.Wait())
 	d.mu.Lock()
 	c.info = info
 	delete(d.kids, c.h.Pid)
@@ -162,42 +150,34 @@ func (d *Darwin) reap(pr *os.Process, c *child) {
 	close(c.done)
 }
 
-// Members is every live process of the lease, ordered by pid.
-func (d *Darwin) Members(k core.Key) ([]core.ProcHandle, error) {
-	ms, err := d.of(k, "")
-	if err != nil {
-		return nil, err
-	}
-	out := make([]core.ProcHandle, len(ms))
-	for i, m := range ms {
-		out[i] = m.h
-	}
-	return out, nil
+// Members is every live process of the lease and its step, ordered by pid.
+func (d *Darwin) Members(k core.Key) ([]platform.Member, error) {
+	return d.of(k, "")
 }
 
 // of is the lease's members, or one step's when step is set.
-func (d *Darwin) of(k core.Key, step string) ([]member, error) {
-	return d.where(func(m mark) bool { return m.call == "" && m.key == k && (step == "" || m.step == step) })
+func (d *Darwin) of(k core.Key, step string) ([]platform.Member, error) {
+	return d.where(func(t platform.Tag) bool { return platform.InLease(t, k, step) })
 }
 
-// where is every member whose mark matches, ordered by pid.
-func (d *Darwin) where(match func(mark) bool) ([]member, error) {
-	all, err := d.scan()
+// where is every member whose tag matches, ordered by pid.
+func (d *Darwin) where(match func(platform.Tag) bool) ([]platform.Member, error) {
+	_, all, err := d.scan()
 	if err != nil {
 		return nil, err
 	}
-	var out []member
+	var out []platform.Member
 	for _, m := range all {
-		if match(m.m) {
+		if match(m.Tag) {
 			out = append(out, m)
 		}
 	}
-	slices.SortFunc(out, func(a, b member) int { return a.h.Pid - b.h.Pid })
+	slices.SortFunc(out, func(a, b platform.Member) int { return a.H.Pid - b.H.Pid })
 	return out, nil
 }
 
 func (d *Darwin) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
-	all, err := d.scan()
+	_, all, err := d.scan()
 	if err != nil {
 		return nil, core.ProcHandle{}, false
 	}
@@ -205,38 +185,41 @@ func (d *Darwin) MemberOf(pid int) (core.Mark, core.ProcHandle, bool) {
 	if !ok {
 		return nil, core.ProcHandle{}, false
 	}
-	if m.m.call != "" {
-		return core.CallMark{ID: m.m.call}, m.h, true
-	}
-	id, ok := d.cfg.IDOf(m.m.key)
+	mark, ok := platform.MarkOf(m.Tag, d.cfg.IDOf)
 	if !ok {
 		return nil, core.ProcHandle{}, false
 	}
-	return core.LeaseMark{ID: id, Step: m.m.step}, m.h, true
+	return mark, m.H, true
 }
 
 // scan reads the process table once, resolves membership, and remembers
 // every member found until its process exits (§6).
-func (d *Darwin) scan() (map[int]member, error) {
+func (d *Darwin) scan() ([]platform.Proc, map[int]platform.Member, error) {
 	d.mu.Lock()
 	gen := d.seq
 	d.mu.Unlock()
 	procs, err := d.tab.read()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	calls := d.calls()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	found := resolve(d.cfg.Root, d.skip, procs, d.stamps, calls)
+	r := platform.NewResolver(d.cfg.Root, d.skip, platform.Table(procs), members(d.stamps), calls)
+	found := map[int]platform.Member{}
+	for _, p := range procs {
+		if m, ok := r.Of(p.H.Pid); ok {
+			found[p.H.Pid] = m
+		}
+	}
 	d.seq++
 	if stamps, changed := remember(d.stamps, found, procs, gen, d.seq); changed {
 		d.stamps = stamps
 		if err := writeStamps(d.stampsPath(), stamps); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return found, nil
+	return procs, found, nil
 }
 
 // calls lists the open calls by their folders, <root>/c/<call>/.
@@ -244,75 +227,30 @@ func (d *Darwin) calls() []core.CallID {
 	ents, _ := os.ReadDir(filepath.Join(string(d.cfg.Root), "c"))
 	var out []core.CallID
 	for _, e := range ents {
-		if _, ok := callHandle(core.CallID(e.Name())); ok && e.IsDir() {
+		if _, ok := core.CallID(e.Name()).Handle(); ok && e.IsDir() {
 			out = append(out, core.CallID(e.Name()))
 		}
 	}
 	return out
 }
 
-// Kill signals every member of the step ("" the whole lease) by verified
-// stamp, waits up to grace for them to exit, then KILLs until none is left.
-// While it waits it checks the known members every 5 ms, and rescans the
-// table when one exits or every 100 ms, so members born during the stop,
-// such as a launcher's late children, get the same treatment.
+// Kill stops every member of the step ("" the whole lease) by verified
+// stamp, as platform.Kill runs it.
 func (d *Darwin) Kill(k core.Key, step string, sig core.Signal, grace time.Duration) error {
-	_, err := d.kill(func() ([]member, error) { return d.of(k, step) }, fmt.Sprintf("%s/%s", k, step), sig, grace)
+	_, err := d.kill(fmt.Sprintf("%s/%s", k, step), func() ([]platform.Member, error) { return d.of(k, step) }).Run(sig, grace)
 	return err
 }
 
-// KillCall stops everything carrying the call's mark, as Kill stops a step's.
-func (d *Darwin) KillCall(c core.CallID, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
-	return d.kill(func() ([]member, error) { return d.where(func(m mark) bool { return m.call == c }) }, "call "+string(c), sig, grace)
+// KillCall stops what a call left (platform.CallTargets), as Kill a step's.
+func (d *Darwin) KillCall(c core.CallID, g platform.Groups, sig core.Signal, grace time.Duration) ([]platform.Member, error) {
+	return d.kill("call "+string(c), func() ([]platform.Member, error) {
+		procs, found, err := d.scan()
+		return platform.CallTargets(procs, found, c, g), err
+	}).Run(sig, grace)
 }
 
-// kill returns the members it found at its first scan.
-func (d *Darwin) kill(members func() ([]member, error), what string, sig core.Signal, grace time.Duration) ([]core.ProcHandle, error) {
-	s, ok := signals[sig]
-	if !ok {
-		return nil, fmt.Errorf("kill: unknown signal %q", sig)
-	}
-	var first []core.ProcHandle
-	deadline := time.Now().Add(grace)
-	sent := map[core.ProcHandle]bool{}
-	var killing, scanned time.Time
-	var ms []member
-	for {
-		now := time.Now()
-		gone := slices.ContainsFunc(ms, func(m member) bool { return !d.Same(m.h) })
-		if ms == nil || gone || now.Sub(scanned) >= 100*time.Millisecond || !killing.IsZero() {
-			var err error
-			if ms, err = members(); err != nil {
-				return first, err
-			}
-			if first == nil {
-				first = []core.ProcHandle{}
-				for _, m := range ms {
-					first = append(first, m.h)
-				}
-			}
-			if len(ms) == 0 {
-				return first, nil
-			}
-			scanned = now
-		}
-		if killing.IsZero() && !now.Before(deadline) {
-			killing = now
-		}
-		if !killing.IsZero() && now.Sub(killing) > 5*time.Second {
-			return first, fmt.Errorf("kill: %d members of %s still live 5s after KILL", len(ms), what)
-		}
-		for _, m := range ms {
-			switch {
-			case !killing.IsZero():
-				d.signal(m.h, unix.SIGKILL)
-			case !sent[m.h]:
-				d.signal(m.h, s)
-				sent[m.h] = true
-			}
-		}
-		time.Sleep(5 * time.Millisecond) // bounded by grace plus 5 s; no lifecycle timer
-	}
+func (d *Darwin) kill(what string, targets func() ([]platform.Member, error)) platform.Kill {
+	return platform.Kill{What: what, Targets: targets, Same: d.Same, Send: d.signal}
 }
 
 // signal sends sig to h only if h is still the same process (I3).
@@ -347,6 +285,9 @@ func (d *Darwin) Watch(h core.ProcHandle) <-chan core.ExitInfo {
 	d.w.watch(h, out)
 	return out
 }
+
+// Procs is the table one scan reads: this user's live processes.
+func (d *Darwin) Procs() ([]platform.Proc, error) { return d.tab.read() }
 
 // ListenerOf reads only the given processes' own sockets (P1: 0.12 ms p50
 // over 31 members), and answers only a process still the same.
@@ -388,20 +329,6 @@ func (d *Darwin) Load() core.LoadStamp {
 	return ls
 }
 
-var signals = map[core.Signal]syscall.Signal{
-	"TERM": unix.SIGTERM, "INT": unix.SIGINT, "KILL": unix.SIGKILL, "HUP": unix.SIGHUP,
-	"QUIT": unix.SIGQUIT, "USR1": unix.SIGUSR1, "USR2": unix.SIGUSR2,
-}
-
-func signalName(s syscall.Signal) core.Signal {
-	for n, v := range signals {
-		if v == s {
-			return n
-		}
-	}
-	return core.Signal(fmt.Sprint(int(s)))
-}
-
 // ---------- stamps on disk ----------
 
 func (d *Darwin) stampsPath() string { return filepath.Join(string(d.cfg.Root), "stamps.json") }
@@ -416,10 +343,16 @@ type stampRec struct {
 
 // writeStamps replaces the file by rename, without fsync: a machine crash
 // that loses it also ends every process it names.
-func writeStamps(path string, stamps []member) error {
+func writeStamps(path string, stamps []stamp) error {
 	recs := make([]stampRec, len(stamps))
 	for i, s := range stamps {
-		recs[i] = stampRec{Pid: s.h.Pid, Start: s.h.StartUs, Key: s.m.key, Step: s.m.step, Call: s.m.call}
+		recs[i] = stampRec{Pid: s.H.Pid, Start: s.H.StartUs}
+		switch t := s.Tag.(type) {
+		case platform.StepTag:
+			recs[i].Key, recs[i].Step = t.Key, t.Step
+		case platform.CallTag:
+			recs[i].Call = t.Call
+		}
 	}
 	b, err := json.Marshal(recs)
 	if err != nil {
@@ -432,7 +365,7 @@ func writeStamps(path string, stamps []member) error {
 	return os.Rename(tmp, path)
 }
 
-func readStamps(path string) ([]member, error) {
+func readStamps(path string) ([]stamp, error) {
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -444,9 +377,13 @@ func readStamps(path string) ([]member, error) {
 	if err := json.Unmarshal(b, &recs); err != nil {
 		return nil, nil // a torn file names nothing; TMPDIR and the closure still hold
 	}
-	out := make([]member, len(recs))
+	out := make([]stamp, len(recs))
 	for i, r := range recs {
-		out[i] = member{h: core.ProcHandle{Pid: r.Pid, StartUs: r.Start}, m: mark{key: r.Key, step: r.Step, call: r.Call}}
+		var t platform.Tag = platform.StepTag{Key: r.Key, Step: r.Step}
+		if r.Call != "" {
+			t = platform.CallTag{Call: r.Call}
+		}
+		out[i] = stamp{Member: platform.Member{H: core.ProcHandle{Pid: r.Pid, StartUs: r.Start}, Tag: t}}
 	}
 	return out, nil
 }

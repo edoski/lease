@@ -8,11 +8,9 @@ package drivertest
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -26,6 +24,7 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/kinds/container"
 	"github.com/edoski/lease/world"
 )
@@ -69,17 +68,6 @@ func Run(t *testing.T, h Harness) {
 
 type suite struct{ h Harness }
 
-// NewKey is a fresh 5-character base32 key.
-func NewKey() core.Key {
-	const abc = "abcdefghijklmnopqrstuvwxyz234567"
-	b := make([]byte, 5)
-	rand.Read(b)
-	for i := range b {
-		b[i] = abc[int(b[i])%32]
-	}
-	return core.Key(b)
-}
-
 // Lease is one container lease the suite made: its key, mark, folders,
 // ports and lowered spec, expanded as the core would.
 type Lease struct {
@@ -90,15 +78,33 @@ type Lease struct {
 	Spec  []byte // expanded
 }
 
-// FreePort is a loopback port nothing listens on now.
+// FreePort is a loopback port nothing listens on now, and one no earlier
+// call of this test binary returned: the kernel may hand a just-closed
+// port out again, and EightAtOnce publishes eight at once (Linux CI at
+// dbdbb4a: "Bind for 127.0.0.1:36257 failed: port is already allocated").
 func FreePort(t *testing.T) uint16 {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	handed.Lock()
+	defer handed.Unlock()
+	for range 100 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := uint16(l.Addr().(*net.TCPAddr).Port)
+		l.Close()
+		if !handed.ports[p] {
+			handed.ports[p] = true
+			return p
+		}
 	}
-	defer l.Close()
-	return uint16(l.Addr().(*net.TCPAddr).Port)
+	t.Fatal("no loopback port this binary has not handed out")
+	return 0
 }
+
+var handed = struct {
+	sync.Mutex
+	ports map[uint16]bool
+}{ports: map[uint16]bool{}}
 
 // Params is a web server on port 8080 serving its data folder.
 func (s *suite) params(cpus int, mem string, extra string) map[string]any {
@@ -120,7 +126,7 @@ func (s *suite) params(cpus int, mem string, extra string) map[string]any {
 // holding index.html, and expands its spec as the core would.
 func Lower(t *testing.T, k container.Kind, params map[string]any) *Lease {
 	t.Helper()
-	key := NewKey()
+	key := core.NewKey(rand.IntN, nil)
 	l := &Lease{Key: key, Mark: core.LeaseMark{ID: core.LeaseID("t-" + string(key)), Step: container.Step}, Ports: map[string]uint16{}}
 	l.Data = t.TempDir()
 	if err := os.WriteFile(filepath.Join(l.Data, "index.html"), []byte(string(l.Mark.ID)+"\n"), 0o644); err != nil {
@@ -133,15 +139,11 @@ func Lower(t *testing.T, k container.Kind, params map[string]any) *Lease {
 // Respec lowers params again for the same lease, keeping its ports and data.
 func (l *Lease) Respec(t *testing.T, k container.Kind, params map[string]any) {
 	t.Helper()
-	raw, err := json.Marshal(params)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	low, err := k.Lower(ctx, raw, "")
-	if err != nil {
-		t.Fatalf("lower: %v", err)
+	low, rf := k.Lower(ctx, params, kind.Machine{})
+	if rf != nil {
+		t.Fatalf("lower: %v", rf)
 	}
 	for _, st := range low.Plan.Steps {
 		switch st := st.(type) {
@@ -172,9 +174,9 @@ func (s *suite) start(t *testing.T, l *Lease) core.ObjectUp {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	up, err := s.h.Kind.Start(ctx, l.Key, l.Mark, l.Spec)
-	if err != nil {
-		t.Fatalf("start %s: %v", l.Mark.ID, err)
+	up, f := s.h.Kind.StartObject(ctx, l.Key, l.Mark, l.Spec)
+	if f != nil {
+		t.Fatalf("start %s: %v", l.Mark.ID, f)
 	}
 	return up
 }
@@ -182,7 +184,7 @@ func (s *suite) start(t *testing.T, l *Lease) core.ObjectUp {
 func (s *suite) destroy(t *testing.T, l *Lease) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := s.h.Kind.Destroy(ctx, l.Key, l.Mark); err != nil {
+	if err := s.h.Kind.DestroyObject(ctx, l.Key, l.Mark); err != nil {
 		t.Errorf("destroy %s: %v", l.Mark.ID, err)
 	}
 }
@@ -248,7 +250,7 @@ func (s *suite) createIdempotent(t *testing.T) {
 		t.Fatalf("%d objects carry the mark after two creates", n)
 	}
 
-	if err := s.h.Kind.Stop(context.Background(), l.Key, l.Mark); err != nil {
+	if err := s.h.Kind.StopObject(context.Background(), l.Key, l.Mark); err != nil {
 		t.Fatal(err)
 	}
 	s.start(t, l) // a stopped object of the same spec starts again, rootfs kept
@@ -329,7 +331,7 @@ func (s *suite) destroySparesLookAlike(t *testing.T) {
 		t.Fatalf("tag: %v %s", err, out)
 	}
 	t.Cleanup(func() { s.h.Raw("image", "rm", tag) })
-	if err := s.h.Kind.Destroy(context.Background(), l.Key, l.Mark); err != nil {
+	if err := s.h.Kind.DestroyObject(context.Background(), l.Key, l.Mark); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.h.Raw("image", "inspect", tag); err != nil {
@@ -340,13 +342,13 @@ func (s *suite) destroySparesLookAlike(t *testing.T) {
 		l := s.lower(t, 0, "")
 		name := s.lookAlike(t, l.Key, labels...)
 		ctx := context.Background()
-		if _, err := s.h.Kind.Start(ctx, l.Key, l.Mark, l.Spec); err == nil {
+		if _, f := s.h.Kind.StartObject(ctx, l.Key, l.Mark, l.Spec); f == nil {
 			t.Fatalf("labels %v: a create over a look-alike succeeded", labels)
 		}
-		if err := s.h.Kind.Stop(ctx, l.Key, l.Mark); err != nil {
+		if err := s.h.Kind.StopObject(ctx, l.Key, l.Mark); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.h.Kind.Destroy(ctx, l.Key, l.Mark); err != nil {
+		if err := s.h.Kind.DestroyObject(ctx, l.Key, l.Mark); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.h.Kind.DestroyLease(ctx, l.Key, l.Mark.ID); err != nil {
@@ -368,10 +370,10 @@ func (s *suite) listAndLeftovers(t *testing.T) {
 	a, b := s.lower(t, 0, ""), s.lower(t, 0, "")
 	s.start(t, a)
 	s.start(t, b)
-	if err := s.h.Kind.Stop(context.Background(), b.Key, b.Mark); err != nil {
+	if err := s.h.Kind.StopObject(context.Background(), b.Key, b.Mark); err != nil {
 		t.Fatal(err)
 	}
-	stray := NewKey()
+	stray := core.NewKey(rand.IntN, nil)
 	s.lookAlike(t, stray)
 
 	seen := map[core.LeaseMark]bool{}
@@ -442,7 +444,7 @@ func (s *suite) stopKeepsData(t *testing.T) {
 	l := s.lower(t, 0, "")
 	up := s.start(t, l)
 	s.exec(t, l, "echo kept > /data/kept.txt")
-	if err := s.h.Kind.Stop(context.Background(), l.Key, l.Mark); err != nil {
+	if err := s.h.Kind.StopObject(context.Background(), l.Key, l.Mark); err != nil {
 		t.Fatal(err)
 	}
 	if o, ok := s.observe(t, l); !ok || o.Running {
@@ -498,10 +500,9 @@ func (s *suite) exitFailsFast(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	t0 := time.Now()
-	_, err := s.h.Kind.Start(ctx, l.Key, l.Mark, l.Spec)
-	var e *container.Error
-	if !errors.As(err, &e) || e.Cause.Kind != "exit" || !slices.Contains(e.Tail, "boom-42") {
-		t.Fatalf("start of an exiting container: %v %+v", err, e)
+	_, e := s.h.Kind.StartObject(ctx, l.Key, l.Mark, l.Spec)
+	if e == nil || e.Cause.Kind != "exit" || !slices.Contains(e.Tail, "boom-42") {
+		t.Fatalf("start of an exiting container: %+v", e)
 	}
 	if took := time.Since(t0); took > 15*time.Second {
 		t.Fatalf("an exiting container failed its start after %s", took)
@@ -534,7 +535,7 @@ func (s *suite) eightAtOnce(t *testing.T) {
 
 	ups := make([]core.ObjectUp, n)
 	took := make([]time.Duration, n)
-	errs := make([]error, n)
+	errs := make([]*kind.Failed, n)
 	var wg sync.WaitGroup
 	t0 := time.Now()
 	for i, l := range leases {
@@ -542,7 +543,7 @@ func (s *suite) eightAtOnce(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
 			s0 := time.Now()
-			ups[i], errs[i] = s.h.Kind.Start(ctx, l.Key, l.Mark, l.Spec)
+			ups[i], errs[i] = s.h.Kind.StartObject(ctx, l.Key, l.Mark, l.Spec)
 			took[i] = time.Since(s0)
 		})
 	}

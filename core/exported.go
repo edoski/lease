@@ -9,11 +9,45 @@ import (
 // exports expanded against the state.
 func Exports(s *State, l *Lease) ([]EnvVar, error) { return expandExports(s, l) }
 
+// Stuck is the refusal of a lease that a failed stop left Degraded, or a
+// failed delete left stuck in Deleting; nil for any other lease.
+func Stuck(l *Lease) *Refusal {
+	switch st := l.State.(type) {
+	case Degraded:
+		if st.Cause.Kind == KindStopFailed {
+			return stepRefusal(l.ID, st.Step, st.Cause)
+		}
+	case Deleting:
+		if st.Stuck != nil {
+			return stepRefusal(l.ID, l.Plan.Steps[st.Next].StepName(), *st.Stuck)
+		}
+	case Removing:
+		if st.Stuck != nil {
+			return stepRefusal(l.ID, "folder", *st.Stuck)
+		}
+	default:
+	}
+	return nil
+}
+
 // StateName is a lease state's name as `lease ls` prints it.
 func StateName(st LeaseState) string { return kindOf(st) }
 
-// ParseProbe reads a client's readiness hook: tcp:<port>, http:<port>/<path>
-// or cmd:<argv>, where <port> is a port's name or number (§5.4).
+// IsStarting: a start is in flight, a step's, a need's lowering or the
+// listener check.
+func IsStarting(st LeaseState) bool { return kindOf(st) == "starting" }
+
+// IsShedding: a shed's stop, or what was in flight as it began, runs.
+func IsShedding(st LeaseState) bool { return kindOf(st) == "shedding" }
+
+// IsDeleting: committed to delete (I5); no use can stop it now.
+func IsDeleting(st LeaseState) bool { return kindOf(st) == "deleting" }
+
+// ParseProbe reads a readiness hook, the one parser of the word for a
+// recipe's step, a client's spawn and a container: tcp:<port>,
+// http:<port>/<path> or cmd:<argv>, where <port> is a port's name, or for
+// a client a number (§5.2, §5.4). Whether the port exists is the caller's
+// to check.
 func ParseProbe(s string) (Probe, error) {
 	if s == "" {
 		return ProbeNone{}, nil
@@ -21,47 +55,25 @@ func ParseProbe(s string) (Probe, error) {
 	kind, rest, _ := strings.Cut(s, ":")
 	switch kind {
 	case "tcp":
-		if rest != "" {
-			return ProbeTCP{Port: rest}, nil
+		if rest == "" {
+			return nil, fmt.Errorf("ready %q names no port", s)
 		}
+		return ProbeTCP{Port: rest}, nil
 	case "http":
 		port, path, _ := strings.Cut(rest, "/")
-		if port != "" {
-			return ProbeHTTP{Port: port, Path: "/" + path}, nil
+		if port == "" {
+			return nil, fmt.Errorf("ready %q names no port", s)
 		}
+		return ProbeHTTP{Port: port, Path: "/" + path}, nil
 	case "cmd":
-		var argv []Word
-		for _, w := range strings.Fields(rest) {
-			argv = append(argv, Word(w))
+		argv := Texts(strings.Fields(rest)...)
+		if len(argv) == 0 {
+			return nil, fmt.Errorf("ready %q has no command", s)
 		}
-		if len(argv) > 0 {
-			return ProbeCmd{Argv: argv}, nil
-		}
+		return ProbeCmd{Argv: argv}, nil
 	}
 	return nil, fmt.Errorf("ready %q is not tcp:<port>, http:<port>/<path> or cmd:<argv>", s)
 }
-
-// EnvOf is the expanded environment of a lease's step or added proc, by
-// name: what its stop hook runs with. False when the lease has no such step.
-func EnvOf(s *State, l *Lease, name string) ([]EnvVar, bool) {
-	for _, st := range l.Plan.Steps {
-		if st.StepName() == name {
-			x, err := expandStep(s, l, st)
-			if err != nil {
-				return stepEnv(s, l, st), true
-			}
-			return stepEnv(s, l, x), true
-		}
-	}
-	if a, ok := l.Added[name]; ok {
-		return stepEnv(s, l, a.Step), true
-	}
-	return nil, false
-}
-
-// ExpandStep is a step with its runtime templates expanded, as its start
-// gets it: what its stop hook runs.
-func ExpandStep(s *State, l *Lease, st Step) (Step, error) { return expandStep(s, l, st) }
 
 // Candidates are the next n band ports a claim could take: neither claimed
 // nor known busy. The daemon probes them and reports the busy ones (Busy).

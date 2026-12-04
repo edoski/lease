@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/wire"
 )
 
 func TestParseSplitsFlagsTargetParamsAndArgs(t *testing.T) {
@@ -38,5 +41,19 @@ func TestGitHeadReadsAWorktreesRef(t *testing.T) {
 	os.WriteFile(filepath.Join(wt, "HEAD"), []byte("def456\n"), 0o600)
 	if h := gitHead(co); h != "def456" {
 		t.Errorf("detached gitHead = %q", h)
+	}
+}
+
+// READY= and LOAD= read as they did when the reply carried their text.
+func TestReadyAndLoadText(t *testing.T) {
+	l := &core.LoadStamp{Load1Milli: 9849, Cores: 12}
+	if got := readyText(wire.Reply{Reused: true}); got != "reused" {
+		t.Errorf("reused: %q", got)
+	}
+	if got := readyText(wire.Reply{ReadySeconds: 1.24}); got != "started 1.2s" {
+		t.Errorf("started: %q", got)
+	}
+	if loadText(l) != "9.8/12" || loadAvg(l) != "9.8" || loadText(nil) != "" || loadAvg(nil) != "" {
+		t.Errorf("load %q %q", loadText(l), loadAvg(l))
 	}
 }

@@ -99,7 +99,7 @@ func cwds() map[int]string {
 }
 
 // foreignContainers lists Docker containers without lease's mark.
-func foreignContainers() []finding {
+func foreignContainers(leases map[core.LeaseID]bool) []finding {
 	if _, err := lookExe("docker"); err != nil {
 		return []finding{ok("docker containers: no engine")}
 	}
@@ -119,7 +119,7 @@ func foreignContainers() []finding {
 		}
 		objs = append(objs, o)
 	}
-	return unmarked("docker", "docker rm -f", objs)
+	return unmarked("docker", "docker rm -f", objs, leases)
 }
 
 // launchdStrays: no launchd on Linux.

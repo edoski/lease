@@ -2,7 +2,8 @@
 
 // Command l5check runs unit L5's check (docs/design.md §14, docs/postgres.md)
 // on this machine's packaged PostgreSQL, through the real reducer, executor,
-// platform and pg kind. It touches only clusters it starts, under -root.
+// platform, pg kind and the daemon's machine. It touches only clusters it
+// starts, under -root.
 //
 //  1. The riskiest assumption: two leases started at once beside a stray
 //     cluster, all three SIGKILLed, one deleted: ipcs shows exactly that
@@ -30,7 +31,6 @@
 package main
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -45,6 +45,8 @@ import (
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/internal/check"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/kinds/pg"
 )
 
@@ -81,25 +83,25 @@ func main() {
 		fmt.Fprintln(os.Stderr, "l5check: needs PostgreSQL 17 with pgvector from the machine's packages")
 		os.Exit(2)
 	}
-	h, err := newHarness(core.AbsPath(*root), newPlatform)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "l5check:", err)
-		os.Exit(2)
-	}
-	co := filepath.Join(*root, "checkout")
-	os.MkdirAll(co, 0o700)
 	config := map[string]pg.Toolchain{} // machine config's [pg.bin]: 17 and 18, as `lease setup` writes them
 	for _, m := range []string{"17", "18"} {
 		if tc, ok := tcs[m]; ok {
 			config[m] = tc
 		}
 	}
-	m := pg.Machine{
-		Root: core.AbsPath(*root), SocketLimit: h.p.Layout().SocketLimit, PATH: os.Getenv("PATH"),
-		Checkout: core.AbsPath(co), Toolchains: config,
-		Look:   func(n string) (core.AbsPath, error) { p, err := exec.LookPath(n); return core.AbsPath(p), err },
-		Inputs: func([]string) (core.Hash, error) { return "", nil },
+	h, err := newHarness(core.AbsPath(*root), config, newPlatform)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "l5check:", err)
+		os.Exit(2)
 	}
+	co := filepath.Join(*root, "checkout")
+	os.MkdirAll(co, 0o700)
+	m := requester{Machine: kind.Machine{
+		Root: core.AbsPath(*root), SocketLimit: h.p.Layout().SocketLimit, PATH: os.Getenv("PATH"),
+		Checkout: core.AbsPath(co),
+		Look:     func(n string) (core.AbsPath, error) { p, err := exec.LookPath(n); return core.AbsPath(p), err },
+		Inputs:   func([]string) (core.Hash, error) { return "", nil },
+	}, Toolchains: config}
 	c := &checks{h: h, m: m, tcs: tcs, root: *root, base: snapshot()}
 	defer c.cleanup()
 	run := func(name string, f func(string)) {
@@ -126,7 +128,7 @@ func main() {
 
 type checks struct {
 	h     *harness
-	m     pg.Machine
+	m     requester
 	tcs   map[string]pg.Toolchain
 	root  string
 	base  map[ipcID]bool
@@ -144,8 +146,8 @@ func (c *checks) unique(what string) string {
 
 func (c *checks) get(name string, params map[string]any) (core.Reply, error) {
 	r, err := c.h.get(name, params, c.m)
-	if err == nil && r.Code != core.OK {
-		err = errors.New(r.Line)
+	if err == nil && r.Refusal != nil {
+		err = r.Refusal
 	}
 	if r.Lease != "" {
 		c.made = append(c.made, r.Lease)
@@ -271,8 +273,8 @@ func (c *checks) riskiest(name string) {
 		if r.Lease != "" {
 			c.made = append(c.made, r.Lease)
 		}
-		if errs[i] != nil || r.Code != core.OK {
-			fail(name, "lease %d: %v %s", i, errs[i], r.Line)
+		if errs[i] != nil || r.Refusal != nil {
+			fail(name, "lease %d: %v %v", i, errs[i], r.Refusal)
 			return
 		}
 	}
@@ -418,26 +420,24 @@ func (c *checks) vector(name string) {
 		fail(name, "psql: %v %q", err, out)
 		return
 	}
-	g := c.h.got[r.Lease]
+	g := c.h.got(r.Lease)
 	pass(name, "%s ready in %s (template %s, clone %s by %s); vector %s answers, max_connections 100", r.Lease,
 		c.h.readyAt[r.Lease].Round(time.Millisecond), map[bool]string{true: "built", false: "stored"}[g.Built], g.Clone.Round(time.Millisecond), g.Mode, got[0])
 }
 
 func (c *checks) unsatisfiable(name string) {
-	_, err := pg.Lower(map[string]any{"major": "16"}, c.m)
-	var u *pg.Unsatisfiable
-	if !errors.As(err, &u) {
-		fail(name, "major=16 with [pg.bin] 17 and 18: %v", err)
+	_, u := lower(map[string]any{"major": "16"}, c.m)
+	if u == nil || u.Class != core.ClassUnsatisfiable {
+		fail(name, "major=16 with [pg.bin] 17 and 18: %v", u)
 		return
 	}
 	fmt.Printf("  lease: %s\n", u.Error())
 	all := c.m
 	all.Toolchains = c.tcs
 	if _, ok := c.tcs["16"]; ok {
-		_, err = pg.Lower(map[string]any{"major": "16", "extensions": "vector"}, all)
-		var u2 *pg.Unsatisfiable
-		if !errors.As(err, &u2) {
-			fail(name, "major=16 extensions=vector with 16 configured: %v", err)
+		_, u2 := lower(map[string]any{"major": "16", "extensions": "vector"}, all)
+		if u2 == nil || u2.Class != core.ClassUnsatisfiable {
+			fail(name, "major=16 extensions=vector with 16 configured: %v", u2)
 			return
 		}
 		fmt.Printf("  lease: %s\n", u2.Error())
@@ -509,7 +509,7 @@ func (c *checks) oneBuild(name string) {
 			fail(name, "w%d: %v", i, errs[i])
 			return
 		}
-		g := c.h.got[r.Lease]
+		g := c.h.got(r.Lease)
 		if g.Built {
 			built++
 		}
@@ -614,7 +614,7 @@ func (c *checks) clones(name, sizes string) {
 				fail(name, "%d rows: %v", rows, err)
 				return
 			}
-			g := c.h.got[r.Lease]
+			g := c.h.got(r.Lease)
 			if i == 0 {
 				size = du(filepath.Join(string(c.h.store.Dir), string(templateOf(c.h.lease(r.Lease)).Key), "cluster"))
 				build = c.h.readyAt[r.Lease]
@@ -646,10 +646,10 @@ func spread(ds []time.Duration) string {
 	if len(ds) == 0 {
 		return "-"
 	}
-	s := slices.Clone(ds)
-	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
-	ms := func(d time.Duration) string { return strconv.FormatFloat(float64(d.Microseconds())/1000, 'f', 1, 64) }
-	return fmt.Sprintf("%s ms (%s-%s)", ms(s[len(s)/2]), ms(s[0]), ms(s[len(s)-1]))
+	ms := func(q float64) string {
+		return strconv.FormatFloat(float64(check.Quantile(ds, q).Microseconds())/1000, 'f', 1, 64)
+	}
+	return fmt.Sprintf("%s ms (%s-%s)", ms(.5), ms(0), ms(1))
 }
 
 // du is the bytes the folder's files hold.

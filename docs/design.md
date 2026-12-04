@@ -10,7 +10,7 @@ The one idea: **`lease` grants, it does not wrap.** A lease is a folder, some po
 
 **eve has two officially supported paths; gtm has one.** On agent machines eve's dev sandbox takes every resource from `lease`. Production, the cloud fixer and lease-less laptops run eve's own mechanism, which moves as is behind one seam in eve and stays documented and tested, with the parity and fixer gates on every change to it (§5.4, §9). Neither production nor the fixer runs `lease`. gtm's sandbox is agent-only, so its own mechanism is deleted and gtm is a pure client. Agents use eight verbs (§4); the sandboxes use the client API (§5.4).
 
-The lifecycle is on demand, with no lifecycle timer. Nothing runs before something asks. Everything stops when no owner or holder needs it: leased processes, containers, the Mac's container services and builder, Postgres clusters, and the daemon itself. Every stop is triggered by an event. The only clocks bound one operation: a step's `ready_within`, a hook's `stop_within`, a command's `--max`. One OS floor sits beside them: on the Mac the daemon lives at least 1 s after its launch, because launchd delays the relaunch of a job that exits sooner (P5).
+The lifecycle is on demand, with no lifecycle timer. Nothing runs before something asks. Everything stops when no owner or holder needs it: leased processes, containers, the Mac's container services and builder, Postgres clusters, and the daemon itself. Every stop is triggered by an event. The only clocks bound one operation: a step's `ready_within`, a hook's `stop_within`, a command's `--max`, a light call's wait on quiet work (`LightWaitMax`, 30 s) and a quiet call's hold (`QuietHoldMax`, 30 min) (§4.4). One OS floor sits beside them: on the Mac the daemon lives at least 1 s after its launch, because launchd delays the relaunch of a job that exits sooner (P5). One sampler runs while any call is open, and only then: no OS event says what a call used, so it reads the machine's CPU and each running call's once a second and records them (§4.4). Nothing admits by its readings.
 
 The example recipes are real files in `recipes/`. Each parses with Python's `tomllib` (measured).
 
@@ -25,7 +25,7 @@ The example recipes are real files in `recipes/`. Each parses with Python's `tom
 | One shared Docker VM on the Mac (Colima), stopped after a grace | Apple `container` on the Mac, one small VM per container; native Docker on Linux | 18 MiB idle against 1,145 MiB, memory and disk back at removal, 0.28 s start (measured) |
 | Postgres from Docker images where no native toolchain fits | Packaged Postgres with pgvector only; one cluster per lease from a content-keyed template cluster | Edo's ruling; eve's tests drop and create fixed-name databases and roles |
 | An inherited `LEASE_MARK` variable | A `TMPDIR` path under the lease's folder, plus a closure over parents and process groups | `LEASE_MARK` reached 0 of 35 eve processes; `TMPDIR` plus closure 46 of 46 (E1) |
-| Start, heavy and quiet slots, memory-demand stops, default caps | One opt-in quiet grant and a load stamp; no memory logic | No measured benefit from queues; Edo's rule on memory |
+| Start, heavy and quiet slots, memory-demand stops, default caps | One opt-in quiet grant; each run's CPU use recorded by command; a load stamp; no memory logic | No measured benefit from start slots; Edo's rule on memory. A CPU-fit queue for heavy work was built and removed on 3 Dec: CPU is shared without loss, so a busy CPU is never a reason to wait (Edo, 3 Dec). Its sampler and record stay for the learning to come |
 | A Node daemon, a Swift helper, always running | One static Go binary, socket-activated, exiting when it supervises nothing | Edo's decision (Go); zero processes when nothing is leased |
 | Delete runs the repo's teardown | Delete never runs repo code; a recipe's bounded graceful stop runs before every shed and restart | eve's resume marker needs its own `stop` (E5) |
 | An owner's `ended` deletes at once | Shed first; delete only on a second fresh `ended` in a later batch; a T3 thread ends when settled | One wrong answer from a plug-in must not wipe data |
@@ -94,7 +94,7 @@ The example recipes are real files in `recipes/`. Each parses with Python's `tom
 | `lease` | One static Go binary: CLI, daemon, installer (`lease setup`), spawn shim | Socket-activated: launchd `Sockets` with `ThrottleInterval` 1 on the Mac; `lease.socket` (`TriggerLimitIntervalSec=0`) and `lease.service` (`StartLimitIntervalSec=0`) with linger on Linux (P5) |
 | Core | A pure reducer over leases, owners, holds, calls and steps, with no I/O | Inside the daemon |
 | Kinds and drivers | `pg`, `container`; the container driver is chosen by platform | Compiled in. The `core` package imports none |
-| Platform | Ten OS operations, one backend per platform, plus a fake | Inside the daemon |
+| Platform | Fifteen OS operations, one backend per platform, plus a fake | Inside the daemon |
 | Owner sources | "What phase is this owner in?" `lease-t3` for T3 | Children of the daemon, stdio JSON-RPC |
 | Recipes and clients | `lease.toml` for a repo's static stack; `lease-client/1` for its dynamic needs | Read at `get`, frozen; called by members of a lease |
 
@@ -171,13 +171,16 @@ type Lease struct {
 type Added struct{ Step Step; Run StepRun } // a Proc, Port or Need, journaled like a step
 
 type LeaseState interface{ leaseState() }
-type Starting struct{ Next int }                 // Runs[:Next] are up
+type Starting struct{ Next int }                 // Runs[:Next] are up; step Next starts
+type Checking struct{}                           // every step is up; the URL check (I8) runs
 type Ready    struct{ At Instant; Load LoadStamp }
 type Degraded struct{ Step string; Cause Cause } // a step or added proc died, a probe or a URL check failed
 type Failed   struct{ Step string; Cause Cause; Tail []string }
 type Shedding struct{ Next int; Resume bool }    // Resume: a user arrived; finish step Next, then start
+type SheddingAdded struct{ Resume bool }         // the added procs stop, before any step
 type Shed     struct{ EndedSeen uint64 }         // 0, or the batch whose Ended read was journaled
 type Deleting struct{ Next int }                 // committed: no use can stop it now
+type Removing struct{}                           // committed, every step deleted: the folder goes
 
 type Cause struct{ Kind, Line string } // "exit", "probe", "oom", "job", "foreign", "toolchain", "not-ready", "checkout-gone"
 
@@ -205,6 +208,7 @@ type Proc struct {
 	ReadyWithin Seconds  // start to ready, else Failed{not-ready}; default 600, at most 3600 (I16)
 	Stop        Hook     // the graceful-stop hook; empty: StopSignal, grace, then KILL
 	StopSignal  Signal   // TERM by default; INT for Postgres
+	StopGrace   Seconds  // StopSignal's wait before KILL; 0 is 10 s; pg's postmaster carries 60
 }
 type Job struct {
 	Name        string
@@ -238,12 +242,13 @@ type JobDone     struct{ InputsHash Hash; Out map[string]string }
 type ObjectUp    struct{ H DriverHandle; Running bool }
 type NeedHeld    struct{ ID LeaseID }
 type Cloned      struct{ Key Hash; Mode CloneMode }       // "cow" or "copy"
+type Lost        struct{}                                 // may run, no handle names it: a start a crash cut
 
 type ProcHandle   struct{ Pid int; StartUs int64; Unit string } // Unit: a scope with systemd, else ""
 type DriverHandle struct{ Driver string; Version int; Ref []byte }
 type SysVID       struct{ Kind byte; Key int64; ID int64 }       // 'm' segment or 's' semaphore set
 
-// ---------- calls, quiet, the whole state ----------
+// ---------- calls, admission, the whole state ----------
 
 type Call struct {
 	ID       CallID
@@ -253,7 +258,8 @@ type Call struct {
 	Exec     LeaseID    // exec only: the lease whose unit runs the command, as step "exec-<call>"
 	Uses     []LeaseID  // each held by HeldByCall{ID}
 	Ports    []uint16
-	Quiet    QuietState // NoQuiet | QuietWaiting{Ticket} | QuietHeld{Since}
+	Admission Admission // Light{Lapsed *QuietHeld} | QuietWaiting{Urgent; Head} | QuietHeld{Since; Urgent; Disturbed}
+	Opened    Instant   // a light call waits on quiet at most LightWaitMax from here (I17)
 }
 
 type State struct {
@@ -262,7 +268,7 @@ type State struct {
 	Answers   map[OwnerURI]Answer
 	Ports     map[uint16]Claim      // lease or call
 	Templates map[Hash]TplState     // Building{By LeaseID} | Stored{Family; At}
-	QuietQ    []CallID              // FIFO; the head holds quiet once admitted
+	Queue     []CallID              // quiet calls waiting, urgent first, then by Opened; rebuilt at a restart
 	Batch     uint64                // the last owner batch sent (§5.3)
 }
 ```
@@ -298,20 +304,24 @@ func want(s *State, l *Lease) Grade {
 | From | Input | To | Effects |
 |---|---|---|---|
 | (none) | `get` with a new (owner, name) | `Starting{0}` | journal the lease, write `plan.json`, make step 0 |
-| `Starting{i}` | step i up | `Starting{i+1}` or `Ready` | at the end: URL check (I8), print exports |
+| `Starting{i}` | step i up | `Starting{i+1}`, after the last step `Checking` | at `Checking`: URL check (I8) |
+| `Checking` | every port answers from the lease | `Ready` | print exports |
 | `Starting{i}` | step i failed, or not ready within its `ReadyWithin` | `Failed` | stop started steps in reverse (hooks first), keep logs |
 | `Ready` | a step's or added proc's exit (not one a client's pending release stopped), a failed re-probe or URL check | `Degraded` | none; the next use converges |
-| `Degraded`, `Failed`, `Shed` | use by owner or holder | `Starting{first not up}` | resume, same folder and claims. A launcher (`Leaves`) that converges reruns over what it left running; only if the rerun fails are its leftovers stopped, hook first, and it runs once more. A launcher with `Converges` false has its `stop` hook run first, then reruns (eve: 8.4 s, data kept, P3). A proc step's leftovers are stopped, hook first, before it restarts |
-| `Starting`, `Ready`, `Degraded`, `Failed` | want ≤ Shed, or `lease stop` | `Shedding{n-1}` | stop added procs; per step in reverse its `stop` hook (the step is journaled down the moment the hook returns), then its procs and objects; remove scratch; release needs |
-| `Shedding{i}` | use by owner or holder | `Shedding{i, Resume}` | none: step i's effect is in flight |
-| `Shedding{i, Resume}` | step i's effect returns | `Starting{first not up}` | remaining shed steps dropped |
+| `Degraded`, `Failed`, `Shed` | use by owner or holder | `Starting{first not up}` | resume, same folder and claims. A launcher (`Leaves`) that converges reruns over what it left running; only if the rerun fails are its leftovers stopped, hook first, and it runs once more. A launcher with `Converges` false has its `stop` hook run first, then reruns (eve: 8.4 s, data kept, P3). A proc step's leftovers are stopped, hook first, before it restarts. A restart whose stop of the leftovers fails starts nothing: `Failed{stop-failed}` (exit 4), the step kept as one that may still run, so the cleanup stops it again and it never runs twice |
+| `Starting`, `Checking`, `Ready`, `Degraded`, `Failed` | want ≤ Shed, or `lease stop` | `SheddingAdded` while an added proc runs, then `Shedding{i}` from the highest step that runs | stop added procs; per step in reverse its `stop` hook (the step is journaled down the moment the hook returns), then its procs and objects; remove scratch; release needs |
+| `Shedding{i}`, `SheddingAdded` | use by owner or holder | the same with `Resume` | none: step i's effect, or the added procs' stops, are in flight |
+| `Shedding{i, Resume}`, `SheddingAdded{Resume}` | that effect returns | `Starting{first not up}` | remaining shed steps dropped |
+| `Shedding{i}`, `SheddingAdded`, `Failed` | step i's or an added proc's stop fails: a signal the platform refuses, processes that survive `KILL`, a stop hook's leftovers, a container the engine does not stop | `Degraded{i, stop-failed}` | the step reads as one that may still run (a proc `ProcDown` with `ByLease` false), so the next stop names it again; the walk stops; a use waiting to resume and the `lease stop` waiting on the shed get `stop-failed` (exit 4). The release rule never re-sheds it on its own: `lease stop`, a use, or an owner batch an outside event triggered while want ≤ Shed retries |
 | `Shedding{0}` | done | `Shed{0}`, or `Shed{batch}` if want = Delete | for `Shed{batch}`: journal `ended-seen` |
 | `Shed{0}` | an Ended read, want = Delete | `Shed{batch}` | the same |
 | `Shed{b}` | a fresh Ended read from a batch after `b` that an outside event triggered (§5.3), `Epoch` unchanged | `Deleting{n-1}` | journal and fsync the commit; the (owner, name) pair is free from here (I7); each need's child nothing else holds is deleted with it |
 | `Shed{b}` | any other answer, or the epoch moved | `Shed{0}` | none |
-| any but `Deleting` | `lease rm` by owner, no other holder | `Deleting{n-1}` | stop every step by its stop signal and grace, then `KILL`; no hooks; each need's child nothing else holds is deleted with it |
-| `Deleting{i}` | use of its id | `Deleting{i}` | refuse: `gone` (exit 2) |
-| `Deleting{0}` | done | removed | reclaim recorded SysV ids (§5.1); on Linux stop `lease-<key>.slice`, which stays active while empty (P5); free ports and fixed claims; tombstone |
+| any but `Deleting`, `Removing` | `lease rm` by owner, no other holder | `Deleting{n-1}` | stop every step by its stop signal and grace, then `KILL`; no hooks; each need's child nothing else holds is deleted with it |
+| `Deleting{i}`, `Removing` | use of its id | the same | refuse: `gone` (exit 2) |
+| `Deleting{i}`, `Removing` | step i's delete, or the folder's removal, fails | `Deleting{i, Stuck}`, `Removing{Stuck}` | nothing after it runs: the folder, `plan.json` and the port claims stay, no tombstone; `lease rm` gets `stop-failed` (exit 4). The next daemon start, the owner's `lease rm`, or an owner batch an outside event triggered retries it. A stuck delete does not keep the daemon up |
+| `Deleting{0}` | done | `Removing` | remove the lease's folder |
+| `Removing` | done | removed | reclaim recorded SysV ids (§5.1); on Linux stop `lease-<key>.slice`, which stays active while empty (P5); free ports and fixed claims; tombstone |
 | `Starting`, `Ready` | a job's `Inputs` hash changed, seen at use, no other call or holder live | `Starting{that job}` | rerun it and every later step. With another user live: serve as is, `WARN=<job> inputs changed; rerun when free` |
 
 **Teardown racing a new user.** During `Shedding`, the current step's effect finishes, bounded by its hook's `Within`; the rest is dropped and the lease resumes, inside the caller's `--max`. A graceful stop is never cut short, because a half-run `stop` can leave a runtime's state inconsistent (inferred). During `Shed` with a pending confirm, every use bumps the epoch, so the confirm is dropped. During `Deleting`, the delete is committed and `get <id>` answers `gone`; `get <recipe>` from a live owner makes a new lease with a fresh key under the same name, while the old one finishes deleting.
@@ -327,10 +337,10 @@ There is no restart policy: a dead proc makes the lease `Degraded`, and the next
 | Scheme | Phase | Use |
 |---|---|---|
 | `call:<CallID>` | Active while that CLI process lives, then Ended. A lost connection is no end: the call is journaled and its CLI re-attaches | A lease that lives for one command |
-| `pid:<pid>@<startUs>` | Active while that process lives, then Ended | A harness with no owner source |
+| `pid:<pid>@<startUs>` | Not built. No source answers the scheme, so it reads Unknown and never ends | A harness with no owner source |
 | any other | Asked of the source registered for the scheme; Unknown if none answers | `t3:` and the rest |
 
-When a call's CLI exits, however it dies, the daemon stops everything that carries the call's mark (its `TMPDIR`, or its `exec-<call>` step), then drops its holds, ports and quiet grant, then its per-call leases follow the release rule.
+When a call's CLI exits, however it dies, the daemon stops everything that carries the call's mark (its `TMPDIR`, or its `exec-<call>` step), then drops its holds, ports and quiet grant, then its per-call leases follow the release rule. A stop that fails keeps the call's record, marked `Stuck`, so an owner batch an outside event triggered, or the next daemon start, stops it again.
 
 No resource is owned by the machine. The pieces that serve many leases (the Mac's container services and builder, the template store) belong to the driver or store that uses them and stop when their last user does.
 
@@ -340,7 +350,7 @@ The CLI finds the caller's owner from machine config: `[owner] from = ["$LEASE_O
 
 ## 3. Invariants
 
-The deterministic simulation (DST) drives the real reducer with a seeded schedule against a fake platform, fake drivers, fake clients and fake owner sources. Its faults: a daemon crash between any two effects, including during a live `lease run` or `exec`; a CLI killed mid-call; an idle exit with leases shed; pid reuse; a process escaping its unit; stale and reordered answers; sources that die or answer Unknown; an Ended misread that corrects itself; foreign listeners on leased ports, URLs and container addresses; half-done effects; look-alike objects without the label; a client acting on another lease; an input change under another holder; a start that never readies; and a `get` at every teardown stage. It checks I1 to I16 after every step, and L1 and L2 once a run goes quiet.
+The deterministic simulation (DST) drives the real reducer with a seeded schedule against a fake platform, fake drivers, fake clients and fake owner sources. Its faults: a daemon crash between any two effects, including during a live `lease run` or `exec`; a CLI killed mid-call; an idle exit with leases shed; pid reuse; a process escaping its unit; stale and reordered answers; sources that die or answer Unknown; an Ended misread that corrects itself; foreign listeners on leased ports, URLs and container addresses; half-done effects; a kill that fails, once or for a while, leaving its processes alive; a container engine that refuses an object's stop or destroy, once or for a while, leaving the object; look-alike objects without the label; a client acting on another lease; an input change under another holder; a start that never readies; a `get` at every teardown stage; and quiet, urgent quiet and light calls, nested and not, with quiet calls that outlive `LightWaitMax` and `QuietHoldMax`. It checks I1 to I19 after every step, and L1 and L2 once a run goes quiet.
 
 | # | Invariant | How the design holds it |
 |---|---|---|
@@ -355,17 +365,20 @@ The deterministic simulation (DST) drives the real reducer with a seeded schedul
 | I9 | **Exact or refused.** `major`, `extensions`, `image`, `platform`, `cpus`, `memory`, `max_connections` each equal their `Resolved` value, or `mismatch`. | The kind's `Lower` returns `Resolved`; the core compares before creating anything. |
 | I10 | **Frozen plan and toolchain.** Start, resume, shed and delete read only the frozen plan, with the caller's `PATH` and `Exe`s from `get`. | A missing `Exe` at resume fails with `toolchain`. |
 | I11 | **Short sockets.** Every socket folder plus `SocketMax` fits 100 bytes. | Lease folders are `~/.lease/<key>`, 23 bytes on the Mac; `newSocketDir` refuses longer at freeze. |
-| I12 | **No wait on the dead.** Every CLI call returns within `--max`; a call, its holds, ports and quiet grant live exactly as long as its CLI process. | The daemon watches each call's `CLI` handle. A lost connection ends nothing; the CLI's exit ends the call (§2.3). |
+| I12 | **No wait on the dead.** Every CLI call returns within `--max`; a call, its holds, ports and admission live exactly as long as its CLI process. | The daemon watches each call's `CLI` handle. A lost connection ends nothing; the CLI's exit ends the call (§2.3). |
 | I13 | **Daemon restarts and exits touch nothing.** | Steps live in units apart from the daemon's own (scopes on Linux, `setsid` sessions on macOS). Leases and calls are journaled. At start the daemon re-adopts both and verifies each handle; a CLI whose socket hit EOF reconnects, through activation, and re-attaches by its `CallID`. |
 | I14 | **The core deletes only what it made.** Tool caches, image caches and runtime seed stores are never touched. | No API takes an arbitrary path or id; a recipe cannot name a `Dir` outside its lease folder. |
-| I15 | **No self-deadlock on quiet.** Work started inside an admitted call never waits on quiet. | Admission is per call tree (§4.4). |
+| I15 | **No self-deadlock on admission.** Work started inside a running call's tree never waits on admission, whatever it asks. | Admission is per call tree (§4.4): such a call is admitted at once as its tree's work. |
 | I16 | **Bounded starts.** No lease stays `Starting` past the `ReadyWithin` of its current step. | Expiry gives `Failed{not-ready}`, which ends its share of quiet, frees template waiters (the next one builds) and lets the daemon idle. |
+| I17 | **Light work waits on quiet briefly.** A light run waits only behind a held quiet or the queue's head in its one drain window, and never past `LightWaitMax` from its open. | Each waiting call's bound, and the head's window, are deadlines the daemon wakes at (§4.4). |
+| I18 | **Quiet alone, and bounded.** A quiet is held only once no run from outside its tree runs and no lease starts, the head waits only while such work runs, a run let in beside a hold is counted on it, and no hold outlives `QuietHoldMax`. | A hold past its bound lapses to light work; its CLI warns at exit. |
+| I19 | **Quiet in order, never preempted.** Quiet is held urgent first, then in the order calls opened; a hold ends only with its call or at `QuietHoldMax`. | The queue is kept in that order, and rebuilt in it at a restart from the journaled `Opened` and `Urgent`. |
 
-Each invariant has a DST seed that fails when its guard is removed. Liveness, checked once a run goes quiet: **L1**, if every reference of a lease is Ended, the lease ends with no marked process, object, port, folder or SysV id; the daemon re-asks owners in batches (§5.3), so this holds while the daemon runs, not only at activation. **L2**, after a crash or idle exit, one reconcile pass at the next start makes journal and world agree: a marked thing of a live lease or call is adopted, one of a deleting lease destroyed, one of a call whose CLI is gone stopped, and one with no record is matched to its folder's `plan.json` and destroyed only after the two-step rule says its owner ended.
+Each invariant has a DST seed that fails when its guard is removed. Liveness, checked once a run goes quiet, and at each stop's, delete's and failed start's completion (nothing the core records as stopped, removed or never started still runs): **L1**, if every reference of a lease is Ended, the lease ends with no marked process, object, port, folder or SysV id; the daemon re-asks owners in batches (§5.3), so this holds while the daemon runs, not only at activation. **L2**, after a crash or idle exit, one reconcile pass at the next start makes journal and world agree: a marked thing of a live lease or call is adopted, one of a deleting lease destroyed, one of a call whose CLI is gone stopped, and one with no record is matched to its folder's `plan.json` and destroyed only after the two-step rule says its owner ended.
 
-**Storage.** An append-only redo log: each record is the whole resulting state of one lease or call after a transition, checksummed, and replay keeps the last valid record per id and stops at the first bad one. A newer release reads an older release's records without running the old reducer; a release that changes a record's shape converts the log once at start and drops the converter in the next release. One `plan.json` per lease folder, written at create and shed. A plain `get` pays zero fsyncs; a destructive effect or a new driver object pays one (5 ms p50, 12 ms p99 on APFS, E4-mac). A call's records pay none: a daemon crash loses nothing in the page cache, and a machine crash takes the call's processes with it. On OVH's NVMe one journal append plus fsync costs 4.2 ms p50 and 5.3 to 8.3 ms p99, and on APFS through the real journal 4.2 ms p50 and 8.3 to 11.4 ms p99 (unit L2, `docs/world.md`).
+**Storage.** An append-only redo log: each record is the whole resulting state of one lease or call after a transition, checksummed, and replay keeps the last valid record per id and stops at the first bad one. A newer release reads an older release's records without running the old reducer; a release that changes a record's shape converts the log once at start, through a converter keyed by the header's major, and drops the converter in the next release (`lease-journal/2` gave the first major's sentinels, such as `Starting{len(Steps)}` for the listener check, states and runs of their own). A record naming a field the reading release lacks is refused, never zero-filled, so a new field is omitted when unused and an older release still reads the records that do not use it. One `plan.json` per lease folder, written at create and shed: the journal's header, then the lease's record; one with no header is the first major's. Each start rewrites a lease's `plan.json` of an older major in this one, as it reads, so after one start the next release's reader, which drops the converter, reads every one. A plain `get` pays zero fsyncs; a destructive effect or a new driver object pays one (5 ms p50, 12 ms p99 on APFS, E4-mac). A call's records pay none: a daemon crash loses nothing in the page cache, and a machine crash takes the call's processes with it. On OVH's NVMe one journal append plus fsync costs 4.2 ms p50 and 5.3 to 8.3 ms p99, and on APFS through the real journal 4.2 ms p50 and 8.3 to 11.4 ms p99 (unit L2, `docs/world.md`).
 
-**Daemon lifetime.** The daemon is socket-activated and exits when it supervises nothing: no lease has a live process or object, no call is open, and nothing is starting, shedding, deleting or building. Shed leases need no supervisor; their owners are asked at the next activation. Two OS facts shape the exit (P5). launchd starts the job at bootstrap with no client waiting, so every activation begins with an idle check: one non-blocking `accept` (through `SyscallConn().Control` and `syscall.Accept`, since Go's `SetDeadline` returns without calling `accept`), and an exit if nothing is pending and nothing is supervised. On the Mac the daemon also never exits sooner than 1 s after its launch, the floor `ThrottleInterval` 1 needs. So with nothing leased, `lease` runs zero processes. The cost: a shed lease whose owner ended keeps its folder until the next `lease` call, hours on a machine used daily (inferred).
+**Daemon lifetime.** The daemon is socket-activated and exits when it supervises nothing: no lease has a live process or object, no call is open, nothing is starting, shedding, deleting or building, and no work is in hand (a connection, an effect, an owner batch, a request being planned or read; each holds one busy token until it ends). A delete stuck on a failed kill does not count: the next start retries it. Shed leases need no supervisor; their owners are asked at the next activation. Two OS facts shape the exit (P5). launchd starts the job at bootstrap with no client waiting, so every activation begins with an idle check: one non-blocking `accept` (through `SyscallConn().Control` and `syscall.Accept`, since Go's `SetDeadline` returns without calling `accept`), and an exit if nothing is pending and nothing is supervised. On the Mac the daemon also never exits sooner than 1 s after its launch, the floor `ThrottleInterval` 1 needs. So with nothing leased, `lease` runs zero processes. The cost: a shed lease whose owner ended keeps its folder until the next `lease` call, hours on a machine used daily (inferred).
 
 ---
 
@@ -383,13 +396,13 @@ Lease's own flags come before the target. After it, `k=v` words are parameters a
 
 | Command | What it does | Blocks |
 |---|---|---|
-| `lease run [<lease-id\|recipe>,…] [--ports NAME,…] [--quiet] [--max S] -- <cmd…>` | Runs `cmd` as the CLI's child, in the caller's tree, with the leases' exports, its own `TMPDIR` under `~/.lease/c/<call>/` and `NAME=<port>` per requested port. A recipe makes a lease owned by `call:<id>`, so two runs never share one, unless `name=N` names the caller's own lease to use or make. A lease id is held for the call. At exit, stops what still carries the call's mark and removes its folder. Prints `lease: exit=0 48s load=9.8→11.0/12` on stderr | until `cmd` ends |
+| `lease run [<lease-id\|recipe>,…] [--ports NAME,…] [--quiet [--urgent WHY]] [--max S] -- <cmd…>` | Runs `cmd` as the CLI's child, in the caller's tree, with the leases' exports, its own `TMPDIR` under `~/.lease/c/<call>/` and `NAME=<port>` per requested port. A recipe makes a lease owned by `call:<id>`, so two runs never share one, unless `name=N` names the caller's own lease to use or make. A lease id is held for the call. At exit, stops what still carries the call's mark and removes its folder. Prints `lease: exit=0 48s load=9.8→11.0/12` on stderr | until `cmd` ends |
 | `lease get [--for parent\|root] [--max S] <recipe\|kind> [name=N] [k=v…] [--flag…]` | Makes or resumes the caller's lease named N (default: the recipe's name) and waits until ready. Same owner and name returns the same lease; other parameters are a `conflict`. `--for` makes the caller's parent or root owner the owner; the caller holds it only for its call, so the owner can stop and remove it | until ready or `--max` (100 s); the start continues, bounded by `ready_within` |
 | `lease get <lease-id>` | Holds another owner's lease, resuming it if shed. A holder may `get`, `run` and `exec`, never `stop` or `rm` | the same |
 | `lease exec <lease> -- <cmd…>` | Runs `cmd` inside the lease's unit, env and mark, as step `exec-<call>`, with the CLI's stdin, stdout and stderr passed to the daemon by `SCM_RIGHTS`. The command's tree lives as long as the CLI: when the CLI exits or is killed, the daemon stops it. What must outlive the call is started through the client API's `spawn`. For a runtime's own verbs, such as `pnpm -s sandbox scenario …` | until `cmd` ends |
 | `lease stop <lease>` | Sheds now; a later use resumes it. Owner or ancestors only; refused while another owner holds it | until done |
 | `lease rm <lease>` | Deletes now, on the same terms. Prints `REMOVED=<id> FREED=<bytes>` | until done |
-| `lease ls [--all]` | `id name state idle exports-head owner age`; `idle` is the time since last use. `--all` adds every lease, its owner's `why`, holders, quiet, load and folder size | no |
+| `lease ls [--all]` | `id name state idle exports-head owner age`; `idle` is the time since last use. `--all` adds every lease, its owner's `why`, holders, folder size, every quiet call held or waiting (`quiet: <id> held 4m, urgent: <why>, disturbed by 2, by <owner>`, `quiet: <id> waiting, urgent: <why>, 1 ahead, by <owner>`), the CPU busy over the sampler's last second, and load | no |
 | `lease why <lease\|pid\|port\|path>` | Owner, holders, state, resolved versions, digest and tools, last five journal lines; for a thing no lease owns, `not leased` plus the listener's pid and command, or `skipped` for a shared daemon (§6) | no |
 | `lease logs <lease> [step] [--tail N] [--grep RE]` | Log lines of the lease's steps | no |
 
@@ -397,7 +410,7 @@ Internal verbs: `lease daemon`, `lease setup`, `lease doctor`, `lease owns <pid�
 
 `idle` puts any future shed trigger on evidence: after a few weeks of journals, count leases idle for more than N hours in open threads and the memory they held. Until that shows harm, the owner's phase is the only trigger.
 
-Exit codes: 0 ok; 2 refused (rights, held, conflict, bad params, no owner, no recipe, socket path, `gone`); 3 still waiting at `--max`, rerun the same command; 4 start failed; 5 foreign (something outside the lease answers on its port, URL or address); 6 mismatch or unsatisfiable; 7 daemon unavailable. `run` and `exec` return the command's code, or 125 when the lease failed first.
+Exit codes: 0 ok; 2 refused (rights, held, conflict, bad params, no owner, no recipe, socket path, `gone`); 3 still waiting at `--max`, rerun the same command; 4 start failed, or a stop or delete failed (`stop-failed`); 5 foreign (something outside the lease answers on its port, URL or address); 6 mismatch or unsatisfiable; 7 daemon unavailable. `run` and `exec` return the command's code, 3 while still waiting at `--max`, or 125 when the lease failed or was refused first.
 
 ### 4.2 Error and warning lines
 
@@ -410,18 +423,23 @@ lease: unsatisfiable: pg major=16 extensions=vector: this machine's packages giv
 lease: start-failed: sandbox-k1z9p: job up exited 1 after 3.2s; next: lease logs sandbox-k1z9p up
 lease: start-failed: dev-q2w3e: proc next not ready within 600s; next: lease logs dev-q2w3e next
 lease: toolchain: /Users/edo/Library/pnpm/pnpm is gone since sandbox-k1z9p started; next: lease rm sandbox-k1z9p, then lease get sandbox
+lease: stop-failed: app-q2w3e: web kill k2345/web: 1 processes survive SIGKILL; next: lease rm app-q2w3e
 lease: foreign: WEB=http://127.0.0.1:21412 of app-q2w3e answers from pid 4411 (node, cwd ~/dev/x); next: lease why 21412
 lease: waiting: sandbox-k1z9p is shedding (graceful stop, 41s); it resumes after; next: rerun the same command
-lease: waiting: quiet held by t3:thread/3c2d… ("Bench") for 4m12s; next: rerun with run_in_background and --max 3600
+lease: waiting: quiet: urgent, 1 ahead, held by t3:thread/3c2d… for 4m12s; next: rerun with run_in_background and --max 3600
+lease: refused: bad params: --urgent orders quiet runs; a plain run waits at most 30s, so it has nothing to order; next: lease run -- <cmd…>, or lease run --quiet --urgent "<why>" -- <cmd…> for a timing a production problem waits on
 lease: contract: lease.toml says lease = 2, this lease reads 1; next: upgrade lease
 lease: stopped 1 leftover process (node, pid 51234) that the call started; to keep one, use lease get or the client API's spawn
 WARN=sandbox-k1z9p runs ~/.t3/worktrees/eve/t3-ab12 at a1b2c3d; you are at d4e5f6a
-WARN=dev-q2w3e port web moved 21412→21877 (another process took it while the lease was shed)
+WARN=quiet lapsed after 30m0s: the run past it was not on a quiet machine
+WARN=quiet disturbed by 2 calls: each waited 30s, then ran beside it
 WARN=db-7m2qa job migrate inputs changed; rerun when free (held by a running call)
 WARN=s3-4kd2p serves on its container address 192.168.64.5 (localhost publishing failed on this Mac)
 ```
 
 The first warning is lane A's `serves` field: a PASS against another branch's stack was a measured harm (F4).
+
+In the code a failure is one value, `core.Refusal{Class, Cause, Next, Lease, Step, Port}`, from the core, the daemon, the kinds and the CLI alike. `Class` is the word after `lease: `, and `Class.Exit()` is the exit-code table of §4.1. `Next` is set where a refusal knows the command; otherwise its class names one from the facts the refusal carries (`gone`: `lease ls`; `waiting`: rerun; `start-failed`: `lease logs <Lease> <Step>`; `stop-failed`: `lease rm <Lease>`; `foreign`: `lease why <Port>`; `conflict`; `mismatch`). The wire carries the refusal's fields, and the CLI prints `lease: ` and `Refusal.Error()` in one place. The no-owner refusal names the variables `[owner] from` reads, so the first line above is what T3's `[owner] from` gives. `daemon/testdata/lines.golden` pins every line the program prints, with its exit code.
 
 ### 4.3 Cost of each command
 
@@ -438,9 +456,21 @@ Targets are against Go's measured 3.6 ms start and 6 µs socket round trip. Toke
 
 A builder session (one database, one app stack, three test runs, one log read) costs about 1,400 tokens in and 250 out (inferred), against 3,000 to 10,000 tokens of hand-run setup (v1's estimate). Teardown costs zero calls.
 
-### 4.4 Quiet, and admission per call tree
+### 4.4 Admission: light and quiet work, per call tree
 
-`lease run --quiet -- <cmd>` takes the one exclusive grant. Shared work is every in-flight `run` or `exec` without `--quiet`, and every lease in `Starting`, which I16 bounds. A quiet request is granted once no shared work from outside its call tree is in flight; quiet requests queue FIFO, and new outside work waits behind them, bounded by `--max`. A call tree is a call plus every CLI invocation whose `TMPDIR` lies under `~/.lease/c/<call>/`: the mark that defines membership also defines the tree. Work inside an admitted tree proceeds at once, so a bench that runs `lease get sandbox` inside its quiet command, or a running test that calls `lease get db` while quiet waits, both finish. Outside load never gates anything; it is stamped on every result. A quiet grant is journaled with its call, so a daemon restart does not grant a second one.
+A `lease run` is light or quiet, by what its result depends on. Work waits only when waiting makes the waiting work finish sooner (Edo, 3 Dec): CPU, disk bandwidth and GPU time are shared by the OS without loss, so a busy machine is never a reason to wait. A timing measurement is the one waiting this design keeps: its result is wrong on a busy machine.
+
+- **Light** (no flag; every call, and every lease start): no gate on the machine. It waits on quiet work at most `LightWaitMax` (30 s), so a plain `lease run` never waits longer, and a `lease get` never waits on quiet at all.
+- **Quiet** (`--quiet`): timing measurements only, such as timings, benchmarks and frame-paced recordings, whose result depends on an otherwise idle machine. Its gate: it is held once nothing from outside its tree runs, no run and no lease in `Starting` (which I16 bounds), and it holds the machine for at most `QuietHoldMax` (30 min). Evidence: Daedalus's quiet check, a timing run measured at 4 minutes, against renders sent to `--quiet` that held it for 54 minutes and for over an hour on 3 Dec, with 6 calls queued behind one and a plain `lease run <pg> -- psql` answered `waiting: quiet`. 30 minutes leaves a timing run 7 times its measured length and caps such a hold at half the shortest of them.
+- **Urgent** (`--quiet --urgent "<why>"`): an order, not a class. An urgent quiet goes ahead of every waiting quiet that is not urgent, urgent ones in the order they opened; nothing held is preempted. Its evidence: a production fix's timing run waited about 50 minutes behind other threads' quiet renders on 3 Dec. The reason is one line of 1 to 200 bytes, shown by `ls --all`, `why` and the waiting line, so misuse is visible in words. `--urgent` without `--quiet` is refused: light work never waits beyond its short bound, so there is nothing to order.
+
+How they interact. Quiet calls queue urgent first, then in the order they opened, and the head is held the moment nothing outside its tree runs. A head holds new light work back during one drain window, `LightWaitMax` from when it reached the head; if what runs has not drained by then, it stops holding light work back and keeps its place. A held quiet holds each new light call back at most `LightWaitMax` from that call's open; past it the call runs beside the hold, and the hold counts it (`disturbed by <n>` in `ls --all`, and `WARN=quiet disturbed by <n> calls` at its CLI's exit). A hold that reaches `QuietHoldMax` lapses: the call runs on as light work, the queue moves on, and its CLI prints `WARN=quiet lapsed after 30m0s: the run past it was not on a quiet machine` at exit. A quiet call's own wait is bounded only by its `--max` (exit 3, `waiting: quiet: …`); `--max` bounds the wait, never the command, so `--quiet` takes any `--max`.
+
+Each bound is a clock on one operation, like `ready_within` (§0): the deadlines are instants in the call record (`Opened`, `QuietWaiting.Head`, `QuietHeld.Since`), journaled, so a restart keeps them; `core.Deadline` names the next, and the daemon delivers a `Tick` then, as it delivers `Expired` at `--max`.
+
+Every run's CPU use is recorded, for the learning to come; nothing admits by it. While any call is open the sampler reads the machine's CPU and each running call's tree once a second (`CPU`, `CallCPU`, §6), off the loop. At a call's end the 90th percentile of its per-second use goes to `<root>/work.json` under its work key: the command's program, as `PATH` finds it, and its first argument. A launcher that forks its real worker keeps it in the call's tree by the call's mark, so the worker's use is counted, and a process's time includes what the children it reaped used, so a build's short compiler runs count too. `ls --all` shows the machine's last second.
+
+A call tree is a call plus every CLI invocation whose `TMPDIR` lies under `~/.lease/c/<call>/`: the mark that defines membership also defines the tree. A call opened inside a running call's tree is that call's work: it is admitted at once, whatever it asks (I15). So a bench that runs `lease get sandbox` inside its quiet command, and a running test that calls `lease get db` while a quiet waits, both finish. Outside load gates nothing, and is stamped on every result. A grant is journaled with its call, so a daemon restart grants nothing twice, and a restart rebuilds the queue in its order from each call's `Urgent` and `Opened`.
 
 ---
 
@@ -450,15 +480,35 @@ All four share one rule: **a plug-in or client describes, the core destroys.**
 
 ### 5.1 Kinds and drivers: `provider/1`, compiled in
 
-`pg` and `container` are Go packages registered in `main`; `core` imports none. Only `container` has a driver, and the platform picks it: `apple` on the Mac, `docker` on Linux. A driver is the only code besides the core that destroys something, so the label check sits where the deletion happens.
+`pg` and `container` are Go packages registered in `main`; `core` and `daemon` import none. `cmd/lease` builds them over its config and platform and hands them to the daemon (`daemon.Deps.Kinds`), and the daemon dispatches on the registry of package `kind`. Only `container` has a driver, and `cmd/lease` picks it by platform: `apple` on the Mac, `docker` on Linux. A driver is the only code besides the core that destroys something, so the label check sits where the deletion happens.
 
 ```go
+// package kind, as built
 type Kind interface {
 	Name() string
-	Params() Schema                             // typed; unknown keys refused
-	Lower(p Params, m Machine) (Lowered, error) // pure, once at get: steps, exports, Resolved; or Unsatisfiable{Field, Line, Next}
-	AtReady(step string, dir AbsPath) []core.SysVID // OS objects a killed process would leave; nil for most kinds
+	// once at get: steps, exports, Resolved, and the exact fields Asked (I9); or a *core.Refusal
+	Lower(ctx context.Context, params map[string]any, m Machine) (Lowered, *core.Refusal)
 }
+// Optional capabilities, found by type assertion when a kind is registered (kind.New):
+type Templates interface { // core.Template steps whose Kind is the kind's name
+	StartTemplate(ctx, k Key, t Template, env []string) (Cloned, *Failed); StopTemplate(k Key, t Template) error
+}
+type Objects interface { // core.Object steps whose Driver is DriverName()
+	DriverName() string
+	StartObject(ctx, k, m LeaseMark, spec []byte) (ObjectUp, *Failed)
+	StopObject(ctx, k, m) error; DestroyObject(ctx, k, m) error
+	DestroyLease(ctx, k Key, id LeaseID) error; Leftovers(ctx, world.Leftovers) (world.Leftovers, error)
+}
+type AtReady interface { // core.Proc steps whose Kind is the kind's name
+	AtReady(p Proc, dir AbsPath, pid int) ([]SysVID, error) // OS objects a killed process would leave
+	Reclaim(pid int, ids []SysVID) error
+}
+```
+
+What the machine needs of a kind's step rides on the step: `Proc.StopGrace` (the postmaster's 60 s), `Proc.Kind` for its at-ready record, `Template.Kind`, `Object.Driver`. A new kind that lowers only to the core's steps is its package and one line in `cmd/lease/kinds.go`. `Params() Schema` is not built: each kind parses its params in `Lower` and refuses unknown keys there.
+
+```go
+// package container
 type Driver interface {
 	Name() string; Version() int
 	Create(ctx Ctx, m core.LeaseMark, spec []byte) (core.DriverHandle, error) // idempotent by mark
@@ -473,7 +523,7 @@ type Driver interface {
 
 A release that changes a handle's shape converts the journal once at start and drops the converter in the next release.
 
-#### `pg`: one cluster per lease, from packages (about 500 lines, guess)
+#### `pg`: one cluster per lease, from packages (1,624 lines without tests, measured)
 
 - `major` is required, never defaulted. Optional: `extensions`, `user`, `password`, `databases`, `max_connections` (default 100), `ready_within` (the template step's bound, run included; default 600, at most 3600, I16), `comment`, `template`.
 - **Toolchains come only from the machine's packages,** by absolute path in machine config: `[pg.bin] 17 = "/opt/homebrew/opt/postgresql@17/bin"` on the Mac (17.11) and `"/usr/lib/postgresql/17/bin"` on OVH (17.12), each with pgvector 0.8.7 from the same package manager (measured). `lease setup pg <major>` installs from Homebrew or PGDG apt and nothing else: no source builds, no Postgres in a container. `Lower` checks `--version` and each `share/extension/<ext>.control`; a pair the packages cannot give is `unsatisfiable`, naming what they can.
@@ -499,7 +549,7 @@ A per-lease cluster also keeps delete a unit stop plus a folder removal. The fas
 
 A seed cache is a template: a sandbox's seeded database is a `template` whose `run` is the sandbox's own seed command and whose `inputs` are its seed sources.
 
-#### `container`: a generic Linux container, one driver per platform (about 800 lines, guess)
+#### `container`: a generic Linux container, one driver per platform (1,530 lines with both drivers, without tests, measured)
 
 `lease get container image=… [platform=…] [cpus=…] [memory=…]`, or a recipe's `{ use = "container", … }`. Params: `image` (a tag resolved to a frozen digest) or `build = { context, file }`; `platform` (default `linux/arm64` on the Mac, the host's architecture on Linux); `cmd`; `env`; `ports = { <name> = <container port> }`; `data`, a Data folder bind-mounted at that path; `cpus`; `memory`; `ready`. Exports `addr.<name>` and `id`. Marks: label `lease.mark=<id>/<step>`, name and built-image tag `lease-<key>-<step>`.
 
@@ -551,11 +601,13 @@ output = "json" | { file = "<template>" }   # jobs only
 stop_signal = "INT"                         # procs only
 ```
 
+**Readiness, one rule.** `tcp:<port>` is ready once the port accepts a connection; `http:<port>/<path>` once a GET of the path answers a 2xx or 3xx (a 404 is a wrong path and a 5xx an error, never ready); `cmd:<argv>` once the command exits 0. A proc, a job, a client's `spawn` and a container's `ready` read the same word the same way.
+
 **Lifecycle hooks, a closed set:** `ready` and `stop`. A resume reruns the steps that are not up. Anything else a runtime needs runs as a step, through `lease exec`, or through the client API.
 
 **A launcher declares whether it converges.** `leaves = true` makes a job a launcher. By default it also converges: rerunning it on a root it already started starts what is missing and leaves the rest running, as gtm's `up` does (P3, by code). That lets a degraded lease recover without a stop. `converges = false` says the rerun would wipe or restart what runs, so `lease` runs the step's `stop` hook and then the launcher. eve's `up` restarts every service and wipes home and sign-ins over a degraded root (5/5), while its `stop` then `up` keeps them (3/3) and takes 8.4 s against 29 to 43 s (P3). If eve's `up` later converges, its recipe drops the line; that is eve's change, not `lease`'s.
 
-**Templates, a closed set:** `${port.<n>}`, `${dir.<n>}`, `${args}`, `${param.<p>}`, `${need.<alias>.<KEY>}`, `${out.<json path>}`, `${url}` (inside a pg `template`), `${checkout}`, `${home}`, `${lease.id}`. A template naming a missing step, port or dir fails at freeze.
+**Templates, a closed set:** `${port.<n>}`, `${dir.<n>}`, `${args}`, `${param.<p>}`, `${need.<alias>.<KEY>}`, `${out.<json path>}`, `${url}` (inside a pg `template`), `${checkout}`, `${home}`, `${lease.id}`. A template naming a missing step, port or dir fails at freeze. Freezing parses each word once: get-time templates (`${args}`, `${param.<p>}`, `${checkout}`, `${home}`) become text and each run-time one a typed reference (`core.Word`: text, `PortRef`, `DirRef`, `OutRef`, `NeedRef`, `LeaseIDRef`), in a `cmd:` probe as in a `run`; a kind writes its plan's words the same way. A start resolves the references and reads no `${…}` again.
 
 **What every step receives:** an environment built from nothing: the caller's frozen `PATH`, then `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `TZ`, then the recipe's `env`, then `TMPDIR=~/.lease/<key>/tmp/<step>/`. An agent's other variables, secrets included, never leak in.
 
@@ -577,9 +629,11 @@ A process that answers, for the URIs of the schemes it registers: what phase is 
 
 **Owner batches.** The daemon asks every live lease's owner in one `phase` request on every CLI connection, every `changed` hint and every lease transition. One batch is in flight at a time; a trigger during it marks one more batch to follow, so a burst costs two RPCs. A batch is never on a command's path: the reply goes out first. Missed hints therefore cost nothing: the next command anywhere on the machine re-reads every owner. A batch carries `fresh: true` when it holds a pending delete confirm.
 
-A source answers `ended` only when irreversible, `unknown` on any doubt or schema mismatch, and only from the platform's durable record, never from a process being alive. With `fresh: true` it must not answer from a cache.
+A source answers `ended` only when the platform's durable record shows the owner closed, never from a process being alive, and `unknown` on any doubt or schema mismatch. An `ended` answer can reverse. The record can reopen the owner, and the source then answers `active` again. So the delete waits for a second fresh `ended` (§2.2), and a request from the owner voids an `ended` read already held. With `fresh: true` it must not answer from a cache.
 
-**`lease-t3`** (about 900 lines with its hooks, guess) reads T3's state database read-only, pinned to one schema version, and watches its WAL for hints. Open, running or paused threads are active (a usage-limit pause included). Settled or deleted threads are ended (Edo's ruling): a settled thread's leases shed, then delete at the next confirm, and a thread reopened after that rebuilds them from templates. T3 tracks archiving apart from settling; Edo never archives, so `lease-t3` does not read it. A helper is active while in its parent's `pendingBackgroundTasks` and ended after. T3 unreachable or an unpinned schema is unknown. Its installer writes two machine-config lines: the owner entry `t3:thread/$T3CODE_THREAD_ID` (§2.3), and `[spawn] drop_env = ["T3CODE_THREAD_ID"]`, so T3's port discovery, which reads that variable through `ps -E`, never files a leased listener under a thread and offers a person a Stop for it (P5). It ships two optional Claude Code hooks: **the stamper**, which prefixes `LEASE_OWNER=t3:thread/<thread>/agent/<agent_id>` to a Bash command that mentions `lease`, so a helper's leases end with it; and **the kill guard**, which resolves the pids of `kill`, `pkill`, `killall` and `lsof … | xargs kill` through `lease owns` and refuses only a kill that would hit another owner's leased process.
+Machine config lists the sources, `[owner] sources`, each by absolute path, and the schemes whose answers act, `[owner] acting`. A source whose scheme `acting` does not list runs in shadow mode. Its answers go to `<root>/shadow.jsonl`, one line per owner per batch with the leases it owns and holds, and the core reads its owners as Unknown. `lease setup` adds `lease-t3` to `sources` when it sits beside `lease`, and writes no `acting`; L9 adds `acting = ["t3"]` once the shadow window passes (§14).
+
+**`lease-t3`** (1,418 lines with its hooks and installer, without tests, measured) reads T3's state database read-only, pinned to one schema version, and watches its WAL for hints. Open, running or paused threads are active (a usage-limit pause included). Settled or deleted threads are ended (Edo's ruling): a settled thread's leases shed, then delete at the next confirm, and a thread reopened after that rebuilds them from templates. A thread with a run in flight is active even when settled or deleted. T3 tracks archiving apart from settling; Edo never archives, so `lease-t3` does not read it. A helper is active while its row in T3's subagents projection reads `running`, or before it has a row, and ended once the row ends or its thread does. Both ended answers can reverse. A settled thread can be reopened, and a resumed helper runs again (`docs/lease-t3.md`). T3 unreachable or an unpinned schema is unknown. Its installer writes two machine-config lines: the owner entry `t3:thread/$T3CODE_THREAD_ID` (§2.3), and `[spawn] drop_env = ["T3CODE_THREAD_ID"]`, so T3's port discovery, which reads that variable through `ps -E`, never files a leased listener under a thread and offers a person a Stop for it (P5). It ships two optional Claude Code hooks: **the stamper**, which prefixes `LEASE_OWNER=t3:thread/<thread>/agent/<agent_id>` to a Bash command that mentions `lease`, so a helper's leases end with it; and **the kill guard**, which resolves the pids of `kill`, `pkill`, `killall` and `lsof … | xargs kill` through `lease owns` and refuses only a kill that would hit another owner's leased process.
 
 ### 5.4 The client boundary: how a dev sandbox uses `lease`
 
@@ -601,7 +655,7 @@ Each call is journaled into `Lease.Added` before its effect (I1), so the invaria
 
 **3. Discovery and authentication.** The socket is `~/.lease/d.sock`, mode 0600 in a 0700 folder, so only the same user can connect. The daemon reads the peer from the socket by a handle that a reused pid cannot match (`SO_PEERPIDFD` on Linux, `LOCAL_PEERTOKEN` on macOS) and resolves it with `MemberOf`: a caller is whichever lease it is a member of, and acts only on that lease. There is no token to leak and no variable to forget. A caller that is no member gets `refused: not a member`.
 
-**Versioning.** `lease-client/1` is a major. New methods are additive and listed by `hello`; a client that needs one the daemon lacks fails closed with `contract`. A breaking change is `lease-client/2`, shipped with both sandboxes' change in one wave.
+**Versioning.** `lease-client/1` is a major, and `hello` checks it: a client that asks for another is refused with `contract`, and a `hello` that names none with `refused: bad params`. New methods are additive and listed by `hello`; a client that needs one the daemon lacks fails closed with `contract`. A breaking change is `lease-client/2`, shipped with both sandboxes' change in one wave.
 
 **The seam inside eve, two supported adapters.** eve keeps one resource interface (ports, processes, Postgres and the seed store) with two implementations:
 
@@ -632,43 +686,49 @@ The `self` adapter is today's code moved as is in unit E2, which production need
 ```go
 type Platform interface {
 	Spawn(l Key, step string, s SpawnSpec) (ProcHandle, error)   // in the step's unit, TMPDIR set and [spawn] drop_env removed before exec; stdio may be passed fds
-	Members(l Key) ([]ProcHandle, error)                          // every live process of the lease
-	MemberOf(pid int) (Mark, ProcHandle, bool)                    // for why, owns, I8, call cleanup and client auth
+	Members(l Key) ([]Member, error)                              // every live process of the lease, with its step
+	MemberOf(pid int) (Mark, ProcHandle, bool)                    // for why, owns, I8 and client auth
 	Kill(l Key, step string, sig Signal, grace time.Duration) error // step "" = the whole lease
-	Watch(h ProcHandle) <-chan ExitInfo                           // exit, with OOM named where the OS can
+	KillCall(c CallID, g Groups, sig Signal, grace time.Duration) ([]Member, error) // a call's marked processes and its recorded process groups; a retry takes only what the failed stop found (§2.3)
+	Watch(h ProcHandle) <-chan ExitInfo                           // one exit, with OOM named where the OS can; the channel is never closed
 	Same(h ProcHandle) bool                                       // still this pid with this start time
+	Peer(c *net.UnixConn) (ProcHandle, error)                     // the client, by a handle a reused pid cannot match (§5.4)
+	Procs() ([]Proc, error)                                       // this user's live processes, named: why of a pid or port no lease claims
 	ListenerOf(port uint16, among []ProcHandle) (pid int, ok bool) // only the given processes' own sockets
 	Clone(src, dst AbsPath) (CloneMode, error)                    // "cow" or "copy", always reported
 	Layout() Layout                                               // lease root, socket limit
 	Load() LoadStamp                                              // 1-min load and logical cores
+	CPU() (CPUTimes, error)                                       // busy and idle ticks since boot, all cores: recorded (§4.4)
+	CallCPU(calls []CallID) (map[CallID]time.Duration, error)     // each call's marked processes' CPU time, with their reaped children's
 }
 ```
 
-Ten operations, one backend per OS. Everything else is the same code on both.
+Fifteen operations, one backend per OS. A backend reads and acts on its OS: it lists processes (macOS one `sysctl` table, Linux `/proc` one process at a time), signals, watches, clones. What decides is one code in package `platform`, untagged and table-tested, which both backends and the in-memory fake run: the membership rules (`Resolver`), the kill loop (`Kill`, with Linux's `cgroup.kill` as a hook), a call's kill targets (`CallTargets`), the step names a mark can carry (`CheckStep`), the signal table and the exit code (`ExitOf`). Outside the interface each backend also gives activation (`Listener`, the Mac's `Floor`), the unit installers, Linux's `lease shim`, and `HandleOf`, which the CLI uses to record its command's process group.
 
 **Membership.** A process belongs to lease L, step S, by the first of these that holds:
 
 1. The daemon spawned it for S: its `(pid, start time)` stamp matches.
 2. Linux only: its cgroup is under `lease-<key>.slice`, in S's scope.
 3. Its initial environment's `TMPDIR` is readable. Under `~/.lease/<key>/tmp/<S>/` it names S; elsewhere in the folder it names the lease, and the closure names the step; under `~/.lease/c/<call>/` it names that call; anything else names no lease. A readable `TMPDIR` always wins over rule 4.
-4. Its environment is unreadable, and its parent or its process-group leader is a member, each re-stamped. This closure covers what cannot be read: on macOS 27 a non-root read returns no environment for Apple binaries and Postgres backends.
+4. Its environment is unreadable, it is this user's (another user's process is none: no signal from lease reaches it), and its parent is an open call's CLI (it is the call's), or its parent or its live process-group leader is a member, each re-stamped. This closure covers what cannot be read: on macOS 27 a non-root read returns no environment for Apple binaries and Postgres backends.
 
-Every stamp a scan finds is remembered until that process exits, and journaled at `Ready` and at shed, so a process whose parent exits after a scan stays a member. An executable listed in machine config's `[members] skip` (by absolute path, such as `watchman`, `git fsmonitor--daemon`, `gpg-agent`) is no member, nor are its descendants, so a shed never stops a shared daemon a member happened to start; `lease why` shows `skipped`. A group or session alone is no mark: every eve service, and Playwright's browser, leads its own. Restarting step S stops S's members first, so a resume needs no generation counter.
+A stamp is remembered until its process exits, so a process whose parent exits after a scan stays a member. On macOS that is every member a scan finds, persisted in `<root>/stamps.json` so a restarted daemon adopts them; on Linux it is the spawn's and the closure's (rule 4), in memory, since a spawned process's scope still names it after a restart. Neither is journaled. An executable listed in machine config's `[members] skip` (by absolute path, such as `watchman`, `git fsmonitor--daemon`, `gpg-agent`) is no member, nor are its descendants, so a shed never stops a shared daemon a member happened to start; `lease why` shows `skipped`. A group or session alone is no mark: every eve service, and Playwright's browser, leads its own. Restarting step S stops S's members first, so a resume needs no generation counter.
 
 | Operation | macOS (LaunchAgent, launchd `Sockets`) | Linux (`lease.socket`, `lease.service`, linger) |
 |---|---|---|
 | Spawn | `fork`, `setsid`, `exec`, `TMPDIR` set; stamp from `proc_pidinfo` | `lease shim` blocks on a pipe, D-Bus `StartTransientUnit` makes `lease-<key>-<step>.scope` in `lease-<key>.slice` with `PIDs=[shim]`, then the shim `execve`s: in its scope before its first instruction |
 | Members | stamps, `TMPDIR` carriers (`KERN_PROCARGS2`), closure | the slice's `cgroup.procs`, `TMPDIR` carriers anywhere (`/proc/*/environ`), closure |
-| Kill | each member by verified stamp: `sig`, grace, `SIGKILL`, until none is left | `cgroup.kill` after `sig` and grace on the slice or scope (unprivileged, E2), then verified signals for carriers outside, such as a launcher's own `systemd-run` scopes. At delete, stop `lease-<key>.slice`, which otherwise stays active while empty (P5) |
-| Watch | `kqueue NOTE_EXIT`, rescan when the leader exits | pidfd; `cgroup.events`; `memory.events` `oom_kill` |
+| Kill | `platform.Kill`, both OSes: `sig` to each member by verified stamp, members born meanwhile included, grace, then `SIGKILL` until none is left, failing 5 s on | the same loop; before each round of `SIGKILL`, `cgroup.kill` on the slice or scope when it holds only members (unprivileged, E2), so carriers outside, such as a launcher's own `systemd-run` scopes, get verified signals only. At delete, stop `lease-<key>.slice`, which otherwise stays active while empty (P5) |
+| Watch | its own child by the reap; an adopted process by `kqueue NOTE_EXIT`, its start time polled when the kernel refuses the registration | its own child by the reap; an adopted process by pidfd, then its start time; `memory.events` `oom_kill` |
 | ListenerOf | each given process's fds (`PROC_PIDLISTFDS`), then `proc_pidfdinfo` on its sockets | each given process's socket inodes (`/proc/<pid>/fd`), matched against one `NETLINK_SOCK_DIAG` dump per family filtered to `TCP_LISTEN` (P1: `/proc/net/tcp` grows with the machine's rows and crossed 2 ms at about 5,000) |
 | Clone | `clonefile(2)`: `cow` | plain copy (ext4 has no reflink on OVH, measured) |
+| CPU, CallCPU | `host_statistics` `HOST_CPU_LOAD_INFO`; per member `proc_pid_rusage` (self and reaped children), mach units by `mach_timebase_info`. One sample over 20 members: 3 to 8 ms, the process-table scan dominating (measured, 1,600 processes, load 15 on 12 cores) | `/proc/stat`'s `cpu` line; per member `/proc/<pid>/stat`'s `utime`, `stime`, `cutime`, `cstime` |
 
 The Linux backend needs a systemd user manager, which OVH has. `lease setup` writes the activation units with the settings P5 needs: on the Mac a LaunchAgent with `Sockets`, `ThrottleInterval` 1, `AbandonProcessGroup` and no `KeepAlive`; on Linux `lease.socket` with `TriggerLimitIntervalSec=0` and `lease.service` with `StartLimitIntervalSec=0`. With the defaults, the Mac relaunch waits 10 s and the Linux socket fails after five quick idle exits until someone runs `reset-failed`.
 
 **Why a scope per step on Linux.** A scope has no main process. A launcher such as `pnpm -s sandbox up` exits 0, and the daemons it started stay in its scope (2/2, E2). A oneshot service without `RemainAfterExit` kills them at once; with it, it reads `active (exited)` after `cgroup.kill`, a state that lies. A dash in a slice name means nesting, so `lease-q8rt5.slice` is a child of `lease.slice` by name alone.
 
-**Ports.** The band is 20000 to 32767 everywhere, below both ephemeral ranges (macOS 49152 to 65535, OVH 32768 to 60999). A claim lives in the reducer only (I7). While a step is down nothing is bound, so a connection to a shed lease is refused at once (0.00 s, measured), where a bound, non-listening hold made it hang for 2 s and blocked no other binder on the Mac (review 1). If a foreign process took the port meanwhile, the resume moves it and prints `WARN` (E3: only then); a taken fixed port is `foreign`.
+**Ports.** The band is 20000 to 32767 everywhere, below both ephemeral ranges (macOS 49152 to 65535, OVH 32768 to 60999). A claim lives in the reducer only (I7). While a step is down nothing is bound, so a connection to a shed lease is refused at once (0.00 s, measured), where a bound, non-listening hold made it hang for 2 s and blocked no other binder on the Mac (review 1). A resume keeps every port. Moving one a foreign process took meanwhile, with a `WARN` (E3: only then), is not built. Today the resumed step fails, or I8 answers `foreign`. A taken fixed port is `foreign`.
 
 **What T3's scopes force on Linux** (lane C, read in T3's code). T3 stops an agent's `t3code-claude-*.scope` when its session ends and the whole agents slice when its server starts, so the CLI never forks a long-lived process: the daemon spawns every proc, launcher and `exec` into `lease.slice`, whose `CPUWeight` comes from machine config (`[linux] slice_weight`, set to match the agents' weight on OVH). A `systemd-run --scope` from inside an agent's scope moves the launcher out, and stopping that scope leaves the daemons alive (E2). `lease run`'s command stays in the agent's scope on purpose, under T3's memory cap; an `exec`'s command leaves it, bounded by its CLI's life.
 
@@ -701,12 +761,12 @@ Each file in `recipes/` parses with `tomllib`. Line counts are `wc -l`, then con
 | F1 kills of another's processes | No name or port is a kill target (I3). `lease why` answers whose a thing is. The kill guard refuses raw kills of another owner's leased process. A cluster per lease and per call, so tests cannot drop another's databases. Shared daemons are skipped by membership | Raw kills of processes no lease owns |
 | F2 lifetime tied to the shell, harness or T3 | Long-lived processes run in lease's own units, outside every agent tree. Owner liveness is a durable record, so a usage-limit pause or a T3 restart is Active. A daemon restart ends no call. T3's kills, emulated from its code, left lease's processes alone 3/3 per OS (P5) | A genuine T3 restart is still unrun; unit L9 runs it |
 | F3 orphans and leaks | Every leased thing has an owner whose end sheds and then deletes it (L1), re-read in batches while the daemon runs. `lease run` and `exec` stop their call's leftovers, including a timed-out test's Chrome. Postgres IPC is recorded and reclaimed | Processes started by hand |
-| F4 port collisions, wrong server | Band ports, unique (I7); a shed lease's ports are unbound, so connections are refused at once. Every probed port and exported URL checked at `READY` and on reuse (I8). The `serves` warning | A URL an agent kept from before a port moved; a fresh `get` is always checked |
+| F4 port collisions, wrong server | Band ports, unique (I7); a shed lease's ports are unbound, so connections are refused at once. Every probed port and exported URL checked at `READY` and on reuse (I8). The `serves` warning | A URL an agent kept to a shed lease's port that a foreign process then took; a fresh `get` is always checked |
 | F5 shared Docker VM stop, context switch, resize | No shared VM: each Mac container is its own VM, sized by its request. No driver touches the Docker context | Raw `colima` or `docker context use` |
 | F6 VM and container leaks | Labelled objects, destroyed by label reread. Memory and disk return to macOS at removal | Hand-made containers |
 | F7 wrong Postgres version or setup | `major` required; package binaries; extensions checked; I9; exact `max_connections`; short sockets; migrations as a keyed template | CI's 16 against 17 until eve's CI moves |
 | F8 app stack identity and isolation | A state home per lease; holds for other owners; `--for root` | A `--for root` lease after its creator's worktree is removed |
-| F9 overload | One opt-in quiet grant, admission per call tree, `LOAD=` on every result | Outside load; lane A rules out gating on it |
+| F9 overload | One opt-in quiet grant for timings, bounded both ways (light waits at most 30 s, a hold lasts at most 30 min), admission per call tree, each run's CPU recorded, `LOAD=` on every result | Outside load gates nothing |
 | F10 disk leaks | Per-call and per-lease `TMPDIR` removed at end or shed; homes at delete; templates capped at three per family; `--platform` (33.8 against 5.3 GiB) | Tool caches and Playwright outputs (out of scope) |
 | F11 slow cold starts after cleanup | A shed keeps data until the delete confirm; eve's graceful `stop` keeps its resume marker, before a shed and before a restart; new databases are clones | A cold start after a real delete, by design, including a settled thread reopened after its leases were deleted (Edo's ruling) |
 | F12 cleanup of something in use | Holds keep a lease for every user; `stop` and `rm` refused while held; a `get` during teardown resumes; no input rerun under another user | Playwright's browser GC setting |
@@ -754,7 +814,9 @@ The fixer never runs `lease` (Edo's ruling). Five facts read in eve's `scripts/f
 
 Estimates (guess), Go, excluding tests: core reducer 1,150; recipe, plan and hooks 550; world (executor, redo log, ports, owner batches, templates, idle exit, client API, call re-attach) 1,300; platforms 520 (macOS) and 480 (Linux); CLI and server 850. **Core total ≈ 4,850.** Kinds and drivers: `pg` 500, `container` 800. `lease-t3` 900, in the lease repo as its own binary, outside the core. DST harness 1,900. In eve: the seam is a move; the `lease` adapter ≈200 lines.
 
-Concepts an implementer holds: **lease, owner, hold, call, phase, grade, step, mark, plan, quiet, template**: eleven. An agent holds a lease, its name and eight verbs; a sandbox holds five methods. Against v1's 13 resource kinds, 4 grades, 10 states, 3 slots, router, socket proxy, pins, reclaim, cache API, Swift helper, shared VM lifecycle and legacy mode, this design has 2 kinds, 3 grades, 7 states, 1 slot and no lifecycle timer.
+Measured at 35df076 (3 Dec), in Go lines without `_test.go` files, blanks and comments included. `core` (reducer, recipe, admission) 5,849; `journal` and `world` 1,623; `platform` 725 shared, 1,283 macOS, 1,418 Linux; CLI and daemon (`cmd/lease`, `daemon` and its packages, `config`, `wire`, `probe`, `kind`, `owner`) 8,445. **Core total 19,343.** `pg` 1,624; `container` 1,530 with both drivers; `lease-t3` 1,418 with its hooks and installer; DST harness 3,757; the fake platform, the shared suites and the check scripts 5,766. `_test.go` files add 11,389. Every count is `git grep -c '' <commit> -- '*.go' ':!docs/research'`, summed per package.
+
+Concepts an implementer holds: **lease, owner, hold, call, phase, grade, step, mark, plan, quiet, template**: eleven. An agent holds a lease, its name and eight verbs; a sandbox holds five methods. Against v1's 13 resource kinds, 4 grades, 10 states, 3 slots, router, socket proxy, pins, reclaim, cache API, Swift helper, shared VM lifecycle and legacy mode, this design has 2 kinds, 3 grades, 7 states (10 as built: the listener check, the added procs' stops and the folder's removal have their own), 1 slot and no lifecycle timer.
 
 ---
 
@@ -816,11 +878,11 @@ What else is unmeasured sits in its unit's check: fsync on OVH's NVMe (L2), temp
 | **A kill-only shed, or a restart that kills a launcher's processes** | eve then restarts clean and loses threads, sign-ins and blobs (E5) |
 | **`lease.toml` from a git ref, parsers for old majors** | Clean break (Edo's ruling) |
 | **A token or environment variable for client auth** | Peer credentials plus membership identify a caller exactly, with nothing to leak or forget |
-| **Any lifecycle timer: TTLs, heartbeats, idle detection, a VM grace** | A timer reaps paused agents and approximates what the owner's record states exactly. Bounds on one operation (`ready_within`, `stop_within`, `--max`) are not lifecycle timers, nor is the Mac daemon's 1 s floor, which launchd's throttle imposes (P5) |
+| **Any lifecycle timer: TTLs, heartbeats, idle detection, a VM grace** | A timer reaps paused agents and approximates what the owner's record states exactly. Bounds on one operation (`ready_within`, `stop_within`, `--max`, `LightWaitMax`, `QuietHoldMax`) are not lifecycle timers, nor is the Mac daemon's 1 s floor, which launchd's throttle imposes (P5), nor the CPU sampler, which runs only while a call is open, since no OS event says what a call used |
 | **Out-of-process providers; recipes as code; plug-ins that destroy** | The label check must sit where the deletion happens, and teardown must not need the plug-in that made a thing |
 | **Repo code at delete** | Up to 120 s, at whatever commit the checkout is now on |
 | **`lease run` inside lease's units** | The work that ran away (tests, `tsgo`) would leave T3's capped slice |
-| **Memory caps, memory-demand stops, start and heavy queues, load gating** | Edo's rule; no measured benefit; a text cap once cost a 46-minute wait (A) |
+| **Memory caps, memory-demand stops, start and heavy queues, CPU or load gating** | Edo's rule; no measured benefit; a text cap once cost a 46-minute wait (A) |
 | **A `*.localhost` router; a Docker socket proxy** | I8 checks URLs at every `get`; the leaks in evidence are of containers `lease` labels itself |
 | **Copy-on-write checkout clones; disk reclaim; cache stores** | No reflink on OVH; zero host `ENOSPC` (A); templates are the only store |
 | **A VM per lease, a fork verb, memory suspend, wake-on-request** | No failure in evidence needs them; a suspend that keeps memory frees nothing, and wake-on-request needs a linger timer |
@@ -839,7 +901,7 @@ What else is unmeasured sits in its unit's check: fsync on OVH's NVMe (L2), temp
 | 5 | One wrong `ended` refuses new leases forever; reads milliseconds apart | `State.Ended` is gone; only a delete commit is final (I6). The confirm needs a later batch triggered by an outside event. `ended` only for settled or deleted threads, and shadow mode first (§2.2, §5.3) |
 | 6 | A start that never readies blocks quiet, waiters and idle exit | `ready_within` on every step, default 600 s, at most 3600 (I16); P4's slowest start doubled is 247 s; G1's cold gtm seed took up to 594 s, so pg's `ready_within` param raises a template's bound |
 | 7 | Leases of ended owners leak while the daemon runs | Owner batches on every CLI connection, hint and transition, off the command path (§5.3, L1) |
-| 8 | Mac port holds block nothing and make connections hang | Holds dropped on both platforms; claims live in the reducer; resume moves a taken port with `WARN` (§6) |
+| 8 | Mac port holds block nothing and make connections hang | Holds dropped on both platforms; claims live in the reducer; a resume keeps its ports, and moving a taken one with `WARN` is not built (§6) |
 | 9 | Killing Postgres leaks SysV memory; 32 segments | `INT` before any kill, `lease rm` included; the cluster's IPC ids recorded at ready and reclaimed by verified id (§5.1, P2) |
 | 10 | eve's `--launchd` heal revives killed processes | eve refuses `--launchd` inside a lease; `lease doctor` lists launchd jobs naming a lease folder (§5.4, §9) |
 | 11 | `lease run <recipe>` shares one cluster between parallel runs | A recipe in `lease run` makes a per-call lease unless `name=` is given (§4.1) |
@@ -848,7 +910,7 @@ What else is unmeasured sits in its unit's check: fsync on OVH's NVMe (L2), temp
 | 14 | Stage 2 needs the no-systemd backend §9.2 rejects | The fixer does not run `lease`; it keeps eve's `self` path unchanged (§9.3) |
 | 15 | Stages delete what the Academy runs before the harness exists | Reordered: harness and seam first, `lease` alongside, eve's client path last; `self` loses nothing, and gtm, with no production user, deletes its mechanism in the same unit as its client (§14) |
 | 16 | Stage 4 needs teammates to install `lease` | Lease-less machines use `self`; no human needs `lease` (§9.3) |
-| 17 | macOS membership blind spots; closure overrides a call mark | A readable `TMPDIR` always wins; stamps remembered until exit and journaled. A process born and orphaned between scans: accepted (risk 4) |
+| 17 | macOS membership blind spots; closure overrides a call mark | A readable `TMPDIR` always wins; stamps remembered until exit, on the Mac in `stamps.json`, never journaled (§6). A process born and orphaned between scans: accepted (risk 4) |
 | 18 | The mark captures shared daemons | `[members] skip` in machine config; `lease why` shows `skipped` (§6) |
 | 19 | A ready `get` will not fit 10 ms | Members' own sockets only; input hashes cached by stat; p50 ≤ 10, p99 ≤ 20 ms; I8 runs on every reuse, with `sock_diag` on Linux (P1, §6) |
 | 20 | `get <recipe>` during `Deleting` contradicts I7 | The name frees at the delete commit; the new lease gets a fresh key (I7) |
@@ -890,7 +952,7 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 **L1. Core reducer and deterministic simulation.** Needs nothing. Size: 1,700 (reducer 1,150; recipe parsing and plan freezing 550) plus 1,900 of DST.
 - Builds: the `core` package of §2 and §3, pure, with `go-sumtype` over every sealed interface, and the DST with fake platform, drivers, clients and owner sources.
 - Riskiest assumption: seven states, three grades and the epoch express every teardown race with no further state. Killed early by: the DST's schedules for a `get` at every teardown stage and an Ended misread that corrects itself, written before any other fault.
-- Check: 10,000 seeds green; a script that removes each guard of I1 to I16 in turn shows a seed failing for each; `core` imports no I/O package.
+- Check: 10,000 seeds green; a script that removes each guard of I1 to I19 in turn shows a seed failing for each; `core` imports no I/O package.
 
 **L2. Journal and executor.** Needs L1. Size: 700.
 - Builds: the redo log, `plan.json`, the executor with its fsync before a destructive effect or a new driver object, and L2's reconcile pass.
@@ -926,7 +988,7 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 - Builds: the eight verbs, `lease-client/1`, `lease setup` and `lease doctor`, with `lease-t3` attached in shadow mode: its answers are journaled, and grades ignore them.
 - Riskiest assumption: a ready `get` of eve's sandbox fits p50 ≤ 10 ms and p99 ≤ 20 ms. Killed early by: wiring the ready `get` end to end first and benching it before any other verb.
 - Check, the real-OS suite on both machines: the daemon `SIGKILL`ed at every fault point, during a `lease run` and an `exec` included, with leases and calls adopted and no command killed; a CLI killed mid-`exec` leaves no process of its call; a shed port refuses at once; eve's and gtm's recipes from `recipes/`, copied into scratch checkouts, start, shed and resume, and a degraded eve lease recovers by `stop` then `up` with its data; `[spawn] drop_env` holds; zero processes with nothing leased; the ready `get` bench.
-- Known gap from L3 (1 Dec): a call's leftovers can't be killed through §6's ten operations, since `Kill` takes a lease key while `core.StopCall` needs everything carrying the call's mark. L8 adds a `Kill` by mark (or an eleventh operation) on both platforms, in the shared conformance suite.
+- Known gap from L3 (1 Dec): a call's leftovers can't be killed through §6's ten operations, since `Kill` takes a lease key while `core.StopCall` needs everything carrying the call's mark. L8 adds a `Kill` by mark (or an eleventh operation) on both platforms, in the shared conformance suite. Built: `KillCall`, which also takes the call's recorded process groups.
 - Known gaps from L6 (1 Dec, `docs/container.md`): `Kind.Owner` lists through the engine's CLI, 60 to 103 ms on the Mac and 21 to 27 ms on Docker, over a ready `get`'s budget, so L8 answers I8 from a cache of its own objects' ports; the core's I8 check reads loopback ports only, so a container address after the Mac's fallback goes unchecked until `CheckListeners` carries addresses; `lease setup` installs Apple `container` and its kernel.
 - Client requirement (Edo, 30 Nov): Daedalus, the film pipeline in Amoreg-AI/amoreg-academy `studio/`, relies on `lease run --quiet` for its takes and timing runs. Check: a 4-minute quiet call that runs `academy up`, the eve sandbox, a Chrome and ffmpeg inside its tree finishes without waiting on itself (I15), while renders started as `lease run` without `--quiet` wait for it. A render started outside `lease` is outside load: it is stamped in `LOAD=`, never held off.
 

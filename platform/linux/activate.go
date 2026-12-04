@@ -11,7 +11,8 @@ import (
 )
 
 // Listener is the socket systemd passed to this activation (LISTEN_FDS,
-// LISTEN_PID), fd 3. The variables are cleared so no child inherits them.
+// LISTEN_PID), fd 3. The variables are cleared and fd 3 is closed once
+// duplicated close-on-exec, so no child inherits either.
 func Listener() (*net.UnixListener, error) {
 	pid, fds := os.Getenv("LISTEN_PID"), os.Getenv("LISTEN_FDS")
 	os.Unsetenv("LISTEN_PID")
@@ -20,7 +21,9 @@ func Listener() (*net.UnixListener, error) {
 	if pid != strconv.Itoa(os.Getpid()) || fds != "1" {
 		return nil, fmt.Errorf("not socket-activated (LISTEN_PID=%q LISTEN_FDS=%q)", pid, fds)
 	}
-	ln, err := net.FileListener(os.NewFile(3, "activation"))
+	f := os.NewFile(3, "activation")
+	defer f.Close()
+	ln, err := net.FileListener(f)
 	if err != nil {
 		return nil, err
 	}

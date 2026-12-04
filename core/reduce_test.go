@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -172,7 +173,7 @@ ready = "cmd:probe --port ${port.web}"
 		}
 		if p, ok := start.Step.(Proc); ok {
 			argv := p.Ready.(ProbeCmd).Argv
-			if got := argv[len(argv)-1]; got != "20000" {
+			if got := argv[len(argv)-1].String(); got != "20000" {
 				t.Fatalf("the probe's port is %q, want 20000", got)
 			}
 			return
@@ -192,7 +193,7 @@ func TestObjectSpecOutputsAndWarn(t *testing.T) {
 			Dir{Name: "scratch", Class: Scratch}, Dir{Name: "data", Class: Data}, Port{Name: "web"},
 			Object{Name: "ctr", Driver: "fake", Spec: []byte(`{"host":"${port.web}","data":"${dir.data}","cmd":["sh","-c","exec httpd -p ${PORT} -h ${dir.data}"],"literal":"a \"quoted\" ${"}`), ReadyWithin: 120},
 		},
-		Exports: []Export{{Key: "addr.web", Value: "${out.addr.web}"}, {Key: "id", Value: "${out.id}"}},
+		Exports: []Export{{Key: "addr.web", Value: MustWord("${out.addr.web}")}, {Key: "id", Value: MustWord("${out.id}")}},
 	}
 	s := NewState()
 	owner, _ := ParseOwner("t3:thread/x")
@@ -223,11 +224,11 @@ func TestObjectSpecOutputsAndWarn(t *testing.T) {
 		default:
 		}
 	}
-	if rep == nil || rep.Code != OK {
+	if rep == nil || rep.Refusal != nil {
 		t.Fatalf("reply %+v", rep)
 	}
-	want := []EnvVar{{"LEASE", "s3-k2345"}, {"addr.web", "192.168.64.5:8080"}, {"id", "lease-k2345-ctr"}}
-	if !slices.Equal(rep.Exports, want) || !slices.Equal(rep.Warn, []string{"s3-k2345 serves on its container address 192.168.64.5"}) {
+	want := []EnvVar{{"LEASE", Text("s3-k2345")}, {"addr.web", Text("192.168.64.5:8080")}, {"id", Text("lease-k2345-ctr")}}
+	if !reflect.DeepEqual(rep.Exports, want) || !slices.Equal(rep.Warn, []string{"s3-k2345 serves on its container address 192.168.64.5"}) {
 		t.Fatalf("exports %v warn %v", rep.Exports, rep.Warn)
 	}
 }

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"fmt"
 	"slices"
 )
 
@@ -55,7 +54,10 @@ func (r *red) apply(in Input) {
 		r.outside()
 		r.open(in)
 	case End:
+		r.clock(in.Now)
 		r.end(in.Call)
+	case Tick:
+		r.clock(in.Now)
 	case Hint:
 		r.outside()
 	case Busy:
@@ -63,6 +65,7 @@ func (r *red) apply(in Input) {
 			s.busy[p] = true
 		}
 	case Expired:
+		r.clock(in.Now)
 		r.expire(in.Req)
 	case Client:
 		r.clock(in.Now)
@@ -79,11 +82,27 @@ func (r *red) apply(in Input) {
 		}
 	case Stopped:
 		if l := s.Leases[in.ID]; l != nil {
+			if in.Err != nil { // guard:L1
+				r.stopFailed(l, in.Index, *in.Err)
+				break
+			}
 			r.stopped(l, in.Index)
 		}
 	case Deleted:
 		if l := s.Leases[in.ID]; l != nil {
+			if in.Err != nil { // guard:L1
+				r.deleteFailed(l, in.Index, *in.Err)
+				break
+			}
 			r.deleted(l, in.Index)
+		}
+	case Removed:
+		if l := s.Leases[in.ID]; l != nil {
+			if in.Err != nil { // guard:L1
+				r.removeFailed(l, *in.Err)
+				break
+			}
+			r.leaseRemoved(l)
 		}
 	case Dropped:
 		r.dropped(in.Effect)
@@ -110,14 +129,29 @@ func (r *red) apply(in Input) {
 		}
 	case AddedStopped:
 		if l := s.Leases[in.ID]; l != nil {
+			if in.Err != nil { // guard:L1
+				r.addedStopFailed(l, in.Name, *in.Err)
+				break
+			}
 			r.addedStopped(l, in)
 		}
 	case CallStopped:
+		rec, ok := s.ending[in.Call]
+		if !ok {
+			rec = Call{ID: in.Call, Admission: Light{}}
+		}
+		if in.Err != nil { // guard:L1
+			rec.Stuck = in.Err // the record stays, so an outside event or the next start stops it again
+			s.ending[in.Call] = rec
+			r.calls = append(r.calls, JournalCall{Call: rec})
+			break
+		}
+		delete(s.ending, in.Call)
 		r.calls = append(r.calls, Tombstone{Call: in.Call})
 	case ExecStarted:
 		if req, ok := s.CallWaits[in.Call]; ok {
 			delete(s.CallWaits, in.Call)
-			r.reply(Reply{Req: req, Code: OK})
+			r.reply(Reply{Req: req})
 		}
 	}
 }
@@ -163,11 +197,20 @@ func (r *red) outside() { r.trig, r.trigOut = true, true }
 
 func (r *red) reply(rep Reply) { r.replies = append(r.replies, rep) }
 
-func (r *red) refuse(req ReqID, id LeaseID, code Code, format string, a ...any) {
+// refuse answers req with a refusal of class c about lease id, if anyone
+// asked.
+func (r *red) refuse(req ReqID, id LeaseID, c Class, format string, a ...any) {
+	rf := Refuse(c, format, a...)
+	rf.Lease = id
+	r.refuseWith(req, rf)
+}
+
+// refuseWith answers req with rf, about its lease, if anyone asked.
+func (r *red) refuseWith(req ReqID, rf *Refusal) {
 	if req == 0 {
 		return
 	}
-	r.reply(Reply{Req: req, Lease: id, Code: code, Line: fmt.Sprintf(format, a...)})
+	r.reply(Reply{Req: req, Lease: rf.Lease, Refusal: rf})
 }
 
 func (r *red) flush() []Effect {
@@ -231,7 +274,7 @@ func sortedLeases(s *State) []*Lease {
 
 func kindOf(st LeaseState) string {
 	switch st.(type) {
-	case Starting:
+	case Starting, Checking:
 		return "starting"
 	case Ready:
 		return "ready"
@@ -239,11 +282,11 @@ func kindOf(st LeaseState) string {
 		return "degraded"
 	case Failed:
 		return "failed"
-	case Shedding:
+	case Shedding, SheddingAdded:
 		return "shedding"
 	case Shed:
 		return "shed"
-	case Deleting:
+	case Deleting, Removing:
 		return "deleting"
 	}
 	return ""
@@ -251,7 +294,7 @@ func kindOf(st LeaseState) string {
 
 // ---------- the release rule, applied ----------
 
-// settle applies the release rule to every lease and the quiet queue.
+// settle applies the release rule to every lease, then admission.
 // A shed can lower another lease's want (a holder lease shed), so it repeats
 // until nothing moves.
 func (r *red) settle() {
@@ -261,12 +304,15 @@ func (r *red) settle() {
 			if want(r.s, l) > GradeShed {
 				continue
 			}
-			switch l.State.(type) {
-			case Starting, Ready, Degraded, Failed:
+			switch st := l.State.(type) {
+			case Starting, Checking, Ready, Degraded, Failed:
+				if d, ok := st.(Degraded); ok && d.Cause.Kind == KindStopFailed {
+					continue // retried by retryStuck, never here: each failure would issue the next stop at once
+				}
 				before := kindOf(l.State)
 				r.shed(l)
 				moved = moved || kindOf(l.State) != before
-			case Shedding, Shed, Deleting:
+			case Shedding, SheddingAdded, Shed, Deleting, Removing:
 			}
 		}
 	}

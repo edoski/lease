@@ -7,12 +7,14 @@ package dst
 import (
 	"container/heap"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/journal"
+	"github.com/edoski/lease/kind"
 	"github.com/edoski/lease/world"
 )
 
@@ -60,16 +62,19 @@ type item struct {
 
 // Sim is one seeded run.
 type Sim struct {
-	Seed uint64
-	rng  *rand.Rand
-	now  core.Instant
-	seq  uint64
-	q    events
-	gen  uint64
-	x    *world.Executor // the real executor; nil while the daemon is down
-	st   *core.State     // its state; nil while the daemon is down
-	w    *World
-	disk *disk
+	Seed  uint64
+	rng   *rand.Rand
+	now   core.Instant
+	seq   uint64
+	q     events
+	gen   uint64
+	x     *world.Executor // the real executor; nil while the daemon is down
+	st    *core.State     // its state; nil while the daemon is down
+	w     *World
+	kinds *kind.Registry // the fake kinds (kinds.go)
+	disk  *disk
+
+	emitted, written int // records the reducer emitted and the journal took, since boot (I1)
 
 	meta     map[uint64]item             // queued effects, by the executor's sequence number
 	lastSeq  map[core.Queue]uint64       // the last effect each queue started, for its order
@@ -85,6 +90,7 @@ type Sim struct {
 	events int
 
 	launcherWaits map[core.LeaseID]core.Instant // a launcher's start waiting on its own spawn
+	wakes         map[core.Instant]bool         // admission deadlines a Tick is scheduled for
 
 	owners  map[core.OwnerURI]*owner
 	reqs    map[core.ReqID]*req
@@ -109,6 +115,11 @@ type Stats struct {
 	Rebuilt        int // leases rebuilt from plan.json
 	CallsFromMarks int // calls rebuilt from a mark with no record
 	Fsyncs         int
+	KillsFailed    int // stops and deletes whose kill failed, leaving the processes alive
+	EngineFailed   int // object stops and destroys the engine refused, leaving the objects
+	UrgentHolds    int // urgent quiet calls held
+	Disturbed      int // light runs let in beside a held quiet after LightWaitMax
+	Lapses         int // quiet holds lapsed at QuietHoldMax
 }
 
 func (a *Stats) Add(b Stats) {
@@ -119,6 +130,11 @@ func (a *Stats) Add(b Stats) {
 	a.Rebuilt += b.Rebuilt
 	a.CallsFromMarks += b.CallsFromMarks
 	a.Fsyncs += b.Fsyncs
+	a.KillsFailed += b.KillsFailed
+	a.EngineFailed += b.EngineFailed
+	a.UrgentHolds += b.UrgentHolds
+	a.Disturbed += b.Disturbed
+	a.Lapses += b.Lapses
 }
 
 // Config shapes one run.
@@ -136,8 +152,10 @@ func New(seed uint64, cfg Config) *Sim {
 		reqs:   map[core.ReqID]*req{}, calls: map[core.CallID]*cli{},
 	}
 	s.w = newWorld(s)
+	s.kinds, _ = kind.New(fakePG{s}, fakeContainer{}) // two names: it cannot fail
 	s.disk = &disk{s: s}
 	s.launcherWaits = map[core.LeaseID]core.Instant{}
+	s.wakes = map[core.Instant]bool{}
 	s.o = newOracle(s)
 	s.gen = 1
 	s.boot()
@@ -190,12 +208,13 @@ func (s *Sim) leaseByKey(k core.Key) (core.LeaseID, bool) {
 	if s.st == nil {
 		return "", false
 	}
-	for _, l := range sortedLeases(s.st) {
-		if l.Key == k {
-			return l.ID, true
+	var id core.LeaseID // the first by ID, with nothing sorted
+	for _, l := range s.st.Leases {
+		if l.Key == k && (id == "" || l.ID < id) {
+			id = l.ID
 		}
 	}
-	return "", false
+	return id, id != ""
 }
 
 // ---------- the daemon ----------
@@ -286,7 +305,9 @@ func (s *Sim) boot() {
 		s.disk.data = journal.Compact(leases, calls)
 		s.disk.durable = len(s.disk.data)
 	}
-	s.x = world.New(journal.NewLog(s.disk, int64(len(s.disk.data))), s.w, s, s)
+	s.emitted, s.written = 0, 0
+	s.x = world.New(records{journal.NewLog(s.disk, int64(len(s.disk.data))), s}, s.w, s,
+		world.Observer{Reduced: s.Reduced, Executed: s.Executed, Queued: s.Queued, Recovered: s.Recovered})
 	s.meta, s.flight, s.lastSeq = map[uint64]item{}, map[core.Queue]*item{}, map[core.Queue]uint64{}
 	s.replayed = map[core.LeaseID]core.Lease{}
 	for _, l := range leases {
@@ -296,10 +317,27 @@ func (s *Sim) boot() {
 	s.daemon(func() error { return x.Recover(leases, calls, s.w) })
 }
 
+// records is the daemon's journal, counting what it took.
+type records struct {
+	world.Journal
+	s *Sim
+}
+
+func (r records) Append(recs []core.Effect, sync bool) error {
+	err := r.Journal.Append(recs, sync)
+	if err == nil {
+		r.s.written += len(recs)
+	}
+	return err
+}
+
 // Run is the machine: one effect against the fake world.
 func (s *Sim) Run(j world.Job, done func(core.Input)) {
 	if s.crashPoint() {
 		panic(crashed{})
+	}
+	if s.written < s.emitted {
+		s.violate("I1", "%T handed on before %d records the reducer emitted were written", j.Effect, s.emitted-s.written)
 	}
 	q := core.QueueOf(j.Effect)
 	it, queued := s.meta[j.Seq]
@@ -355,6 +393,13 @@ func (s *Sim) Reduced(in core.Input, effs []core.Effect) {
 	}
 	// The reducer's decision is checked here, before its records and
 	// effects, so a crash between them does not skip the check.
+	for _, e := range effs {
+		switch e.(type) {
+		case core.JournalLease, core.JournalCall, core.Tombstone:
+			s.emitted++
+		default:
+		}
+	}
 	s.o.noteUses(in, effs) // before the effects are queued with the count
 	s.o.afterReduce(in, effs, s.before)
 	s.before = s.o.snapshot()
@@ -364,12 +409,27 @@ func (s *Sim) Executed(in core.Input, effs []core.Effect) {
 	if o, ok := in.(core.Open); ok {
 		// the daemon watches the call's CLI; a watch on a dead process fires at once
 		if c := s.calls[o.Call.ID]; c != nil && !c.proc.alive {
-			s.at(0, true, func() { s.deliver(core.End{Call: c.id}) })
+			s.at(0, true, func() { s.deliver(core.End{Call: c.id, Now: s.now}) })
 		}
 	}
 	if s.onReduce != nil && s.err == nil {
 		s.onReduce(in)
 	}
+	s.wake()
+}
+
+// wake is the daemon's admission timer: a Tick at the core's next
+// deadline (§4.4).
+func (s *Sim) wake() {
+	if s.st == nil {
+		return
+	}
+	at, ok := core.Deadline(s.st)
+	if !ok || s.wakes[at] {
+		return
+	}
+	s.wakes[at] = true
+	s.at(max(0, at-s.now), true, func() { s.deliver(core.Tick{Now: s.now}) })
 }
 
 func (s *Sim) Queued(j world.Job) {
@@ -400,7 +460,7 @@ func (s *Sim) Recovered(r world.Recovery, effs []core.Effect) {
 		delete(s.o.deleting, id) // its commit never reached the disk, nor did anything after it
 	}
 	replayed := make([]core.Lease, 0, len(s.replayed))
-	for _, id := range sortedKeys(replayedIDs(s.replayed)) {
+	for _, id := range slices.Sorted(maps.Keys(replayedIDs(s.replayed))) {
 		replayed = append(replayed, s.replayed[core.LeaseID(id)])
 	}
 	s.o.restarted(replayed, r.Observed, effs)
@@ -427,12 +487,28 @@ func (s *Sim) crash() {
 	}
 	s.logf("crash")
 	s.Stats.Crashes++
+	s.down()
+	s.at(s.dur(5, 200), false, s.restart)
+}
+
+// idleExit is the daemon exiting with nothing to supervise, and its next
+// activation at once.
+func (s *Sim) idleExit() {
+	if s.x == nil {
+		return
+	}
+	s.logf("idle exit")
+	s.down()
+	s.restart()
+}
+
+func (s *Sim) down() {
 	s.x, s.st = nil, nil
 	s.gen++
 	s.meta, s.flight = map[uint64]item{}, map[core.Queue]*item{}
 	s.launcherWaits = map[core.LeaseID]core.Instant{}
+	s.wakes = map[core.Instant]bool{}
 	s.o.flights = map[core.LeaseID]flight{}
-	s.at(s.dur(5, 200), false, s.restart)
 }
 
 // crashMachine is a power loss: the daemon dies, the disk keeps what was
@@ -450,7 +526,7 @@ func (s *Sim) crashMachine() {
 	for _, pid := range sortedPids(s.w.procs) {
 		s.w.exit(s.w.procs[pid])
 	}
-	for _, ref := range sortedKeys(s.w.objects) {
+	for _, ref := range slices.Sorted(maps.Keys(s.w.objects)) {
 		s.w.objects[ref].running = false
 	}
 }
@@ -464,6 +540,7 @@ func (s *Sim) restart() {
 		return // it died again during its reconcile; another restart follows
 	}
 	s.o.afterRecover()
+	s.wake()
 	// CLIs that were waiting retry; calls re-attach.
 	for _, id := range sortedReqs(s.reqs) {
 		r := s.reqs[id]
@@ -487,6 +564,8 @@ func kindOf(st core.LeaseState) string {
 	switch st := st.(type) {
 	case core.Starting:
 		return fmt.Sprintf("starting%d", st.Next)
+	case core.Checking:
+		return "checking"
 	case core.Ready:
 		return "ready"
 	case core.Degraded:
@@ -498,10 +577,17 @@ func kindOf(st core.LeaseState) string {
 			return fmt.Sprintf("shedding%d-resume", st.Next)
 		}
 		return fmt.Sprintf("shedding%d", st.Next)
+	case core.SheddingAdded:
+		if st.Resume {
+			return "shedding-added-resume"
+		}
+		return "shedding-added"
 	case core.Shed:
 		return "shed"
 	case core.Deleting:
 		return fmt.Sprintf("deleting%d", st.Next)
+	case core.Removing:
+		return "deleting-removing" // still Deleting for the oracle (I6)
 	}
 	return "?"
 }
@@ -516,6 +602,8 @@ func brief(in core.Input) string {
 		return fmt.Sprintf("%s #%d", in.ID, in.Index)
 	case core.Deleted:
 		return fmt.Sprintf("%s #%d", in.ID, in.Index)
+	case core.Removed:
+		return string(in.ID)
 	case core.Answers:
 		var parts []string
 		for u, a := range in.Got {
@@ -526,9 +614,11 @@ func brief(in core.Input) string {
 	case core.Use:
 		return fmt.Sprintf("%s by %s call %s req=%d", in.ID, in.Caller, in.Call, in.Req)
 	case core.Open:
-		return fmt.Sprintf("call %s exec %s quiet %v req=%d", in.Call.ID, in.Call.Exec, in.Quiet, in.Req)
+		return fmt.Sprintf("call %s exec %s ask %T%v req=%d", in.Call.ID, in.Call.Exec, in.Ask, in.Ask, in.Req)
 	case core.End:
 		return string(in.Call)
+	case core.Tick:
+		return fmt.Sprint(in.Now)
 	case core.Exited:
 		return fmt.Sprintf("%s %s", in.ID, in.Step)
 	case core.StartFailed:

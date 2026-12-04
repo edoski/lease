@@ -2,16 +2,15 @@ package core
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 )
 
 // Requests from CLIs: get, use, stop, rm, and --max.
 
-// exact are the fields a kind resolves that must equal what was asked (I9).
-var exact = []string{"major", "extensions", "image", "platform", "cpus", "memory", "max_connections"}
-
-func (r *red) byName(owner OwnerURI, name string) *Lease {
-	for _, l := range sortedLeases(r.s) {
+// ByName is owner's lease called name, deleting ones aside: at most one (I7).
+func ByName(s *State, owner OwnerURI, name string) *Lease {
+	for _, l := range sortedLeases(s) {
 		if l.Owner == owner && l.Name == name && !isDeleting(l) { // guard:I7
 			return l
 		}
@@ -19,26 +18,50 @@ func (r *red) byName(owner OwnerURI, name string) *Lease {
 	return nil
 }
 
-func isDeleting(l *Lease) bool { _, ok := l.State.(Deleting); return ok }
+// claimant is the id of what holds a port.
+func claimant(c Claim) string {
+	switch c := c.(type) {
+	case ClaimedByLease:
+		return string(c.ID)
+	case ClaimedByCall:
+		return string(c.ID)
+	}
+	return ""
+}
+
+func isDeleting(l *Lease) bool { return IsDeleting(l.State) }
+
+// deleteStuck: l's delete, of a step or of its folder, failed and waits
+// for a retry.
+func deleteStuck(l *Lease) bool {
+	switch st := l.State.(type) {
+	case Deleting:
+		return st.Stuck != nil
+	case Removing:
+		return st.Stuck != nil
+	case Starting, Checking, Ready, Degraded, Failed, Shedding, SheddingAdded, Shed:
+	}
+	return false
+}
 
 // create makes a lease in Starting, or refuses with a reply.
 func (r *red) create(req ReqID, owner OwnerURI, name, ident string, plan FrozenPlan, asked map[string]string, key Key) *Lease {
 	s := r.s
-	for _, f := range exact {
-		if v, ok := asked[f]; ok && plan.Resolved[f] != v { // guard:I9
-			r.refuse(req, "", Mismatch, "mismatch: %s=%s asked, %q resolved", f, v, plan.Resolved[f])
+	for _, f := range slices.Sorted(maps.Keys(asked)) { // the kind's exact fields
+		if v := asked[f]; plan.Resolved[f] != v { // guard:I9
+			r.refuse(req, "", ClassMismatch, "%s=%s asked, %q resolved", f, v, plan.Resolved[f])
 			return nil
 		}
 	}
 	id := newLeaseID(name, key)
 	if _, taken := s.Leases[id]; taken {
-		r.refuse(req, "", Refused, "refused: key %s is taken; rerun", key)
+		r.refuse(req, "", ClassRefused, "key %s is taken; rerun", key)
 		return nil
 	}
 	for _, st := range plan.Steps {
 		if p, ok := st.(Port); ok && p.Fixed != 0 {
 			if c, taken := s.Ports[p.Fixed]; taken { // guard:I7
-				r.refuse(req, "", Refused, "refused: port %d is claimed by %s%s", p.Fixed, c.Lease, c.Call)
+				r.refuse(req, "", ClassRefused, "port %d is claimed by %s", p.Fixed, claimant(c))
 				return nil
 			}
 		}
@@ -51,7 +74,7 @@ func (r *red) create(req ReqID, owner OwnerURI, name, ident string, plan FrozenP
 	for i, st := range plan.Steps {
 		l.Runs[i] = NotYet{}
 		if p, ok := st.(Port); ok && p.Fixed != 0 {
-			s.Ports[p.Fixed] = Claim{Lease: id}
+			s.Ports[p.Fixed] = ClaimedByLease{id}
 			l.Runs[i] = PortClaimed{Port: p.Fixed}
 		}
 	}
@@ -80,20 +103,20 @@ func (r *red) get(in Get) {
 	s := r.s
 	r.heard(in.Caller)
 	if in.Call != "" && s.Calls[in.Call] == nil {
-		r.refuse(in.Req, "", Refused, "refused: call %s is not open", in.Call)
+		r.refuse(in.Req, "", ClassRefused, "call %s is not open", in.Call)
 		return
 	}
 	if in.Owner != in.Caller && !in.Caller.IsZero() && phaseOf(s, in.Owner) == Ended {
-		r.refuse(in.Req, "", Refused, "refused: --for %s, which has ended; next: lease get without --for", in.Owner)
+		r.refuseWith(in.Req, &Refusal{Class: ClassRefused, Cause: fmt.Sprintf("--for %s, which has ended", in.Owner), Next: "lease get without --for"})
 		return
 	}
-	l := r.byName(in.Owner, in.Name)
+	l := ByName(r.s, in.Owner, in.Name)
 	if l == nil {
 		if l = r.create(in.Req, in.Owner, in.Name, in.Ident, in.Plan, in.Asked, in.Key); l == nil {
 			return
 		}
 	} else if l.Ident != in.Ident {
-		r.refuse(in.Req, l.ID, Refused, "conflict: %s was made with %q", l.ID, l.Ident)
+		r.refuse(in.Req, l.ID, ClassConflict, "%s was made with %q", l.ID, l.Ident)
 		return
 	}
 	// A get holds the lease only for its call; past it, the owner alone
@@ -101,7 +124,7 @@ func (r *red) get(in Get) {
 	if in.Call != "" {
 		r.holdByCall(l, in.Call)
 	}
-	r.use(l, Wait{Req: in.Req}, in.Inputs, in.Caller, in.Call)
+	r.use(l, GetWait{Req: in.Req}, in.Inputs, in.Caller, in.Call)
 }
 
 func (r *red) useByID(in Use) {
@@ -109,15 +132,15 @@ func (r *red) useByID(in Use) {
 	r.heard(in.Caller)
 	l := s.Leases[in.ID]
 	if l == nil {
-		r.refuse(in.Req, in.ID, Refused, "gone: %s does not exist", in.ID)
+		r.refuse(in.Req, in.ID, ClassGone, "%s does not exist", in.ID)
 		return
 	}
 	if in.Call != "" && s.Calls[in.Call] == nil {
-		r.refuse(in.Req, in.ID, Refused, "refused: call %s is not open", in.Call)
+		r.refuse(in.Req, in.ID, ClassRefused, "call %s is not open", in.Call)
 		return
 	}
 	if isDeleting(l) { // guard:I6
-		r.refuse(in.Req, l.ID, Refused, "gone: %s is being deleted", l.ID)
+		r.refuse(in.Req, l.ID, ClassGone, "%s is being deleted", l.ID)
 		return
 	}
 	if !in.Caller.IsZero() && in.Caller != l.Owner {
@@ -126,7 +149,7 @@ func (r *red) useByID(in Use) {
 	if in.Call != "" {
 		r.holdByCall(l, in.Call)
 	}
-	r.use(l, Wait{Req: in.Req}, in.Inputs, in.Caller, in.Call)
+	r.use(l, GetWait{Req: in.Req}, in.Inputs, in.Caller, in.Call)
 }
 
 func (r *red) hold(l *Lease, h Holder) {
@@ -164,8 +187,9 @@ func (r *red) holdByCall(l *Lease, c CallID) {
 }
 
 // use is every use of a lease: a get, a run, an exec, a dependent starting.
-// It bumps the epoch, so a queued teardown effect is dropped (I4).
-func (r *red) use(l *Lease, w Wait, inputs map[string]Hash, caller OwnerURI, call CallID) {
+// It bumps the epoch, so a queued teardown effect is dropped (I4). w waits
+// on the lease; a dependent's use passes nil.
+func (r *red) use(l *Lease, w Waiter, inputs map[string]Hash, caller OwnerURI, call CallID) {
 	l.LastUse = r.s.now
 	r.bump(l)
 	j := -1
@@ -173,15 +197,23 @@ func (r *red) use(l *Lease, w Wait, inputs map[string]Hash, caller OwnerURI, cal
 		j = r.changedJob(l, inputs)
 	}
 	rerun := j >= 0
+	warn := ""
 	if rerun && r.othersUsing(l, caller, call) { // guard:I4
-		w.Warn = fmt.Sprintf("%s job %s inputs changed; rerun when free (held by another user)", l.ID, l.Plan.Steps[j].StepName())
+		warn = fmt.Sprintf("%s job %s inputs changed; rerun when free (held by another user)", l.ID, l.Plan.Steps[j].StepName())
 		rerun = false
 	}
-	if w.Req != 0 || w.Call != "" {
+	if g, ok := w.(GetWait); ok {
+		g.Warn = warn
+		if rd, ready := l.State.(Ready); ready && !rerun {
+			g.ReadyAt = rd.At
+		}
+		w = g
+	}
+	if w != nil {
 		r.s.Waits[l.ID] = append(r.s.Waits[l.ID], w)
 	}
 	switch st := l.State.(type) {
-	case Starting:
+	case Starting, Checking:
 	case Ready:
 		if rerun {
 			r.rerun(l, j)
@@ -191,8 +223,11 @@ func (r *red) use(l *Lease, w Wait, inputs map[string]Hash, caller OwnerURI, cal
 	case Shedding:
 		st.Resume = true
 		r.set(l, st)
+	case SheddingAdded:
+		st.Resume = true
+		r.set(l, st)
 	case Failed:
-		if highestUp(l) >= 0 {
+		if running(l) {
 			return // the cleanup's stops finish first; the waiter starts it then
 		}
 		r.next(l)
@@ -246,39 +281,43 @@ func (r *red) rerun(l *Lease, j int) {
 }
 
 func (r *red) stop(in Stop) {
-	l := r.s.Leases[in.ID]
-	if l == nil || isDeleting(l) {
-		r.refuse(in.Req, in.ID, Refused, "gone: %s", in.ID)
-		return
+	if l := r.ownerEnds(in.Req, in.ID, in.Caller); l != nil {
+		r.shed(l)
+		r.reply(Reply{Req: in.Req, Lease: l.ID})
 	}
-	if in.Caller != l.Owner {
-		r.refuse(in.Req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
-		return
-	}
-	if held(r.s, l) { // guard:I4
-		r.refuse(in.Req, l.ID, Refused, "refused: %s is held", l.ID)
-		return
-	}
-	r.shed(l)
-	r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Line: "shedding"})
 }
 
 func (r *red) rm(in Rm) {
-	l := r.s.Leases[in.ID]
-	if l == nil || isDeleting(l) {
-		r.refuse(in.Req, in.ID, Refused, "gone: %s", in.ID)
-		return
+	if l := r.s.Leases[in.ID]; l != nil && in.Caller == l.Owner {
+		if deleteStuck(l) {
+			r.reissue(l) // the owner retries the delete that failed
+			r.reply(Reply{Req: in.Req, Lease: l.ID})
+			return
+		}
 	}
-	if in.Caller != l.Owner {
-		r.refuse(in.Req, l.ID, Refused, "refused: %s is owned by %s", l.ID, l.Owner)
-		return
+	if l := r.ownerEnds(in.Req, in.ID, in.Caller); l != nil {
+		r.commitDelete(l)
+		r.reply(Reply{Req: in.Req, Lease: l.ID})
+	}
+}
+
+// ownerEnds is the lease a stop or an rm may end: one not being deleted,
+// asked by its owner, that nothing holds. Otherwise it refuses and is nil.
+func (r *red) ownerEnds(req ReqID, id LeaseID, caller OwnerURI) *Lease {
+	l := r.s.Leases[id]
+	if l == nil || isDeleting(l) {
+		r.refuse(req, id, ClassGone, "%s", id)
+		return nil
+	}
+	if caller != l.Owner {
+		r.refuse(req, l.ID, ClassRefused, "%s is owned by %s", l.ID, l.Owner)
+		return nil
 	}
 	if held(r.s, l) { // guard:I4
-		r.refuse(in.Req, l.ID, Refused, "refused: %s is held", l.ID)
-		return
+		r.refuse(req, l.ID, ClassRefused, "%s is held", l.ID)
+		return nil
 	}
-	r.commitDelete(l)
-	r.reply(Reply{Req: in.Req, Lease: l.ID, Code: OK, Line: "removed " + string(l.ID)})
+	return l
 }
 
 func (r *red) expire(req ReqID) {
@@ -286,9 +325,9 @@ func (r *red) expire(req ReqID) {
 	for _, id := range sortedWaitIDs(s) {
 		ws := s.Waits[id]
 		for i, w := range ws {
-			if w.Req == req { // guard:I12
+			if reqOf(w) == req { // guard:I12
 				s.Waits[id] = slices.Delete(ws, i, i+1)
-				r.reply(Reply{Req: req, Lease: id, Code: StillWait, Line: "waiting: " + kindOf(s.Leases[id].State)})
+				r.refuse(req, id, ClassWaiting, "%s", kindOf(s.Leases[id].State))
 				return
 			}
 		}
@@ -296,10 +335,28 @@ func (r *red) expire(req ReqID) {
 	for c, q := range s.CallWaits {
 		if q == req {
 			delete(s.CallWaits, c)
-			r.reply(Reply{Req: req, Code: StillWait, Line: "waiting: quiet"})
+			if w, quiet := s.Calls[c].Admission.(QuietWaiting); quiet {
+				r.refuseWith(req, r.quietWaiting(s.Calls[c], w))
+				return
+			}
+			r.refuse(req, "", ClassWaiting, "quiet")
 			return
 		}
 	}
+}
+
+// reqOf is the request a waiter answers; an exec's is its call's.
+func reqOf(w Waiter) ReqID {
+	switch w := w.(type) {
+	case GetWait:
+		return w.Req
+	case SpawnWait:
+		return w.Req
+	case ReleaseWait:
+		return w.Req
+	case ExecWait:
+	}
+	return 0
 }
 
 func sortedWaitIDs(s *State) []LeaseID {

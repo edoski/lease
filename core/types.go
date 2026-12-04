@@ -5,6 +5,8 @@ package core
 
 import (
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -126,6 +128,9 @@ func (HeldByCall) holder()  {}
 type Instant int64 // microseconds, supplied by the daemon's clock
 type Seconds uint32
 
+// Add is t plus d.
+func (t Instant) Add(d Seconds) Instant { return t + Instant(d)*1_000_000 }
+
 type Lease struct {
 	ID      LeaseID
 	Name    string   // unique per owner among leases not committed to delete (I7)
@@ -152,9 +157,13 @@ type Added struct {
 
 type LeaseState interface{ leaseState() }
 
-// Starting: Runs[:Next] are up. Next == len(Steps) means the listener check
-// (I8) is in flight.
+// Starting: Runs[:Next] are up; step Next's start, or its need's
+// lowering, is in flight.
 type Starting struct{ Next int }
+
+// Checking: every step is up; the listener check (I8) is in flight.
+type Checking struct{}
+
 type Ready struct {
 	At   Instant
 	Load LoadStamp
@@ -181,38 +190,119 @@ type Shedding struct {
 	Resume bool
 }
 
+// SheddingAdded: the added procs' stops are in flight; they stop before
+// any step. Resume as Shedding's.
+type SheddingAdded struct{ Resume bool }
+
 // Shed: EndedSeen is 0, or the batch whose Ended read was journaled.
 type Shed struct{ EndedSeen uint64 }
 
-// Deleting: committed; no use can stop it now. Next == -1 means the lease
-// folder's removal is in flight.
-type Deleting struct{ Next int }
+// Deleting: committed; no use can stop it now. Step Next's delete is in
+// flight. Stuck: it failed; nothing after it runs until the next daemon
+// start or `lease rm` retries it.
+type Deleting struct {
+	Next  int
+	Stuck *Cause `json:",omitempty"`
+}
 
-func (Starting) leaseState() {}
-func (Ready) leaseState()    {}
-func (Degraded) leaseState() {}
-func (Failed) leaseState()   {}
-func (Shedding) leaseState() {}
-func (Shed) leaseState()     {}
-func (Deleting) leaseState() {}
+// Removing: committed, every step deleted; the lease folder's removal is
+// in flight. Stuck as Deleting's.
+type Removing struct {
+	Stuck *Cause `json:",omitempty"`
+}
 
-// Cause kinds: "exit", "probe", "oom", "job", "foreign", "toolchain",
-// "not-ready", "checkout-gone", "need", "mismatch".
-type Cause struct{ Kind, Line string }
+func (Starting) leaseState()      {}
+func (Checking) leaseState()      {}
+func (Ready) leaseState()         {}
+func (Degraded) leaseState()      {}
+func (Failed) leaseState()        {}
+func (Shedding) leaseState()      {}
+func (SheddingAdded) leaseState() {}
+func (Shed) leaseState()          {}
+func (Deleting) leaseState()      {}
+func (Removing) leaseState()      {}
+
+// Cause is why a step failed, or why its stop left something running.
+type Cause struct {
+	Kind CauseKind
+	Line string
+	Next string `json:",omitempty"` // the command that fixes it, when the cause knows one; else its class's
+}
+
+// CauseKind names a cause; its string is journaled.
+type CauseKind string
+
+const (
+	KindExit          CauseKind = "exit"          // it exited
+	KindOOM           CauseKind = "oom"           // the kernel killed it for memory
+	KindProbe         CauseKind = "probe"         // its readiness probe is wrong
+	KindNotReady      CauseKind = "not-ready"     // not ready within its bound
+	KindJob           CauseKind = "job"           // a job or a lease step failed
+	KindNeed          CauseKind = "need"          // a need's lease failed or would not lower
+	KindToolchain     CauseKind = "toolchain"     // a program is gone since the lease started
+	KindForeign       CauseKind = "foreign"       // something outside the lease serves its port
+	KindMismatch      CauseKind = "mismatch"      // what started is not what was asked
+	KindUnsatisfiable CauseKind = "unsatisfiable" // the machine cannot give what a need asks
+	KindStopFailed    CauseKind = "stop-failed"   // a signal the platform refused, processes that survived KILL
+)
+
+// Class is the class of the refusal a failure with this cause answers.
+func (c Cause) Class() Class {
+	switch c.Kind {
+	case KindForeign:
+		return ClassForeign
+	case KindMismatch:
+		return ClassMismatch
+	case KindUnsatisfiable:
+		return ClassUnsatisfiable
+	case KindStopFailed:
+		return ClassStopFailed
+	case KindExit, KindOOM, KindProbe, KindNotReady, KindJob, KindNeed, KindToolchain:
+	}
+	return ClassStartFailed
+}
 
 type LoadStamp struct {
 	Load1Milli int // 1-minute load average times 1000
 	Cores      int
 }
 
+// String is the load as LOAD= and `lease ls --all` print it: "9.8/12".
+func (l LoadStamp) String() string { return l.Avg() + "/" + strconv.Itoa(l.Cores) }
+
+// Avg is the 1-minute load average alone, as run's exit line starts it: "9.8".
+func (l LoadStamp) Avg() string { return strconv.FormatFloat(float64(l.Load1Milli)/1000, 'f', 1, 64) }
+
 // ---------- the frozen plan ----------
 
 type AbsPath string
 type RelPath string
-type Word string // may hold ${...} templates
 type Glob string
 type Hash string
 type Signal string
+
+// The signals a step may stop with, and KILL, which ends every stop's grace.
+const (
+	SigTERM Signal = "TERM"
+	SigINT  Signal = "INT"
+	SigQUIT Signal = "QUIT"
+	SigHUP  Signal = "HUP"
+	SigKILL Signal = "KILL"
+)
+
+// ParseSignal reads a step's stop_signal, from a recipe or a client's spawn:
+// one of TERM, INT, QUIT and HUP, and "" for TERM. Anything else is refused
+// before a step exists, so no step is left that its stop cannot signal.
+func ParseSignal(s string) (Signal, error) {
+	switch sig := Signal(s); sig {
+	case "":
+		return SigTERM, nil
+	case SigTERM, SigINT, SigQUIT, SigHUP:
+		return sig, nil
+	}
+	return "", fmt.Errorf("stop_signal %q is not one of TERM, INT, QUIT, HUP", s)
+}
+
 type CloneMode string
 
 type EnvVar struct {
@@ -230,12 +320,13 @@ type PlanSource struct {
 	Blob     Hash    // sha256 of its bytes
 	Checkout AbsPath
 	Head     string
+	Recipe   string `json:",omitempty"` // the recipe of that file the plan froze
 }
 
 type FrozenPlan struct {
 	Source    PlanSource
 	Root      AbsPath           // the lease root at get; the lease folder is <Root>/<key>
-	Resolved  map[string]string // "major"="17", "pg"="17.11", "image"="…@sha256:…"
+	Resolved  map[string]string // what the kind resolved, each exact field asked among them (I9)
 	PATH      string            // the caller's PATH at get, given to every step (I10)
 	Login     []EnvVar          // the caller's HOME, USER, LOGNAME, SHELL, LANG, LC_ALL and TZ at get, given to every step
 	Steps     []Step            // topologically ordered
@@ -278,7 +369,9 @@ type Proc struct {
 	Ready       Probe
 	ReadyWithin Seconds // start to ready, else Failed{not-ready}; default 600, at most 3600 (I16)
 	Stop        Hook
-	StopSignal  Signal // TERM by default; INT for Postgres
+	StopSignal  Signal  // TERM by default
+	StopGrace   Seconds `json:",omitempty"` // how long StopSignal waits before KILL; 0 is the default, 10 s
+	Kind        string  `json:",omitempty"` // the kind that lowered it, for its at-ready record; "" for a recipe's or a client's
 }
 
 type Job struct {
@@ -306,7 +399,7 @@ type Hook struct {
 // Spec's JSON that is exactly one runtime template ("${port.web}") is
 // expanded before a start; every other string stays as written.
 type Object struct {
-	Name, Driver string
+	Name, Driver string // Driver names the kind that runs it
 	Spec         []byte
 	ReadyWithin  Seconds // the create, pull or build and readiness; 0 is 60 s
 }
@@ -325,7 +418,7 @@ type Template struct {
 	Key         Hash   // content key: what the template holds
 	Family      string // the store keeps the newest three per family
 	Into        Word   // a Data folder of the lease
-	Kind        string
+	Kind        string // the kind that runs it
 	Spec        []byte
 	Vars        []EnvVar // runtime values the build needs, such as its port
 	ReadyWithin Seconds  // the clone, or the build when the store has none
@@ -432,12 +525,16 @@ type NeedHeld struct{ ID LeaseID }
 
 // Cloned: the template Key was cloned in, by Mode ("cow" or "copy"; empty
 // when a start kept the clone an earlier one made).
-// Cloned{} with no Key is a start a crash cut: its build may have left
-// processes, which a shed, a delete or the next start stops.
 type Cloned struct {
 	Key  Hash
 	Mode CloneMode
 }
+
+// Lost: something of the step may run, and no handle names it: its start
+// was in flight when the daemon died, or the kill of what its failed start
+// left failed. It is not up; a shed, a delete or the next start stops it
+// first, and that start is a restart.
+type Lost struct{}
 
 func (NotYet) stepRun()      {}
 func (DirMade) stepRun()     {}
@@ -448,6 +545,7 @@ func (JobDone) stepRun()     {}
 func (ObjectUp) stepRun()    {}
 func (NeedHeld) stepRun()    {}
 func (Cloned) stepRun()      {}
+func (Lost) stepRun()        {}
 
 // ProcHandle: Unit is a systemd scope, else "".
 type ProcHandle struct {
@@ -472,57 +570,141 @@ type ExitInfo struct {
 	ByLease bool // the core stopped it, with its whole step: nothing is left
 }
 
-// ---------- calls, quiet, the whole state ----------
+// ---------- calls, admission, the whole state ----------
 
 type Call struct {
-	ID       CallID
-	CLI      ProcHandle // the call lives exactly as long as this process (I12)
-	Owner    OwnerURI
-	Admitted CallID  // the call whose TMPDIR the caller carried; "" if none (§4.4)
-	Exec     LeaseID // exec only: the lease whose unit runs the command
-	Uses     []LeaseID
-	Ports    []uint16
-	Quiet    QuietState
+	ID        CallID
+	CLI       ProcHandle // the call lives exactly as long as this process (I12)
+	Owner     OwnerURI
+	Admitted  CallID  // the call whose TMPDIR the caller carried; "" if none (§4.4)
+	Exec      LeaseID // exec only: the lease whose unit runs the command
+	Uses      []LeaseID
+	Ports     []uint16
+	Admission Admission
+	Stuck     *Cause  `json:",omitempty"` // an ended call whose stop failed; the next start retries it
+	Opened    Instant `json:",omitempty"` // its open: a light call waits on quiet at most LightWaitMax from here (I17)
 }
 
-//go-sumtype:decl QuietState
+// Milli is CPU in thousandths of a core: 1000 is one core kept busy. The
+// daemon records each call's use in it (§4.4); nothing in the core reads it.
+type Milli int
 
-type QuietState interface{ quietState() }
+// The bounds of quiet work (§4.4). Each bounds one operation, as
+// ready_within does, and is no lifecycle timer (§0).
+const (
+	// LightWaitMax is the longest a light call waits on quiet work (I17).
+	LightWaitMax Seconds = 30
+	// QuietHoldMax is the longest a quiet call holds the machine (I18): a
+	// timing run measured at 4 minutes (Daedalus's quiet check), against
+	// renders that held quiet 54 minutes and over an hour on 3 Dec.
+	QuietHoldMax Seconds = 30 * 60
+	// MaxUrgent is the longest --urgent reason, in bytes.
+	MaxUrgent = 200
+)
 
-type NoQuiet struct{}
-type QuietWaiting struct{}
-type QuietHeld struct{ Since Instant }
+//go-sumtype:decl Admission
 
-func (NoQuiet) quietState()      {}
-func (QuietWaiting) quietState() {}
-func (QuietHeld) quietState()    {}
+// Admission is a call's class and where it stands in admission (§4.4).
+// Light work never waits on the machine, and on quiet work at most
+// LightWaitMax; quiet work runs alone, for at most QuietHoldMax.
+type Admission interface{ admission() }
 
-// Claim: exactly one of Lease or Call is set.
-type Claim struct {
-	Lease LeaseID
-	Call  CallID
+// Light: no --quiet, or a call inside a running call's tree, whose
+// admission covers it (I15). Lapsed is a quiet call's hold, as it stood
+// when it lapsed at QuietHoldMax: the call runs on as light work. Never
+// changed once set.
+type Light struct {
+	Lapsed *QuietHeld `json:",omitempty"`
 }
 
-// Wait is a request waiting on a lease: a get until ready, or a call's open.
-type Wait struct {
+// QuietWaiting and QuietHeld: --quiet, queued, then holding the one
+// exclusive grant. Urgent is --urgent's reason: an urgent call queues
+// ahead of every waiting quiet that is not (I19). Head is when the call
+// reached the queue's head, which starts its one drain window. Disturbed
+// counts the light calls let in beside the hold once they had waited
+// LightWaitMax.
+type QuietWaiting struct {
+	Urgent string  `json:",omitempty"`
+	Head   Instant `json:",omitempty"`
+}
+type QuietHeld struct {
+	Since     Instant
+	Urgent    string `json:",omitempty"`
+	Disturbed int    `json:",omitempty"`
+}
+
+func (Light) admission()        {}
+func (QuietWaiting) admission() {}
+func (QuietHeld) admission()    {}
+
+//go-sumtype:decl Ask
+
+// Ask is what an Open asks for: Light or QuietWaiting.
+type Ask interface{ ask() }
+
+func (Light) ask()        {}
+func (QuietWaiting) ask() {}
+
+//go-sumtype:decl Claim
+
+// Claim is what holds a band port: a lease, by a port step or a client's
+// port, or a call, by its --ports.
+type Claim interface{ claim() }
+
+type ClaimedByLease struct{ ID LeaseID }
+type ClaimedByCall struct{ ID CallID }
+
+func (ClaimedByLease) claim() {}
+func (ClaimedByCall) claim()  {}
+
+//go-sumtype:decl Waiter
+
+// Waiter is a request waiting on a lease.
+type Waiter interface{ waiter() }
+
+// GetWait: a get or a use, answered with the lease's exports once it is
+// ready. Warn is printed with the reply; ReadyAt is the lease's Ready.At
+// when the get came to it ready, 0 when it had to start.
+type GetWait struct {
 	Req     ReqID
-	Call    CallID // set for an exec's open
-	Added   string // set for a client's spawn or release
-	Release bool   // a release of a running proc, answered by its stop
-	Warn    string // printed with the reply
+	Warn    string
+	ReadyAt Instant
 }
+
+// ExecWait: an exec's open, answered once its command starts; its request
+// is the call's in CallWaits.
+type ExecWait struct{ Call CallID }
+
+// SpawnWait: a client's spawn of the added proc Name, answered by its start.
+type SpawnWait struct {
+	Req  ReqID
+	Name string
+}
+
+// ReleaseWait: a client's release of the running added proc Name,
+// answered by its stop.
+type ReleaseWait struct {
+	Req  ReqID
+	Name string
+}
+
+func (GetWait) waiter()     {}
+func (ExecWait) waiter()    {}
+func (SpawnWait) waiter()   {}
+func (ReleaseWait) waiter() {}
 
 type State struct {
 	Leases  map[LeaseID]*Lease
 	Calls   map[CallID]*Call
 	Answers map[OwnerURI]Answer
 	Ports   map[uint16]Claim
-	QuietQ  []CallID // FIFO; the head holds quiet once admitted
-	Batch   uint64   // the last owner batch sent (§5.3)
+	Batch   uint64 // the last owner batch sent (§5.3)
 
 	// Not journaled: they die with the daemon's connections and sources.
-	Waits      map[LeaseID][]Wait
+	Queue      []CallID // quiet calls waiting for admission: urgent first, then by Opened (I19)
+	Waits      map[LeaseID][]Waiter
 	CallWaits  map[CallID]ReqID    // an open waiting for quiet or its exec lease
+	ending     map[CallID]Call     // an ended call's record while its StopCall runs or after it failed (Stuck)
 	now        Instant             // the latest clock reading an input carried
 	heard      map[OwnerURI]uint64 // the last batch sent before the owner's latest request
 	busy       map[uint16]bool     // band ports a foreign process listens on (Busy)
@@ -532,14 +714,18 @@ type State struct {
 	againOut   bool
 }
 
+// Now is the latest clock reading an input carried.
+func (s *State) Now() Instant { return s.now }
+
 func NewState() *State {
 	return &State{
 		Leases:    map[LeaseID]*Lease{},
 		Calls:     map[CallID]*Call{},
 		Answers:   map[OwnerURI]Answer{},
 		Ports:     map[uint16]Claim{},
-		Waits:     map[LeaseID][]Wait{},
+		Waits:     map[LeaseID][]Waiter{},
 		CallWaits: map[CallID]ReqID{},
+		ending:    map[CallID]Call{},
 		heard:     map[OwnerURI]uint64{},
 		busy:      map[uint16]bool{},
 	}

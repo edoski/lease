@@ -1,3 +1,5 @@
+//go:build linux
+
 // ListenerOf on Linux, as the design specifies: each member's socket inodes from /proc/<pid>/fd, matched in /proc/net/tcp{,6}.
 package main
 

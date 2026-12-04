@@ -1,0 +1,200 @@
+package daemon
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/edoski/lease/core"
+)
+
+// clientLines runs the lease CLI's api calls, from a member of a dev
+// lease unless outside, and returns each call's recorded lines.
+func clientLines(t *testing.T, outside bool, calls ...[]string) []string {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	h := newLines(t, buildCLI(t), lineCase{name: t.Name(), toml: devToml})
+	defer h.stop()
+	if !outside {
+		run("get", "dev")(h)
+		memberOf("dev")(h)
+	}
+	var out []string
+	for _, c := range calls {
+		h.out.Reset()
+		h.cli(append([]string{"api"}, c...)...)
+		out = append(out, strings.TrimSpace(h.out.String()))
+	}
+	return out
+}
+
+// A body that is no JSON is refused by the CLI at once: it cannot be put
+// on the wire, and the CLI took that for a dropped connection, redialled
+// for 20 s and said the daemon was unavailable.
+func TestAClientBodyThatIsNoJSONIsRefused(t *testing.T) {
+	got := clientLines(t, false, []string{"port", `nope`})[0]
+	if want := "lease: refused: bad params: the body is not JSON; next: lease api <method> '<json>'\nexit 2"; !strings.HasSuffix(got, want) {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+// A body that does not decode as its method's is refused as bad params:
+// port and release ignored their decode errors, so a port's bad body read
+// as an empty name and a release's released nothing and answered ok.
+func TestAClientBodyThatDoesNotDecodeIsRefused(t *testing.T) {
+	calls := [][]string{{"port", `{"name":5}`}, {"release", `{"name":["web"]}`}, {"port", `[]`},
+		{"spawn", `{"name":"svc","argv":"/bin/sleep"}`}, {"need", `{"name":1}`}}
+	for i, got := range clientLines(t, false, calls...) {
+		if !strings.Contains(got, "\nlease: refused: bad params: ") || !strings.HasSuffix(got, "exit 2") {
+			t.Errorf("%s: %s", calls[i], got)
+		}
+	}
+}
+
+// hello checks the client's protocol (§5.4): another major is contract, a
+// hello that names none is bad params; lease-client/1 is answered.
+func TestHelloChecksTheProtocol(t *testing.T) {
+	got := clientLines(t, false, []string{"hello", `{"protocol":"lease-client/2"}`}, []string{"hello", `{}`}, []string{"hello", `{"protocol":"lease-client/1"}`})
+	for i, want := range []string{
+		"lease: contract: hello asks for lease-client/2; this daemon serves lease-client/1\nexit 2",
+		"lease: refused: bad params: hello takes {protocol: \"lease-client/1\"}\nexit 2",
+		"exit 0",
+	} {
+		if !strings.HasSuffix(got[i], want) {
+			t.Errorf("got\n%s\nwant\n%s", got[i], want)
+		}
+	}
+}
+
+// stdout runs the lease CLI as cli does and returns what it printed on
+// stdout.
+func (h *lines) stdout(args ...string) string {
+	cmd := exec.Command(h.bin, args...)
+	cmd.Dir = h.co
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + h.home, "LEASE_ROOT=" + h.root, "LEASE_OWNER=" + h.owner}
+	out, err := cmd.Output()
+	if err != nil {
+		h.t.Fatalf("lease %s: %v", strings.Join(args, " "), err)
+	}
+	return string(out)
+}
+
+// hello's added names each thing by its kind, port, proc or need, while
+// it starts too: a spawn not yet up was listed as kind "core.Proc".
+func TestHelloNamesAnAddedThingsKindWhileItStarts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	h := newLines(t, buildCLI(t), lineCase{name: t.Name(), toml: devToml})
+	defer h.stop()
+	run("get", "dev")(h)
+	memberOf("dev")(h)
+	script(func(_ *lines, e core.Effect) (core.Input, bool) {
+		_, starting := e.(core.StartAdded)
+		return nil, starting // never answered: the spawn stays starting
+	})(h)
+	id := h.lease("dev")
+	h.deliver(core.Client{Req: 1 << 40, Peer: core.LeaseMark{ID: id, Step: "web"}, PeerOK: true,
+		Method: core.ClientSpawn{Proc: core.Proc{Name: "svc", Exe: "/bin/sleep", Argv: []core.Word{core.Text("/bin/sleep")}}}})
+	var hello struct {
+		Added map[string]map[string]any `json:"added"`
+	}
+	if err := json.Unmarshal([]byte(h.stdout("api", "hello", `{"protocol":"lease-client/1"}`)), &hello); err != nil {
+		t.Fatal(err)
+	}
+	if got := hello.Added["svc"]; got["kind"] != "proc" || got["state"] != "starting" {
+		t.Errorf("added svc %v, want kind proc, state starting", got)
+	}
+}
+
+// The caller's owner is parsed once, at the socket: one that does not
+// parse is refused the same way by every verb that reads it. get and stop
+// said "no owner (LEASE_OWNER is unset)" of a set one, ls listed nothing,
+// logs said the lease was gone, and run ran with no owner.
+func TestAnOwnerThatDoesNotParseIsRefused(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	h := newLines(t, buildCLI(t), lineCase{name: t.Name(), toml: devToml})
+	defer h.stop()
+	run("get", "dev")(h)
+	h.owner = "a b"
+	const want = "lease: refused: bad params: owner contains whitespace: \"a b\"\nexit "
+	for _, args := range [][]string{{"get", "dev"}, {"stop", "dev"}, {"rm", "dev"}, {"ls"}, {"logs", "dev"}, {"run", "--", "true"}} {
+		h.out.Reset()
+		h.cli(args...)
+		if got := h.out.String(); !strings.Contains(got, want) {
+			t.Errorf("got\n%swant\n%s", got, want)
+		}
+	}
+}
+
+// A flag's bad value is refused, never read as its default: --max and
+// --tail that do not parse were the default, and --for took anything but
+// root as parent.
+func TestABadFlagValueIsRefused(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	h := newLines(t, buildCLI(t), lineCase{name: t.Name(), toml: devToml})
+	defer h.stop()
+	run("get", "dev")(h)
+	for args, want := range map[string]string{
+		"get --max soon dev":                 "lease: refused: bad params: --max takes seconds, a number over 0; next: lease get <recipe|kind|lease-id> [k=v…]",
+		"get --max -5 dev":                   "lease: refused: bad params: --max takes seconds, a number over 0; next: lease get <recipe|kind|lease-id> [k=v…]",
+		"run --max=soon -- true":             "lease: refused: bad params: --max takes seconds, a number over 0; next: lease run <recipe> -- <cmd…>",
+		"logs dev --tail many":               "lease: refused: bad params: --tail takes a number of lines over 0; next: lease logs <lease> [step] [--tail N] [--grep TEXT]",
+		"logs dev --tail":                    "lease: refused: bad params: --tail takes a number of lines over 0; next: lease logs <lease> [step] [--tail N] [--grep TEXT]",
+		"get --for grandparent dev name=dv2": "lease: refused: bad params: --for takes parent or root; next: lease get without --for",
+	} {
+		h.out.Reset()
+		h.cli(strings.Fields(args)...)
+		if got := h.out.String(); !strings.Contains(got, want+"\nexit 2\n") {
+			t.Errorf("got\n%swant\n%s", got, want)
+		}
+	}
+}
+
+// output runs the lease CLI as cli does and returns its stdout and stderr,
+// whatever its exit.
+func (h *lines) output(args ...string) (string, string) {
+	cmd := exec.Command(h.bin, args...)
+	cmd.Dir = h.co
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + h.home, "LEASE_ROOT=" + h.root, "LEASE_OWNER=" + h.owner}
+	var out, errb strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	cmd.Run()
+	return out.String(), errb.String()
+}
+
+// What get, run and owns print stays byte for byte what agents and the
+// kill guard read, however the reply carries it.
+func TestTheCLIsPrintedRepliesKeepTheirBytes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	h := newLines(t, buildCLI(t), lineCase{name: t.Name(), toml: devToml})
+	defer h.stop()
+	check := func(what, got, re string) {
+		t.Helper()
+		if !regexp.MustCompile(re).MatchString(got) {
+			t.Errorf("%s printed %q, want %s", what, got, re)
+		}
+	}
+	out, _ := h.output("get", "dev")
+	check("get", out, `^LEASE=dev-[a-z2-7]{5}\nWEB=http://127\.0\.0\.1:\d+\nREADY=started_\d+\.\ds LOAD=1\.0/8\n$`)
+	out, _ = h.output("get", "--json", "dev")
+	check("get --json", out, `^\{"id":1,"lease":"dev-[a-z2-7]{5}","exports":\[\["LEASE","dev-[a-z2-7]{5}"\],\["WEB","http://127\.0\.0\.1:\d+"\]\],"ready":"started \d+\.\ds","load":"1\.0/8"\}\n$`)
+	out, _ = h.output("get", "--json", "dev", "flavour=x")
+	check("a refused get --json", out, `^\{"id":1,"refusal":\{"class":"conflict","cause":"dev-[a-z2-7]{5} was made with \\"dev flavour=plain\\"","lease":"dev-[a-z2-7]{5}"\},"lease":"dev-[a-z2-7]{5}"\}\n$`)
+	memberOf("dev")(h)
+	out, _ = h.output("owns", "4242", "1")
+	check("owns", out, `^4242 dev-[a-z2-7]{5} test:o1\n1 dev-[a-z2-7]{5} test:o1\n$`)
+	_, errs := h.output("run", "dev", "--", "true")
+	check("run", errs, `^lease: exit=0 \d+\.\ds load=1\.0→1\.0/8\n$`)
+}

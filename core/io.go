@@ -48,18 +48,23 @@ type Rm struct {
 	ID     LeaseID
 }
 
-// Open starts a call: the CLI of `lease run` or `lease exec`. Quiet asks for
-// the exclusive grant. Exec names the lease whose unit runs the command.
+// Open starts a call: the CLI of `lease run` or `lease exec`. Ask is its
+// class (§4.4): light work, or quiet (the exclusive grant). Exec names the
+// lease whose unit runs the command.
 type Open struct {
-	Req   ReqID
-	Now   Instant
-	Call  Call
-	Ports []string // --ports NAME,…
-	Quiet bool
+	Req      ReqID
+	Now      Instant
+	Call     Call
+	Ports    []string // --ports NAME,…
+	Ask      Ask      // nil is Light
+	Reattach bool     // the CLI's open was answered before a restart: the call was let in
 }
 
 // End: the call's CLI exited, however it died.
-type End struct{ Call CallID }
+type End struct {
+	Call CallID
+	Now  Instant
+}
 
 // Hint is an owner source's `changed`; any CLI connection triggers the same.
 type Hint struct{}
@@ -70,7 +75,15 @@ type Hint struct{}
 type Busy struct{ Ports []uint16 }
 
 // Expired: the request's --max passed.
-type Expired struct{ Req ReqID }
+type Expired struct {
+	Req ReqID
+	Now Instant
+}
+
+// Tick is a clock reading the daemon delivers at Deadline: the instant a
+// bound of quiet work runs out with no other input (§4.4), as --max's
+// Expired.
+type Tick struct{ Now Instant }
 
 // Client is one lease-client/1 call. Peer is what MemberOf resolved from the
 // socket's peer credentials.
@@ -122,32 +135,41 @@ type StartFailed struct {
 	Tail  []string
 }
 
-// Stopped completes StopStep: step Index is down.
+// Stopped completes StopStep: step Index is down, or with Err, its stop
+// failed and something of it may still run (KindStopFailed).
 type Stopped struct {
 	ID    LeaseID
 	Index int
+	Err   *Cause
 }
 
-// Deleted completes DeleteStep; Index -1 completes RemoveLease.
+// Deleted completes DeleteStep. With Err, the delete failed and what it
+// destroys may still be there.
 type Deleted struct {
 	ID    LeaseID
 	Index int
+	Err   *Cause
+}
+
+// Removed completes RemoveLease. With Err, the folder or what the kinds
+// keep for the lease may still be there.
+type Removed struct {
+	ID  LeaseID
+	Err *Cause
 }
 
 // Dropped: the executor dropped a stale effect before starting it.
 type Dropped struct{ Effect Effect }
 
-// Lowered completes Lower: the plan of the lease a need step names.
+// Lowered completes Lower: the plan of the lease a need names.
 type Lowered struct {
 	ID    LeaseID // the needing lease
-	Index int
-	Added string // a client's need, by name; Index is then -1
-	Req   ReqID  // the client's request it answers
+	For   NeedFor // what Lower asked for, as it asked
 	Ident string
 	Plan  FrozenPlan
 	Asked map[string]string
 	Key   Key
-	Err   *Cause // unsatisfiable, mismatch or no recipe
+	Err   *Refusal // unsatisfiable, mismatch, no recipe, bad params
 }
 
 // Exited: a proc of a lease died. Step is a plan step's or an added proc's
@@ -187,17 +209,22 @@ type AddedFailed struct {
 	Cause Cause
 }
 
-// AddedStopped completes StopAdded.
+// AddedStopped completes StopAdded; with Err, the proc may still run.
 type AddedStopped struct {
 	ID   LeaseID
 	Name string
+	Err  *Cause
 }
 
 // ExecStarted completes StartExec.
 type ExecStarted struct{ Call CallID }
 
-// CallStopped completes StopCall: nothing carries the call's mark any more.
-type CallStopped struct{ Call CallID }
+// CallStopped completes StopCall: nothing carries the call's mark any more,
+// or with Err, something may.
+type CallStopped struct {
+	Call CallID
+	Err  *Cause
+}
 
 func (Get) input()          {}
 func (Use) input()          {}
@@ -208,12 +235,14 @@ func (End) input()          {}
 func (Hint) input()         {}
 func (Busy) input()         {}
 func (Expired) input()      {}
+func (Tick) input()         {}
 func (Client) input()       {}
 func (Answers) input()      {}
 func (Started) input()      {}
 func (StartFailed) input()  {}
 func (Stopped) input()      {}
 func (Deleted) input()      {}
+func (Removed) input()      {}
 func (Dropped) input()      {}
 func (Lowered) input()      {}
 func (Exited) input()       {}
@@ -256,25 +285,33 @@ type AskOwners struct {
 	Outside bool
 }
 
+// Every effect carries what running it needs, decided when the core
+// emitted it: the machine never reads the state back.
+
 // StartStep brings step Index up in the lease's unit. Restart: the step has
 // leftovers; stop them first (hook first), except a converging launcher,
 // which reruns over them. Hook: run the step's stop hook before the rerun.
 type StartStep struct {
-	ID      LeaseID
-	Key     Key
-	Epoch   uint64
-	Index   int
-	Step    Step // templates expanded
-	Mark    LeaseMark
-	Env     []EnvVar
-	Within  Seconds
-	Restart bool
-	Hook    bool
-	Rerun   bool // an input rerun of a job that was up
+	ID        LeaseID
+	Key       Key
+	Epoch     uint64
+	Index     int
+	Step      Step // templates expanded
+	Mark      LeaseMark
+	Env       []EnvVar
+	Cwd       AbsPath // where it runs, its hook included
+	Checkout  AbsPath // a job's inputs are hashed under it; "" for none
+	ReadyPort uint16  // the port a tcp or http probe dials; 0: it names none
+	Within    Seconds
+	Restart   bool
+	Hook      bool
+	Rerun     bool // an input rerun of a job that was up
 }
 
 // StopStep stops step Index for a shed or a failed start: its stop hook, then
-// its processes and objects; scratch is removed.
+// its processes and objects; scratch is removed. Step is expanded, as its
+// start got it, or as frozen when an expansion fails at the stop; Env and
+// Cwd are its hook's.
 type StopStep struct {
 	ID    LeaseID
 	Key   Key
@@ -283,6 +320,8 @@ type StopStep struct {
 	Step  Step
 	Run   StepRun
 	Mark  LeaseMark
+	Env   []EnvVar
+	Cwd   AbsPath
 }
 
 // DeleteStep destroys step Index by its stop signal and grace, then KILL; no
@@ -302,17 +341,35 @@ type RemoveLease struct {
 	Key Key
 }
 
-// Lower resolves a need step's target into a plan. Added names a client's
-// need instead of a step; Index is then -1.
+// Lower resolves a need's target into a plan: a need step's, or a client's.
+// Source, PATH and Login are the needing lease's frozen ones: a recipe need
+// is frozen from the same file at the same commit, a kind with the same
+// toolchain.
 type Lower struct {
-	ID    LeaseID
-	Index int
-	Added string
-	Req   ReqID
-	Need  Need
-	Owner OwnerURI
-	Name  string
+	ID     LeaseID
+	For    NeedFor
+	Need   Need
+	Owner  OwnerURI
+	Name   string
+	Source PlanSource
+	PATH   string
+	Login  []EnvVar
 }
+
+//go-sumtype:decl NeedFor
+
+// NeedFor is what a Lower is for: need step Index of the lease, or the
+// need a client added as Name, answering its request Req.
+type NeedFor interface{ needFor() }
+
+type ForStep struct{ Index int }
+type ForAdded struct {
+	Name string
+	Req  ReqID
+}
+
+func (ForStep) needFor()  {}
+func (ForAdded) needFor() {}
 
 // CheckListeners asks who serves each port (I8).
 type CheckListeners struct {
@@ -321,22 +378,26 @@ type CheckListeners struct {
 }
 
 type StartAdded struct {
-	ID    LeaseID
-	Key   Key
-	Name  string
-	Proc  Proc
-	Mark  LeaseMark
-	Env   []EnvVar
-	Epoch uint64
+	ID        LeaseID
+	Key       Key
+	Name      string
+	Proc      Proc
+	Mark      LeaseMark
+	Env       []EnvVar
+	ReadyPort uint16 // as StartStep's
+	Epoch     uint64
 }
 
 // StopAdded stops one added proc, hook first: at a shed (stale once the
-// epoch moves) or at a client's release (never stale).
+// epoch moves) or at a client's release (never stale). Proc and Env are
+// what it was started with.
 type StopAdded struct {
 	ID      LeaseID
 	Key     Key
 	Epoch   uint64
 	Name    string
+	Proc    Proc
+	Env     []EnvVar
 	Run     StepRun
 	Mark    LeaseMark
 	Hook    bool
@@ -362,26 +423,15 @@ type StopCall struct {
 	Key  Key
 }
 
-// Code is a reply's outcome; the CLI maps it to an exit code (§4.1).
-type Code uint8
-
-const (
-	OK          Code = iota
-	Refused          // 2
-	StillWait        // 3
-	StartFail        // 4
-	ForeignCode      // 5
-	Mismatch         // 6
-)
-
+// Reply answers a request: with Refusal, its failure; without, its result.
 type Reply struct {
 	Req     ReqID
 	Lease   LeaseID
-	Code    Code
-	Line    string
+	Refusal *Refusal
 	Exports []EnvVar
 	Ports   []uint16 // an open's requested ports
 	Warn    []string
+	Reused  bool // the lease was ready when the request came, and nothing started since
 }
 
 func (JournalLease) effect()   {}
@@ -420,7 +470,8 @@ func QueueOf(e Effect) Queue {
 	case RemoveLease:
 		return Queue{Lease: e.ID}
 	case Lower:
-		return Queue{Lease: e.ID, Client: e.Added != ""} // a client's need never waits behind the step that asked
+		_, client := e.For.(ForAdded)
+		return Queue{Lease: e.ID, Client: client} // a client's need never waits behind the step that asked
 	case CheckListeners:
 		return Queue{Lease: e.ID}
 	case StartExec:

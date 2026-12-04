@@ -1,12 +1,12 @@
 # lease-t3, the T3 owner source (unit L7)
 
-`lease-t3` answers `lease-owner/1` (`docs/design.md` §5.3) for T3 Code's owners. It is its own binary (`cmd/lease-t3`), outside the core: `owner/` holds the protocol, `t3/` the reader, the hooks and the installer. This note is what the CLI and daemon (L8) and the skill (L9) must hold to.
+`lease-t3` answers `lease-owner/1` (`docs/design.md` §5.3) for T3 Code's owners. It is its own binary (`cmd/lease-t3`), outside the core: `owner/` holds the protocol, its envelope (`Request`, `Response`, `Notification`, and `Incoming`, a line the daemon reads) and method names used on both sides, `t3/` the owner source (the reader and the classifier), `t3/hooks` the Claude Code hooks, and `t3/install` the installer. This note is what the CLI and daemon (L8) and the skill (L9) must hold to.
 
 ## Checks
 
 | Check | Command |
 |---|---|
-| Unit tests: phases from a fixture built from T3's own `CREATE` statements, every altered schema `unknown`, the protocol, the hooks on real processes, the installer on scratch configs | `go test ./owner/ ./t3/ ./cmd/lease-t3/` |
+| Unit tests: phases from a fixture built from T3's own `CREATE` statements, every altered schema `unknown`, the protocol, the hooks on real processes, the installer on scratch configs | `go test ./owner/ ./t3/... ./cmd/lease-t3/` |
 | On a machine with T3: the replay of T3's history, the live projection through the batch path, altered schemas on real rows, batch read time | `go run ./scripts/t3check` (`--db PATH`) |
 | One owner by hand | `lease-t3 phase t3:thread/<id>[/agent/<agent-id>]` |
 
@@ -21,7 +21,7 @@ T3's state database, `$T3CODE_HOME/userdata/statev2.sqlite` (`~/.t3`), opened re
 | `orchestration_v2_projection_runs` | `thread_id`, `status` |
 | `orchestration_v2_projection_metadata` | `thread-projections` at `schema_version` 2 |
 
-Any column missing or retyped, or another projection version, answers `unknown` for every owner. A value outside the pin's domains answers `unknown` for that owner: `settledOverride` other than null, `"settled"` or `"active"`, or a missing key; a subagent status other than `running`, `completed`, `failed`, `cancelled`, `interrupted`; a run status other than `queued`, `preparing`, `starting`, `running`, `waiting` (in flight: T3's own set, from its run recovery index) or `completed`, `failed`, `cancelled`, `interrupted`, `rolled_back`. Columns T3 adds elsewhere do not move the pin.
+Any column missing or retyped, or another projection version, answers `unknown` for every owner. A value outside the pin's domains answers `unknown` for that owner: `settledOverride` other than null, `"settled"` or `"active"`, or a missing key; a subagent status other than `running`, `completed`, `failed`, `cancelled`, `interrupted`; a run status (NULL included) other than `queued`, `preparing`, `starting`, `running`, `waiting` (in flight: T3's own set, from its run recovery index) or `completed`, `failed`, `cancelled`, `interrupted`, `rolled_back`. Columns T3 adds elsewhere do not move the pin.
 
 ## Answers
 
@@ -39,7 +39,7 @@ Any column missing or retyped, or another projection version, answers `unknown` 
 | | no row yet | active |
 | anything else, or T3's database missing | | unknown |
 
-A helper's `<agent-id>` is Claude Code's agent id: the hook input's `agent_id`, the Agent tool's returned id and the row's `nativeTaskRef.nativeId` are one value (measured on this thread's own helper). §5.3 names the parent's `pendingBackgroundTasks` as the helper's record; T3's v2 projection has no such field any more, and its `orchestration_v2_projection_subagents` row is the durable record that replaced it, covered by the same `thread-projections` version (the only projection T3 versions). Archiving is not read (§5.3). Every answer read from the record carries `fresh: true`; an unknown one carries `fresh: false`.
+A helper's `<agent-id>` is Claude Code's agent id: the hook input's `agent_id`, the Agent tool's returned id and the row's `nativeTaskRef.nativeId` are one value (measured on this thread's own helper). The helper's record is its `orchestration_v2_projection_subagents` row, which replaced the parent's `pendingBackgroundTasks` that lane C read, and is covered by the same `thread-projections` version (the only projection T3 versions). Archiving is not read (§5.3). Every answer read from the record carries `fresh: true`; an unknown one carries `fresh: false`.
 
 Both ended answers can come back: a settled thread can be reopened, and a resumed subagent runs again (one case in T3's history). A run in flight keeps a thread active even when it is settled or deleted, so a thread that works never reads ended. A parent's follow-up to a settled child unsettles it first: no run in T3's log starts in a thread that reads ended (`t3check`, 2 Dec 2026). The run rule holds the line should T3 ever start one without. Either then reads active again, so the confirm that a delete needs never comes, and a lease shed meanwhile resumes at its next use; a request from the owner also voids an Ended read already held (`docs/core.md`).
 
@@ -65,8 +65,8 @@ One JSON object per line each way. The §5.3 sketch plus a request `id`, echoed 
 ## For L8
 
 - Start `lease-t3` with no arguments as a child, stdio piped; it serves until stdin closes. Its stderr is for logs.
-- Machine config's path is not in the design; `lease-t3 install --config <path>` takes it. It adds `"t3:thread/$T3CODE_THREAD_ID"` to `[owner] from` (writing `["$LEASE_OWNER", …]` when the key is absent) and `"T3CODE_THREAD_ID"` to `[spawn] drop_env`. It edits in place, keeps comments, is idempotent, and refuses a layout it cannot edit safely (dotted keys, inline tables, a comment inside the array) without touching the file.
-- The kill guard calls `lease owns <pid…>` and expects one line per leased pid, `<pid> <lease-id> <owner>`, nothing for an unleased pid, exit 0. For a lease owned by `call:<id>`, print the call's own owner. A failure or no `lease` on `PATH` lets the kill through.
+- Machine config's path is not in the design; `lease-t3 install --config <path>` takes it. It adds `"t3:thread/$T3CODE_THREAD_ID"` to `[owner] from` (writing `["$LEASE_OWNER", …]` when the key is absent) and `"T3CODE_THREAD_ID"` to `[spawn] drop_env`. It edits through `config.Edit`, lease's one editor of machine config: in place, keeping comments, idempotent, both lines or neither, written atomically (a temp file, fsync, rename) and only when `config.Load` would take the result; it refuses a layout it cannot edit safely (dotted keys, inline tables, a comment inside the array) without touching the file.
+- The kill guard calls `lease owns <pid…>` and expects one line per leased pid, `<pid> <lease-id> <owner>` (`wire.Owned`, read with `wire.ParseOwned`), nothing for an unleased pid, exit 0. For a lease owned by `call:<id>`, print the call's own owner. A failure or no `lease` on `PATH` lets the kill through.
 
 ## The hooks (enabled at L9)
 
@@ -107,8 +107,8 @@ T3 runs there under `/home/edo/.t3`. From a checkout of this repo at the merged 
 
 1. `go run ./scripts/t3check` (its database defaults to `~/.t3/userdata/statev2.sqlite`; pass `--db` if T3CODE_HOME differs). It must print `PASSED`, and the box's batch times go in its report.
 2. The probe: launch one idle throwaway thread on the box (`t3_thread_launch`, no message), then `go run ./cmd/lease-t3 phase t3:thread/<id>` after each of: launch, `t3_thread_organize settle`, `unsettle`, and a delete from T3's UI. It must read active, ended, active, ended. If the box's T3 is at another projection version, every answer reads unknown and the pin needs a bump here first.
-3. `go test ./owner/ ./t3/ ./cmd/lease-t3/` on the box.
+3. `go test ./owner/ ./t3/... ./cmd/lease-t3/` on the box.
 
 **Delete leg, Mac (30 Nov 2026):** Edo deleted the probe thread `mcp:launch:6953beff…` in T3's UI; `lease-t3 phase` then printed `ended  deleted thread "lease L7 probe thread (throwaway, Mac)"`. The Mac leg reads active, ended, active, ended.
 
-**OVH leg (30 Nov 2026, run by the L4 builder):** `go run ./scripts/t3check` printed `PASSED` on the box's 1.4 GB database (315 threads, 13,279 events): 0 Ended answers for open threads in the replay and in the live projection, and every altered schema answered unknown for 295 of 295 owners. Batch read times on the live database: 1 owner 0.10 ms p50 / 0.33 ms p99; 10 owners 0.34 / 1.35 ms; 50 owners 1.49 / 2.24 ms; 200 owners 2.80 / 4.91 ms; a first batch of 10 on a fresh reader 2.65 ms (load 1.8 of 24). The probe thread `mcp:launch:7050d5bb…` ("lease L7 probe thread (throwaway, OVH)") read `active` (open), `ended` (settled) after `t3_thread_organize settle`, then `active` after `unsettle`. `go test ./owner/ ./t3/ ./cmd/lease-t3/` passed. T3's tools cannot delete a thread, so the delete leg waits for Edo to delete the probe in T3's UI.
+**OVH leg (30 Nov 2026, run by the L4 builder):** `go run ./scripts/t3check` printed `PASSED` on the box's 1.4 GB database (315 threads, 13,279 events): 0 Ended answers for open threads in the replay and in the live projection, and every altered schema answered unknown for 295 of 295 owners. Batch read times on the live database: 1 owner 0.10 ms p50 / 0.33 ms p99; 10 owners 0.34 / 1.35 ms; 50 owners 1.49 / 2.24 ms; 200 owners 2.80 / 4.91 ms; a first batch of 10 on a fresh reader 2.65 ms (load 1.8 of 24). The probe thread `mcp:launch:7050d5bb…` ("lease L7 probe thread (throwaway, OVH)") read `active` (open), `ended` (settled) after `t3_thread_organize settle`, then `active` after `unsettle`. `go test ./owner/ ./t3/... ./cmd/lease-t3/` passed. T3's tools cannot delete a thread, so the delete leg waits for Edo to delete the probe in T3's UI.

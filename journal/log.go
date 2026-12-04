@@ -6,26 +6,42 @@
 package journal
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"slices"
 
 	"github.com/edoski/lease/core"
 )
 
-// header opens every journal: a magic and the record format's major. A
-// release that changes a record's shape converts the log once at start.
-const header = "lease-journal/1\n"
+// header opens every journal: a magic and the record format's major.
+const (
+	magic  = "lease-journal/"
+	major  = "2"
+	header = magic + major + "\n"
+)
+
+// readers decodes the records of each major this release reads. A release
+// that changes a record's shape bumps major and keeps the previous one here,
+// with a decoder that converts its records to today's shape; Open then
+// rewrites the log in the new major once at start, and the release after
+// drops the converter (docs/design.md §3, Storage). Major 2 gave the
+// sentinels of major 1 variants of their own (decodeV1).
+var readers = map[string]func([]byte) (core.Effect, error){
+	major: decode,
+	"1":   decodeV1,
+}
 
 const maxRecord = 64 << 20
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
 // ErrFormat: the file is not a journal of this format.
-var ErrFormat = errors.New("journal: not a lease-journal/1 file")
+var ErrFormat = errors.New("journal: not a lease-journal/" + major + " file, nor one of a major this release converts")
 
 // File is where the log appends: an open file, or the simulation's disk.
 type File interface {
@@ -37,7 +53,6 @@ type File interface {
 type Log struct {
 	f       File
 	size    int64
-	syncs   uint64
 	dropped int64
 }
 
@@ -63,16 +78,12 @@ func (l *Log) Append(recs []core.Effect, sync bool) error {
 		}
 	}
 	if sync {
-		l.syncs++
 		if err := l.f.Sync(); err != nil {
 			return fmt.Errorf("journal: fsync: %w", err)
 		}
 	}
 	return nil
 }
-
-// Syncs counts the fsyncs this log has issued.
-func (l *Log) Syncs() uint64 { return l.syncs }
 
 // Dropped is how many bytes Open cut off after the last valid record.
 func (l *Log) Dropped() int64 { return l.dropped }
@@ -103,18 +114,20 @@ func Replay(data []byte) (leases []core.Lease, calls []core.Call, valid int, err
 	if len(data) == 0 {
 		return nil, nil, 0, nil
 	}
-	if len(data) < len(header) {
-		if string(data) == header[:len(data)] {
-			return nil, nil, 0, nil // the header itself was cut short
-		}
+	if len(data) < len(header) && string(data) == header[:len(data)] {
+		return nil, nil, 0, nil // the header itself was cut short
+	}
+	m, _, ok := bytes.Cut(data, []byte("\n"))
+	if !ok || !bytes.HasPrefix(m, []byte(magic)) {
 		return nil, nil, 0, ErrFormat
 	}
-	if string(data[:len(header)]) != header {
+	read, ok := readers[string(m[len(magic):])]
+	if !ok {
 		return nil, nil, 0, ErrFormat
 	}
 	ls := map[core.LeaseID]core.Lease{}
 	cs := map[core.CallID]core.Call{}
-	valid = len(header)
+	valid = len(m) + 1
 	for rest := data[valid:]; len(rest) >= 8; rest = data[valid:] {
 		n := binary.LittleEndian.Uint32(rest)
 		if n > maxRecord || uint64(len(rest)-8) < uint64(n) {
@@ -124,7 +137,7 @@ func Replay(data []byte) (leases []core.Lease, calls []core.Call, valid int, err
 		if crc32.Checksum(payload, castagnoli) != binary.LittleEndian.Uint32(rest[4:]) {
 			break
 		}
-		e, derr := decode(payload)
+		e, derr := read(payload)
 		if derr != nil {
 			// whole and checksummed, so no crash cut it: another format wrote it
 			return nil, nil, valid, fmt.Errorf("%w: the record at byte %d does not decode: %v", ErrFormat, valid, derr)
@@ -147,22 +160,13 @@ func Replay(data []byte) (leases []core.Lease, calls []core.Call, valid int, err
 		}
 		valid += 8 + int(n)
 	}
-	for _, id := range sortedKeys(ls) {
+	for _, id := range slices.Sorted(maps.Keys(ls)) {
 		leases = append(leases, ls[id])
 	}
-	for _, id := range sortedKeys(cs) {
+	for _, id := range slices.Sorted(maps.Keys(cs)) {
 		calls = append(calls, cs[id])
 	}
 	return leases, calls, valid, nil
-}
-
-func sortedKeys[K ~string, V any](m map[K]V) []K {
-	ks := make([]K, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	slices.Sort(ks)
-	return ks
 }
 
 // Compact is a journal holding only the live records: what replaying it
