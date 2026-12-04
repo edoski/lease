@@ -260,6 +260,28 @@ func (o *oracle) stopsLeftNothing(in core.Input, effs []core.Effect) {
 				check(l, in.Name, a.Run)
 			}
 		}
+	case core.Deleted:
+		// a step the core now reads deleted (NotYet while Deleting) has no
+		// live member and no running object: the delete of a later step's
+		// lease-wide kill would mask it, and the SysV ids and objects that
+		// only this step's delete reclaims would be forgotten
+		if l := s.st.Leases[in.ID]; l != nil && in.Index >= 0 && in.Index < len(l.Runs) {
+			if _, gone := l.Runs[in.Index].(core.NotYet); !gone {
+				break
+			}
+			name := l.Plan.Steps[in.Index].StepName()
+			switch l.Plan.Steps[in.Index].(type) {
+			case core.Proc, core.Job:
+				if ms := s.w.members(l.ID, name); len(ms) > 0 {
+					s.violate("L1", "%s's %s reads deleted, but pid %d of it runs", l.ID, name, ms[0].pid)
+				}
+			case core.Object:
+				if o := s.w.objects[objRef(core.LeaseMark{ID: l.ID, Step: name}, l.Key)]; o != nil && !o.foreign {
+					s.violate("L1", "%s's object %s reads deleted, but it exists", l.ID, name)
+				}
+			default:
+			}
+		}
 	case core.Removed:
 		if s.st.Leases[in.ID] != nil {
 			break
