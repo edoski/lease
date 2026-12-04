@@ -99,6 +99,9 @@ func doctor(args []string) int {
 		report(fix("daemon", derr.Error(), setupCmd))
 	} else {
 		report(ok(fmt.Sprintf("daemon pid %d, %d leases", rep.Pid, rep.Leases)))
+		if rep.Torn != "" {
+			report(fix("journal", "this activation "+rep.Torn, "nothing to repair: read the copy, then delete it"))
+		}
 		report(folderStrays(root, rep)...)
 	}
 	switch {

@@ -14,9 +14,10 @@ import (
 type DoctorReport struct {
 	Pid    int            `json:"pid"`
 	Leases int            `json:"leases"`
-	IDs    []core.LeaseID `json:"ids"`    // every lease the state holds, deleting ones included
-	Strays []core.Key     `json:"strays"` // lease folders with neither a lease nor a plan.json
-	SysV   []core.SysVID  `json:"sysv"`   // every id a lease's runs recorded
+	IDs    []core.LeaseID `json:"ids"`            // every lease the state holds, deleting ones included
+	Strays []core.Key     `json:"strays"`         // lease folders with neither a lease nor a plan.json
+	Torn   string         `json:"torn,omitempty"` // the torn tail this activation's journal cut
+	SysV   []core.SysVID  `json:"sysv"`           // every id a lease's runs recorded
 	// Members names the mark of each asked pid that is a member.
 	Members map[int]string `json:"members"`
 }
@@ -25,7 +26,7 @@ type DoctorReport struct {
 // the loop: every lease, every SysV id their runs recorded, and the lease
 // folders with neither a lease nor a plan.json.
 func (d View) Doctor(st *core.State) (DoctorReport, error) {
-	rep := DoctorReport{Pid: os.Getpid(), Leases: len(st.Leases), Members: map[int]string{}}
+	rep := DoctorReport{Pid: os.Getpid(), Leases: len(st.Leases), Torn: d.Torn, Members: map[int]string{}}
 	keys := map[core.Key]bool{}
 	for _, l := range st.Leases {
 		keys[l.Key] = true

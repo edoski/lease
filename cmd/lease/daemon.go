@@ -46,9 +46,6 @@ func runDaemon() error {
 	if err != nil {
 		return err
 	}
-	if t := log.Torn(); t.Bytes > 0 {
-		logf("journal: %s", t)
-	}
 	var j world.Journal = log
 	var fault func(string)
 	if f := newFaults(); f != nil {
@@ -56,7 +53,7 @@ func runDaemon() error {
 	}
 	d, err := daemon.New(daemon.Deps{
 		Root: root, Config: cfg, Self: self, Platform: p, IDs: ids, Kinds: kinds(cfg, p, logf),
-		Journal: j, Leases: leases, Calls: calls, Listener: ln, Floor: floor, Log: os.Stderr, Fault: fault,
+		Journal: j, Leases: leases, Calls: calls, Torn: log.Torn(), Listener: ln, Floor: floor, Log: os.Stderr, Fault: fault,
 	})
 	if err != nil {
 		return err
