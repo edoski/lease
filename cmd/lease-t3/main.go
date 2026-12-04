@@ -6,6 +6,7 @@
 //	lease-t3 [--db PATH] ancestors OWNER    print the owner's ancestors, parent first
 //	lease-t3 hook stamp                     Claude Code PreToolUse hook: the stamper
 //	lease-t3 hook kill-guard                Claude Code PreToolUse hook: the kill guard
+//	lease-t3 hook heavy-guard               Claude Code PreToolUse hook: heavy work only under lease run
 //	lease-t3 install --config PATH          add the two machine-config lines
 //
 // The database defaults to $T3CODE_HOME/userdata/statev2.sqlite (~/.t3).
@@ -25,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/owner"
 	"github.com/edoski/lease/t3"
 	"github.com/edoski/lease/t3/hooks"
@@ -34,7 +36,7 @@ import (
 func main() {
 	db := flag.String("db", t3.DefaultDB(), "T3's state database")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: lease-t3 [--db PATH] [phase OWNER… | ancestors OWNER | hook stamp | hook kill-guard | install --config PATH]")
+		fmt.Fprintln(os.Stderr, "usage: lease-t3 [--db PATH] [phase OWNER… | ancestors OWNER | hook stamp | hook kill-guard | hook heavy-guard | install --config PATH]")
 	}
 	if hookCall(os.Args[1:]) {
 		// Claude Code runs every hook on every Bash call, so a hook line with
@@ -42,7 +44,7 @@ func main() {
 		flag.CommandLine.Init("lease-t3", flag.ContinueOnError)
 		flag.CommandLine.SetOutput(io.Discard)
 		if flag.CommandLine.Parse(os.Args[1:]) != nil || len(flag.Args()) == 0 || flag.Arg(0) != "hook" {
-			fmt.Fprintln(os.Stderr, "lease-t3: unknown hook; use hook stamp or hook kill-guard")
+			fmt.Fprintln(os.Stderr, unknownHook)
 			return
 		}
 	} else {
@@ -102,14 +104,21 @@ func serve(db string) {
 	check(conn.Serve(os.Stdin, src))
 }
 
+const unknownHook = "lease-t3: unknown hook; use hook stamp, hook kill-guard or hook heavy-guard"
+
 // hook runs one Claude Code PreToolUse hook. A hook never blocks a call
 // through its own failure: on any error, a misconfigured name included, it
 // prints nothing on stdout and exits 0 (exit 2 would block every Bash call).
 func hook(args []string) {
-	if len(args) != 1 || (args[0] != "stamp" && args[0] != "kill-guard") {
-		fmt.Fprintln(os.Stderr, "lease-t3: unknown hook; use hook stamp or hook kill-guard")
+	if len(args) != 1 || (args[0] != "stamp" && args[0] != "kill-guard" && args[0] != "heavy-guard") {
+		fmt.Fprintln(os.Stderr, unknownHook)
 		return
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "lease-t3: hook %s failed, the call goes ahead: %v\n", args[0], r)
+		}
+	}()
 	name := args[0]
 	b, err := io.ReadAll(os.Stdin)
 	if err != nil {
@@ -130,8 +139,25 @@ func hook(args []string) {
 			caller = t3.Owner{Thread: thread, Agent: in.AgentID}.String()
 		}
 		out = hooks.KillGuard(in, caller, run)
+	case "heavy-guard":
+		h, err := heavyConfig()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "lease-t3: heavy-guard is off, the call goes ahead:", err)
+			return
+		}
+		out = hooks.HeavyGuard(in, h)
 	}
 	os.Stdout.Write(out.JSON())
+}
+
+// heavyConfig is the user's heavy commands, in heavy.toml under lease's
+// root.
+func heavyConfig() (hooks.Heavy, error) {
+	root, err := config.Root()
+	if err != nil {
+		return hooks.Heavy{}, err
+	}
+	return hooks.LoadHeavy(hooks.HeavyFile(root))
 }
 
 // hookCall reports whether a command line means to run a hook: any word that
