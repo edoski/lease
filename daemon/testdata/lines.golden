@@ -279,6 +279,14 @@ $ lease run --quiet --max 10 -- true
 lease: waiting: quiet: the machine did not drain in 30m0s, after 30m0s at the head; still running: <call> (pid 0, by test:other, open 1h0m0s); next: rerun with run_in_background and --max 3600 once they end; lease ls --all shows them
 exit 3
 
+## a quiet run with no owner
+$ lease run --quiet -- true
+lease: refused: quiet: no owner; quiet holds the machine for an agent's timing run, and a run no agent owns has none; next: lease run -- <cmd…> runs it plain; a timing run starts from its agent, which sets the owner
+exit 2
+$ lease run -- true
+lease: exit=0 <time> load=<load>
+exit 0
+
 ## --urgent refused
 $ lease run --urgent prod down -- true
 lease: refused: bad params: --urgent orders quiet runs; a plain run waits at most 30s, so it has nothing to order; next: lease run -- <cmd…>, or lease run --quiet --urgent "<why>" -- <cmd…> for a timing a production problem waits on

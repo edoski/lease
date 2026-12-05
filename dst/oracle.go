@@ -10,7 +10,7 @@ import (
 	"github.com/edoski/lease/core"
 )
 
-// oracle checks I1 to I21 after every step, from the core's state, the fake
+// oracle checks I1 to I22 after every step, from the core's state, the fake
 // world's truth and its own record of what happened. It reimplements the
 // rules it checks rather than calling the guards it tests.
 type oracle struct {
@@ -569,10 +569,21 @@ func callIDs(st *core.State) map[string]bool {
 	return m
 }
 
-// quiet checks I15: nothing inside a running call's tree waits on
+// quiet checks I22, that no run with no owner is queued or held for quiet,
+// and I15: nothing inside a running call's tree waits on
 // admission.
 func (o *oracle) quiet() {
 	st := o.s.st
+	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
+		switch c := st.Calls[id]; c.Admission.(type) {
+		case core.QuietWaiting, core.QuietHeld:
+			if c.Owner.IsZero() {
+				o.s.violate("I22", "quiet %s has no owner: a run no agent owns was queued for quiet (%T)", id, c.Admission)
+				return
+			}
+		case core.Light:
+		}
+	}
 	for _, id := range slices.Sorted(maps.Keys(st.CallWaits)) {
 		c := st.Calls[id]
 		if c == nil || c.Exec != "" {

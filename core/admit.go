@@ -18,7 +18,8 @@ import (
 // tree is let in: no open answered, no quiet held, no new exec's use of
 // its lease. What runs is never stopped, and calls inside a running tree
 // still run at once (I15). An exec re-attaching after a restart is not
-// held: its command may already run (I13).
+// held: its command may already run (I13). Quiet is an agent's: a run with
+// no owner from outside every running tree is refused --quiet (I22).
 
 // memory takes a reading of the machine's memory (I21).
 func (r *red) memory(m Reading) {
@@ -363,6 +364,16 @@ func EndWarn(c *Call) []string {
 		warn = append(warn, fmt.Sprintf("quiet disturbed by %d %s: each waited %s, then ran beside it", h.Disturbed, plural(h.Disturbed, "call"), duration(LightWaitMax)))
 	}
 	return warn
+}
+
+// NoOwnerQuiet refuses --quiet to a run with no owner from outside every
+// running call's tree (I22). Quiet drains the machine and holds it for an
+// agent's timing; a caller no agent owns, such as a hook started outside
+// every thread, has no timing an agent waits on: on 5 Dec seven such
+// teardowns took the queue's head in turn in 26 minutes.
+func NoOwnerQuiet() *Refusal {
+	return &Refusal{Class: ClassRefused, Cause: "quiet: no owner; quiet holds the machine for an agent's timing run, and a run no agent owns has none",
+		Next: "lease run -- <cmd…> runs it plain; a timing run starts from its agent, which sets the owner"}
 }
 
 // CheckUrgent refuses an --urgent a run cannot take: on light work, which

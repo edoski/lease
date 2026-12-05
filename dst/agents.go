@@ -361,7 +361,7 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 		life = s.dur(60_000, 5_400_000)
 		for range 1 + s.rng.IntN(3) {
 			s.at(core.Instant(s.rng.Int64N(int64(life))), false, func() {
-				if s.st != nil && s.owners[owner].active {
+				if o := s.owners[owner]; s.st != nil && (o == nil || o.active) {
 					s.runCall(owner, nil)
 				}
 			})
@@ -378,6 +378,9 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 		return core.Open{Req: id, Now: s.now, Call: call, Ask: c.ask, Ports: []string{"E2E"}}
 	}, func(rep core.Reply) {
 		if rep.Refusal != nil || !p.alive {
+			if _, quiet := c.ask.(core.QuietWaiting); quiet && owner.IsZero() && parent == nil && rep.Refusal != nil {
+				s.Stats.NoOwnerQuiet++
+			}
 			s.cliExit(c)
 			return
 		}
@@ -491,7 +494,9 @@ func (s *Sim) act() {
 			s.request("rm", 100*sec, func(id core.ReqID) core.Input { return core.Rm{Req: id, Caller: l.Owner, ID: l.ID} }, nil)
 		}
 	case r < 52:
-		if o, ok := s.pickOwner(true); ok {
+		if s.rng.IntN(8) == 0 {
+			s.runCall(core.OwnerURI{}, nil) // a hook outside every thread: no owner (I22)
+		} else if o, ok := s.pickOwner(true); ok {
 			s.runCall(o, nil)
 		}
 	case r < 56:

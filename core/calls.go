@@ -43,6 +43,10 @@ func (r *red) open(in Open) {
 	r.heard(in.Call.Owner)
 	c := in.Call
 	c.Uses, c.Ports, c.Admission, c.Opened = nil, nil, Light{}, s.now
+	if _, quiet := in.Ask.(QuietWaiting); quiet && c.Owner.IsZero() && !r.inRunningTree(&c) { // guard:I22
+		r.refuseWith(in.Req, NoOwnerQuiet())
+		return
+	}
 	for range in.Ports {
 		p, ok := r.claim(ClaimedByCall{c.ID})
 		if !ok {

@@ -732,6 +732,7 @@ run = ["${frob}"]
 		},
 		run("run", "--quiet", "--max", "10", "--", "true"), // --max bounds the case if the drain never ends it
 	}},
+	{name: "a quiet run with no owner", steps: []func(*lines){as(""), run("run", "--quiet", "--", "true"), run("run", "--", "true")}},
 	{name: "--urgent refused", steps: []func(*lines){
 		run("run", "--urgent", "prod down", "--", "true"), run("run", "--quiet", "--urgent=", "--", "true"),
 	}},

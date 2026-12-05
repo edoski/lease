@@ -125,6 +125,7 @@ type Stats struct {
 	Undrained      int // heads refused at the drain's end
 	LowSteps       int // steps taken with memory below its floor
 	MemoryWaits    int // of them, steps where a call from outside any running tree waited on memory
+	NoOwnerQuiet   int // quiet runs with no owner, from outside every tree, refused (I22)
 }
 
 func (a *Stats) Add(b Stats) {
@@ -145,6 +146,7 @@ func (a *Stats) Add(b Stats) {
 	a.Undrained += b.Undrained
 	a.LowSteps += b.LowSteps
 	a.MemoryWaits += b.MemoryWaits
+	a.NoOwnerQuiet += b.NoOwnerQuiet
 }
 
 // Config shapes one run.
