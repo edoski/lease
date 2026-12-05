@@ -203,14 +203,16 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 				byChild[child.String] = helperState{ended: ended, at: at, agent: agent.String}
 			}
 		}
-		// A helper's own thread doing work while the helper reads ended. The
-		// helper's last assistant message lands just after its row ends, and
-		// T3 may rewrite its result message, task:<agent>:result, later still
-		// (6 to 19 s on 4 Dec, nothing else after it), so neither alone is
-		// work. A tool call, a run or any other message still is.
+		// A helper's own thread doing work while the helper reads ended. Its
+		// last messages land just after its row ends, and T3 may rewrite its
+		// result message, task:<agent>:result, later still (6 to 19 s on
+		// 4 Dec, nothing else after it), so neither is work: any message
+		// within 5 s, or the result message within a minute. A tool call, a
+		// run, and any other message after 5 s still are.
 		if h, ok := byChild[id]; ok && h.ended && work[typ] && !migrated.Bool {
-			result := strings.HasSuffix(message.String, "task%3A"+h.agent+"%3Aresult")
-			trailing := (typ == "message.updated" || itemType.String == "assistant_message") && (seconds(h.at, at) < 5 || result)
+			after := seconds(h.at, at)
+			result := strings.HasSuffix(message.String, "task%3A"+url.PathEscape(h.agent)+"%3Aresult") && after < 60
+			trailing := (typ == "message.updated" || itemType.String == "assistant_message") && (after < 5 || result)
 			if !trailing {
 				rep.helperWorked = append(rep.helperWorked, fmt.Sprintf("seq %d %s %s in %s, %.0fs after agent %s ended", seq, typ, itemType.String, id, seconds(h.at, at), h.agent))
 			}
@@ -238,7 +240,7 @@ func (rep *replayed) print() bool {
 	fmt.Printf("- stop requests (run_interrupt_request) on a thread that read ended, with no run in flight: %d (no work)\n", rep.stopRequests)
 	fmt.Printf("- deletes are judged by the delete event's own snapshot; the snapshot's deletedAt is the field both sides read\n")
 	fmt.Printf("- helpers: %d subagent updates\n", rep.helperEvents)
-	fmt.Printf("  - **work in a helper's own thread while it read ended (its last message excepted): %d**\n", len(rep.helperWorked))
+	fmt.Printf("  - **work in a helper's own thread while it read ended (messages within 5 s of its end, and its result message's rewrites within a minute, excepted): %d**\n", len(rep.helperWorked))
 	list(rep.helperWorked)
 	fmt.Printf("  - an ended helper running again, a resumed subagent (it reads active again, so a shed lease resumes at its next use; no delete): %d\n", len(rep.helperResumed))
 	list(rep.helperResumed)
