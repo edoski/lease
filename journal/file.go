@@ -13,8 +13,8 @@ import (
 )
 
 // compactAt: a log this many bytes long, and four times its live records,
-// is rewritten, at start and while it runs (Log.Append), so replay stays
-// proportional to what lives.
+// is rewritten, at start and while it runs (Log.CompactIfDue), so replay
+// stays proportional to what lives.
 const compactAt = 1 << 20
 
 // Open replays the journal at path, creating it if missing, and returns a
@@ -39,14 +39,6 @@ func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 		torn.Copy, torn.CopyErr = keep(path+".torn-"+time.Now().Format("20060102-150405"), cut)
 	}
 	older := valid > 0 && !bytes.HasPrefix(data, []byte(header)) // Replay converted an older major
-	if older || valid > compactAt {
-		if live := Compact(leases, calls); older || len(live)*4 < valid {
-			if _, err := replace(path, live); err != nil {
-				return nil, nil, nil, err
-			}
-			valid = len(live)
-		}
-	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, nil, nil, err
@@ -60,12 +52,18 @@ func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 		return nil, nil, nil, err
 	}
 	log := NewLog(f, int64(valid))
-	log.torn, log.path, log.live, log.due = torn, path, map[string][]byte{}, compactAt
+	log.torn, log.path, log.live, log.next = torn, path, map[string][]byte{}, compactAt
 	for _, c := range calls {
-		log.keep(core.JournalCall{Call: c}, frame(nil, encode(core.JournalCall{Call: c})))
+		log.track(core.JournalCall{Call: c}, frame(nil, encode(core.JournalCall{Call: c})))
 	}
 	for _, l := range leases {
-		log.keep(core.JournalLease{Lease: l}, frame(nil, encode(core.JournalLease{Lease: l})))
+		log.track(core.JournalLease{Lease: l}, frame(nil, encode(core.JournalLease{Lease: l})))
+	}
+	if older || log.due() { // a log of an older major is rewritten in this one before anything is appended
+		if _, err := log.rewrite(); err != nil {
+			log.Close()
+			return nil, nil, nil, err
+		}
 	}
 	return log, leases, calls, nil
 }

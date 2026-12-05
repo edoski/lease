@@ -51,11 +51,9 @@ type File interface {
 }
 
 // Log appends records to a journal file. One that Open made also keeps
-// each live lease's and call's last record, and compacts the file while it
-// runs by the rule Open compacts by at start, so a daemon that stays up for
-// days never leaves its next start a long replay: on 5 Dec a day's 21,545
-// records of about 35 KiB each made a 291 MB log of 321 KB of live state,
-// which took 3.2 s to replay.
+// each live lease's and call's last record, from which it compacts the
+// file, at start and while the daemon runs (CompactIfDue), so replay stays
+// proportional to what lives however long the daemon stays up.
 type Log struct {
 	f    File
 	size int64
@@ -63,7 +61,10 @@ type Log struct {
 	path string            // the file Open opened; "" for a log NewLog made, which never compacts
 	live map[string][]byte // each live lease's and call's last record, framed, as Compact writes it
 	held int               // their bytes
-	due  int64             // the size at which compaction is next weighed
+	next int64             // the size below which no compaction is weighed
+	// Logf is told of a compaction that failed and changed nothing; nil
+	// tells nobody.
+	Logf func(format string, a ...any)
 }
 
 // Torn is the tail Open cut off after the last valid record: the byte it
@@ -93,9 +94,9 @@ func key(lease core.LeaseID, call core.CallID) string {
 	return "c" + string(call)
 }
 
-// keep records rec, e's framed record, as its id's latest: what Replay
+// track records rec, e's framed record, as its id's latest: what Replay
 // keeps of it.
-func (l *Log) keep(e core.Effect, rec []byte) {
+func (l *Log) track(e core.Effect, rec []byte) {
 	set := func(k string, rec []byte) {
 		l.held += len(rec) - len(l.live[k])
 		l.live[k] = rec
@@ -146,43 +147,61 @@ func (l *Log) Append(recs []core.Effect, sync bool) error {
 			return fmt.Errorf("journal: fsync: %w", err)
 		}
 	}
-	if l.path == "" {
-		return nil
+	if l.live != nil {
+		for i, e := range recs {
+			l.track(e, bytes.Clone(buf[starts[i]:starts[i+1]]))
+		}
 	}
-	for i, e := range recs {
-		l.keep(e, buf[starts[i]:starts[i+1]])
-	}
-	if l.size < l.due || int64(len(header)+l.held)*4 >= l.size {
-		return nil
-	}
-	return l.compact()
+	return nil
 }
 
-// compact rewrites the file as the live records alone, as Open does at
-// start, and appends to the new file. A rewrite that fails before its
-// rename leaves the log as it was, weighed again a compactAt later; one
-// that fails after it is the log's error, since the file appended to is
-// no longer the journal.
-func (l *Log) compact() error {
+// due: the log is at least compactAt long and four times its live
+// records, the rule compaction follows at start and while it runs.
+func (l *Log) due() bool {
+	return l.path != "" && l.size >= l.next && int64(len(header)+l.held)*4 < l.size
+}
+
+// CompactIfDue rewrites the file from its live records when due says so.
+// The executor calls it once a reduction's effects are handed on, so no
+// reply waits on its write and its two fsyncs. A rewrite that fails before
+// its rename changes nothing: Logf is told, and it is weighed again a
+// compactAt later. One that fails after it is the log's error, since the
+// file appended to is no longer the journal: the daemon exits, and the
+// next start replays the rewritten file.
+func (l *Log) CompactIfDue() error {
+	if !l.due() {
+		return nil
+	}
+	renamed, err := l.rewrite()
+	switch {
+	case renamed && err != nil:
+		return fmt.Errorf("journal: compact: %w", err)
+	case err != nil:
+		l.next = l.size + compactAt
+		if l.Logf != nil {
+			l.Logf("journal: compaction failed, the log is kept as it is: %v", err)
+		}
+	}
+	return nil
+}
+
+// rewrite replaces the file by the live records alone, in id order, calls
+// first, as Compact writes them, and appends to the new file.
+func (l *Log) rewrite() (renamed bool, err error) {
 	buf := []byte(header)
 	for _, k := range slices.Sorted(maps.Keys(l.live)) {
 		buf = append(buf, l.live[k]...)
 	}
-	renamed, err := replace(l.path, buf)
-	if !renamed {
-		l.due = l.size + compactAt
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("journal: compact: %w", err)
+	if renamed, err = replace(l.path, buf); err != nil {
+		return renamed, err
 	}
 	f, err := os.OpenFile(l.path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return fmt.Errorf("journal: compact: %w", err)
+		return true, err
 	}
 	l.Close()
-	l.f, l.size, l.due = f, int64(len(buf)), compactAt
-	return nil
+	l.f, l.size, l.next = f, int64(len(buf)), compactAt
+	return true, nil
 }
 
 // Torn is the tail Open cut off; zero when it cut none.

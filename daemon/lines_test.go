@@ -498,6 +498,7 @@ func (p *linesPlatform) MemberOf(int) (core.Mark, core.ProcHandle, bool) {
 type memLog struct{}
 
 func (memLog) Append([]core.Effect, bool) error { return nil }
+func (memLog) CompactIfDue() error              { return nil }
 
 type noPlans struct{}
 

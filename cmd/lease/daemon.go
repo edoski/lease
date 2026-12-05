@@ -83,6 +83,7 @@ func startDaemon(ln *net.UnixListener) (*daemon.Daemon, error) {
 	if err != nil {
 		return nil, failed(err)
 	}
+	log.Logf = daemon.Logf(os.Stderr)
 	var j world.Journal = log
 	var fault func(string)
 	if f := newFaults(); f != nil {
