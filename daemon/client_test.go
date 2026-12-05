@@ -245,15 +245,15 @@ func TestTheClientEnvelopeIsLeaseClient1(t *testing.T) {
 	}
 
 	req := `{"id":1,"op":"api","method":"hello","body":{"protocol":"lease-client/1"}}`
-	check(req, call(req), `{"id":1,"refusal":{"class":"refused","cause":"not a member"}}`)
+	check(req, call(req), `{"id":1,"refusal":{"class":"refused","cause":"not a member"},"code":2,"line":"refused: not a member"}`)
 
 	run("get", "dev")(h)
 	memberOf("dev")(h)
 	id := string(h.lease("dev"))
 	req = `{"id":2,"op":"api","method":"port","body":{"name":"web"}}`
-	check(req, call(req), `{"id":2,"refusal":{"class":"refused","cause":"web is a step of `+id+`","lease":"`+id+`"},"lease":"`+id+`"}`)
+	check(req, call(req), `{"id":2,"refusal":{"class":"refused","cause":"web is a step of `+id+`","lease":"`+id+`"},"lease":"`+id+`","code":2,"line":"refused: web is a step of `+id+`"}`)
 	req = `{"id":3,"op":"api","method":"spawn","body":{"name":"svc","argv":["sleep","9"]}}`
-	check(req, call(req), `{"id":3,"refusal":{"class":"refused","cause":"argv[0] \"sleep\" is not absolute","lease":"`+id+`"},"lease":"`+id+`"}`)
+	check(req, call(req), `{"id":3,"refusal":{"class":"refused","cause":"argv[0] \"sleep\" is not absolute","lease":"`+id+`"},"lease":"`+id+`","code":2,"line":"refused: argv[0] \"sleep\" is not absolute"}`)
 	req = `{"id":4,"op":"api","method":"port","body":{"name":"api"}}`
 	got := call(req)
 	var port struct {
@@ -275,8 +275,8 @@ func TestTheClientEnvelopeIsLeaseClient1(t *testing.T) {
 		return nil, false
 	})(h)
 	req = `{"id":5,"op":"api","method":"spawn","body":{"name":"svc","argv":["/bin/false"]}}`
-	check(req, call(req), `{"id":5,"refusal":{"class":"start-failed","cause":"exit: exit 1","next":"lease logs `+id+`","lease":"`+id+`"},"lease":"`+id+`"}`)
+	check(req, call(req), `{"id":5,"refusal":{"class":"start-failed","cause":"exit: exit 1","next":"lease logs `+id+`","lease":"`+id+`"},"lease":"`+id+`","code":4,"line":"start-failed: exit: exit 1; next: lease logs `+id+`"}`)
 	// a conflict over a name the lease added says to use another
 	req = `{"id":6,"op":"api","method":"spawn","body":{"name":"api","argv":["/bin/false"]}}`
-	check(req, call(req), `{"id":6,"refusal":{"class":"conflict","cause":"api is not a proc","next":"call it with another name","lease":"`+id+`"},"lease":"`+id+`"}`)
+	check(req, call(req), `{"id":6,"refusal":{"class":"conflict","cause":"api is not a proc","next":"call it with another name","lease":"`+id+`"},"lease":"`+id+`","code":2,"line":"conflict: api is not a proc; next: call it with another name"}`)
 }

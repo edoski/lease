@@ -109,6 +109,23 @@ type Reply struct {
 	Body         json.RawMessage `json:"body,omitempty"`  // api
 }
 
+// MarshalJSON writes a refusal's `code` (its class's exit code) and `line`
+// (`<class>: <cause>[; next: <next>]`) beside `refusal`. They were
+// lease-client/1's refusal fields until #14 replaced them without a protocol
+// bump, and a client written before then reads a reply with no non-zero
+// `code` as a success. Clients that read `refusal` ignore them.
+func (r Reply) MarshalJSON() ([]byte, error) {
+	type plain Reply
+	if r.Refusal == nil {
+		return json.Marshal(plain(r))
+	}
+	return json.Marshal(struct {
+		plain
+		Code int    `json:"code"`
+		Line string `json:"line"`
+	}{plain(r), r.Refusal.Class.Exit(), r.Refusal.Error()})
+}
+
 // Owned is one leased pid as owns answers it: the lease, and the owner the
 // kill guard compares, a call's lease naming its call's owner.
 type Owned struct {
