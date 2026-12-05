@@ -9,11 +9,15 @@ import "slices"
 func (r *red) open(in Open) {
 	s := r.s
 	if c := s.Calls[in.Call.ID]; c != nil {
-		if c.Owner.IsZero() && !in.Call.Owner.IsZero() || c.Exec == "" && in.Call.Exec != "" {
+		if c.Owner.IsZero() && !in.Call.Owner.IsZero() || c.Exec == "" && in.Call.Exec != "" || c.Work == "" && in.Call.Work != "" {
 			// a call rebuilt from its mark after a restart lost its record:
-			// the re-attaching CLI names its owner and its exec again
+			// the re-attaching CLI names its owner, its exec and its command
+			// again
 			if c.Owner.IsZero() {
 				c.Owner = in.Call.Owner
+			}
+			if c.Work == "" {
+				c.Work = in.Call.Work
 			}
 			if c.Exec == "" && in.Call.Exec != "" {
 				l := s.Leases[in.Call.Exec]
@@ -43,6 +47,10 @@ func (r *red) open(in Open) {
 	r.heard(in.Call.Owner)
 	c := in.Call
 	c.Uses, c.Ports, c.Admission, c.Opened = nil, nil, Light{}, s.now
+	if _, quiet := in.Ask.(QuietWaiting); quiet && c.Owner.IsZero() && !r.inRunningTree(&c) { // guard:I22
+		r.refuseWith(in.Req, NoOwnerQuiet())
+		return
+	}
 	for range in.Ports {
 		p, ok := r.claim(ClaimedByCall{c.ID})
 		if !ok {

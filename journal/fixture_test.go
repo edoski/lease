@@ -113,6 +113,7 @@ func TestV1FixtureConverts(t *testing.T) {
 	for i, e := range want {
 		if jc, ok := e.(core.JournalCall); ok {
 			jc.Call.Admission = withoutLaterFields(jc.Call.Admission)
+			jc.Call.Work = "" // added after v1, with omitempty: quiet's lines name a run by it
 			want[i] = jc
 		}
 	}

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -18,7 +19,8 @@ import (
 // tree is let in: no open answered, no quiet held, no new exec's use of
 // its lease. What runs is never stopped, and calls inside a running tree
 // still run at once (I15). An exec re-attaching after a restart is not
-// held: its command may already run (I13).
+// held: its command may already run (I13). Quiet is an agent's: a run with
+// no owner from outside every running tree is refused --quiet (I22).
 
 // memory takes a reading of the machine's memory (I21).
 func (r *red) memory(m Reading) {
@@ -276,11 +278,12 @@ func (r *red) undrained(c *Call, w QuietWaiting, req ReqID) {
 		cause = "quiet: urgent, " + cause[len("quiet: "):]
 	}
 	r.end(c.ID)
-	r.refuseWith(req, &Refusal{Class: ClassWaiting, Cause: cause, Next: "rerun with run_in_background and --max 3600 once they end; lease ls --all shows them"})
+	r.refuseWith(req, &Refusal{Class: ClassWaiting, Cause: cause, Next: "rerun with run_in_background and --max 3600 once they end"})
 }
 
 // Outside is the work from outside head's tree that a quiet head waits
-// on: each running call, and each lease in Starting.
+// on: each running call, the longest open first, and each lease in
+// Starting.
 func Outside(s *State, head *Call) ([]*Call, []*Lease) {
 	var calls []*Call
 	var leases []*Lease
@@ -289,6 +292,15 @@ func Outside(s *State, head *Call) ([]*Call, []*Lease) {
 			calls = append(calls, c)
 		}
 	}
+	slices.SortStableFunc(calls, func(a, b *Call) int { // one rebuilt from its mark has no open: last
+		unknown := func(c *Call) int {
+			if c.Opened == 0 {
+				return 1
+			}
+			return 0
+		}
+		return cmp.Or(cmp.Compare(unknown(a), unknown(b)), cmp.Compare(a.Opened, b.Opened))
+	})
 	for _, l := range sortedLeases(s) {
 		if IsStarting(l.State) && !leaseInTree(s, l, head.ID) {
 			leases = append(leases, l)
@@ -301,10 +313,14 @@ func Outside(s *State, head *Call) ([]*Call, []*Lease) {
 func outsideText(s *State, calls []*Call, leases []*Lease) string {
 	var parts []string
 	for _, c := range calls {
-		parts = append(parts, fmt.Sprintf("%s (pid %d, by %s, open %s)", c.ID, c.CLI.Pid, c.Owner, duration(since(s.now, c.Opened))))
+		open := "?"
+		if c.Opened != 0 {
+			open = duration(since(s.now, c.Opened))
+		}
+		parts = append(parts, fmt.Sprintf("%s, open %s", RunText(c), open))
 	}
 	for _, l := range leases {
-		parts = append(parts, fmt.Sprintf("%s starting (by %s)", l.ID, l.Owner))
+		parts = append(parts, fmt.Sprintf("%s starting, %s", l.ID, Who(l.Owner)))
 	}
 	if len(parts) > 3 {
 		parts = append(parts[:3], fmt.Sprintf("%d more", len(parts)-3))
@@ -365,6 +381,16 @@ func EndWarn(c *Call) []string {
 	return warn
 }
 
+// NoOwnerQuiet refuses --quiet to a run with no owner from outside every
+// running call's tree (I22). Quiet drains the machine and holds it for an
+// agent's timing; a caller no agent owns, such as a hook started outside
+// every thread, has no timing an agent waits on: on 5 Dec seven such
+// teardowns took the queue's head in turn in 26 minutes.
+func NoOwnerQuiet() *Refusal {
+	return &Refusal{Class: ClassRefused, Cause: "quiet: no owner; quiet holds the machine for an agent's timing run, and a run no agent owns has none",
+		Next: "lease run -- <cmd…> runs it plain; a timing run starts from its agent, which sets the owner"}
+}
+
 // CheckUrgent refuses an --urgent a run cannot take: on light work, which
 // waits at most LightWaitMax, so urgency has nothing to order; or a reason
 // that is empty, longer than MaxUrgent bytes, or more than one line.
@@ -381,23 +407,32 @@ func CheckUrgent(why string, quiet bool) *Refusal {
 }
 
 // quietWaiting is a quiet call's line at --max: its place, and what the
-// queue waits for.
+// queue waits for, named: the hold or the head ahead of it, or the head's
+// outside work, each with its pid, command, owner and age.
 func (r *red) quietWaiting(c *Call, w QuietWaiting) *Refusal {
 	s := r.s
 	cause := "quiet: "
 	if w.Urgent != "" {
 		cause += "urgent, "
 	}
-	cause += fmt.Sprintf("%d ahead, ", slices.Index(s.Queue, c.ID))
+	cause += fmt.Sprintf("%d ahead", slices.Index(s.Queue, c.ID))
 	if h := r.held(); h != nil {
-		cause += fmt.Sprintf("held by %s for %s", h.Owner, duration(since(s.now, h.Admission.(QuietHeld).Since)))
+		a := h.Admission.(QuietHeld)
+		cause += fmt.Sprintf("; %s, holds it for %s, at most %s more", RunText(h), duration(since(s.now, a.Since)), duration(since(a.Since.Add(QuietHoldMax), s.now)))
 	} else {
 		head := s.Calls[s.Queue[0]]
+		hw, _ := head.Admission.(QuietWaiting)
 		calls, leases := Outside(s, head)
-		cause += fmt.Sprintf("%d running outside it", len(calls)+len(leases))
-		if c.ID == head.ID {
-			cause += r.drainText(w)
+		n := len(calls) + len(leases)
+		switch {
+		case c.ID != head.ID:
+			cause += fmt.Sprintf("; the head is %s, waiting %s there on %d running outside it", RunText(head), duration(since(s.now, hw.Head)), n)
+		case n > 0:
+			cause += fmt.Sprintf(", %d running outside it: %s", n, outsideText(s, calls, leases))
+		default:
+			cause += ", 0 running outside it"
 		}
+		cause += r.drainText(hw)
 	}
 	if s.Low {
 		cause += "; " + MemText(s.Mem)
@@ -433,15 +468,58 @@ func (r *red) lightWaiting(c *Call) *Refusal {
 	if head, on := Drain(s, s.now); on {
 		calls, leases := Outside(s, head)
 		return &Refusal{Class: ClassWaiting, Next: "lease why " + string(head.ID) + ", or " + next,
-			Cause: fmt.Sprintf("draining for quiet: %d running, %s waiting %s", len(calls)+len(leases), head.ID, duration(since(s.now, head.Opened)))}
+			Cause: fmt.Sprintf("draining for quiet: %d running; the head is %s, waiting %s", len(calls)+len(leases), RunText(head), duration(since(s.now, head.Opened)))}
 	}
 	if h := r.held(); h != nil {
 		if a := h.Admission.(QuietHeld); a.Drained {
 			return &Refusal{Class: ClassWaiting, Next: "lease why " + string(h.ID) + ", or " + next,
-				Cause: fmt.Sprintf("quiet: %s holds the drained machine for %s, at most %s more", h.ID, duration(since(s.now, a.Since)), duration(since(a.Since.Add(QuietHoldMax), s.now)))}
+				Cause: fmt.Sprintf("quiet: %s, holds the drained machine for %s, at most %s more", RunText(h), duration(since(s.now, a.Since)), duration(since(a.Since.Add(QuietHoldMax), s.now)))}
 		}
 	}
 	return Refuse(ClassWaiting, "quiet")
+}
+
+// Command is a run's command head in a line, from its work key: its
+// program's name and its first argument, "pnpm -s"; "?" when the call has
+// none. A control character reads as "?", so the line stays one line, and
+// past maxCommand runes it ends in "…". The key joins the two with a
+// space, so a program path holding one loses its start too.
+func Command(c *Call) string {
+	if c.Work == "" {
+		return "?"
+	}
+	prog, arg, _ := strings.Cut(c.Work, " ")
+	w := prog[strings.LastIndexByte(prog, '/')+1:]
+	if arg != "" {
+		w += " " + arg
+	}
+	w = strings.Map(func(r rune) rune {
+		if r < ' ' || r == 0x7f {
+			return '?'
+		}
+		return r
+	}, w)
+	if r := []rune(w); len(r) > maxCommand {
+		w = string(r[:maxCommand-1]) + "…"
+	}
+	return w
+}
+
+// maxCommand is the most runes of a command head a line prints: a first
+// argument is often a script's whole path.
+const maxCommand = 80
+
+// Who is an owner in a line: "by <owner>", or "no owner".
+func Who(o OwnerURI) string {
+	if o.IsZero() {
+		return "no owner"
+	}
+	return "by " + o.String()
+}
+
+// RunText names a run in a line: "pid 49914 (pnpm -s), no owner".
+func RunText(c *Call) string {
+	return fmt.Sprintf("pid %d (%s), %s", c.CLI.Pid, Command(c), Who(c.Owner))
 }
 
 // MemText is a wait on memory in a waiting line, with its numbers:

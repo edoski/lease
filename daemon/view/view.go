@@ -135,26 +135,32 @@ func (d View) Ls(st *core.State, all bool, owner core.OwnerURI, cpu CPU) string 
 }
 
 // admission is one line per quiet call, held first, then the queue in its
-// order (§4.4).
+// order (§4.4); the head's, once its clocks run, ends with what it waits
+// on.
 func (d View) admission(st *core.State) string {
 	var b strings.Builder
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
 		c := st.Calls[id]
 		if _, ok := c.Admission.(core.QuietHeld); ok {
-			fmt.Fprintf(&b, "quiet: %s %s, by %s\n", id, d.quiet(st, c), c.Owner)
+			fmt.Fprintf(&b, "quiet: %s %s; %s\n", id, d.quiet(st, c), core.RunText(c))
 		}
 	}
-	for _, id := range st.Queue {
+	for i, id := range st.Queue {
 		if c := st.Calls[id]; c != nil {
-			fmt.Fprintf(&b, "quiet: %s %s, by %s\n", id, d.quiet(st, c), c.Owner)
+			fmt.Fprintf(&b, "quiet: %s %s; %s", id, d.quiet(st, c), core.RunText(c))
+			if w, _ := c.Admission.(core.QuietWaiting); i == 0 && w.Head != 0 {
+				b.WriteString("; waits on " + d.outside(st, c))
+			}
+			b.WriteString("\n")
 		}
 	}
 	return b.String()
 }
 
 // quiet is where a quiet call stands: "held 4m[, urgent: <why>][,
-// drained][, disturbed by <n>]" or "waiting[, urgent: <why>], <n> ahead[,
-// drains in 12m0s | , draining 3m, refused in 27m0s]"; "" for light work.
+// drained][, disturbed by <n>]" or "waiting 5m0s[, urgent: <why>], <n>
+// ahead[, drains in 12m0s | , draining 3m, refused in 27m0s]"; "" for
+// light work.
 func (d View) quiet(st *core.State, c *core.Call) string {
 	urgent := func(why string) string {
 		if why == "" {
@@ -173,7 +179,7 @@ func (d View) quiet(st *core.State, c *core.Call) string {
 		}
 		return s
 	case core.QuietWaiting:
-		s := fmt.Sprintf("waiting%s, %d ahead", urgent(a.Urgent), slices.Index(st.Queue, c.ID))
+		s := fmt.Sprintf("waiting %s%s, %d ahead", d.since(c.Opened), urgent(a.Urgent), slices.Index(st.Queue, c.ID))
 		if a.Head != 0 {
 			start := a.Head.Add(core.QuietDrainAfter)
 			if d.now() < start {
@@ -185,6 +191,29 @@ func (d View) quiet(st *core.State, c *core.Call) string {
 	case core.Light:
 	}
 	return ""
+}
+
+// outside is a head's outside work in its ls line: "<n> running outside
+// it: <run>, open <dur>, …", the longest open first, three, then a count,
+// as its own waiting line names them.
+func (d View) outside(st *core.State, head *core.Call) string {
+	calls, leases := core.Outside(st, head)
+	n := len(calls) + len(leases)
+	s := fmt.Sprintf("%d running outside it", n)
+	var parts []string
+	for _, c := range calls {
+		parts = append(parts, fmt.Sprintf("%s, open %s", core.RunText(c), d.ago(c.Opened)))
+	}
+	for _, l := range leases {
+		parts = append(parts, fmt.Sprintf("%s starting, %s", l.ID, core.Who(l.Owner)))
+	}
+	if len(parts) > 3 {
+		parts = append(parts[:3], fmt.Sprintf("%d more", len(parts)-3))
+	}
+	if len(parts) > 0 {
+		s += ": " + strings.Join(parts, ", ")
+	}
+	return s
 }
 
 // cores is milli-cores as cores, to a tenth.
@@ -232,14 +261,13 @@ func sizeText(n int64) string {
 
 // Why: a lease's owner, holders, state, resolved versions and tools; a
 // call, by its id or its CLI's pid, and what it waits on; a pid, port or
-// path no lease owns is "not leased", with its listener (§4.1). works is
-// each open run's work key, which names its command.
-func (d View) Why(st *core.State, what string, works map[core.CallID]string) string {
+// path no lease owns is "not leased", with its listener (§4.1).
+func (d View) Why(st *core.State, what string) string {
 	if l := st.Leases[core.LeaseID(what)]; l != nil {
 		return d.whyLease(st, l)
 	}
 	if c := st.Calls[core.CallID(what)]; c != nil {
-		return d.whyCall(st, c, works)
+		return d.whyCall(st, c)
 	}
 	if n, err := strconv.Atoi(what); err == nil && n > 0 {
 		if c, ok := st.Ports[uint16(n)]; ok && n <= 65535 {
@@ -255,7 +283,7 @@ func (d View) Why(st *core.State, what string, works map[core.CallID]string) str
 		}
 		for _, id := range slices.Sorted(maps.Keys(st.Calls)) { // a call's CLI, after the ports a refusal names
 			if c := st.Calls[id]; c.CLI.Pid == n {
-				return d.whyCall(st, c, works)
+				return d.whyCall(st, c)
 			}
 		}
 		if m, h, ok := d.Platform.MemberOf(n); ok {
@@ -303,9 +331,9 @@ func (d View) Why(st *core.State, what string, works map[core.CallID]string) str
 // whyCall is a call's class and state and, while it waits on quiet work,
 // what it waits on: the hold or the drain ahead of it, each run and each
 // starting lease from outside the head's tree, and the deadlines (§4.4).
-func (d View) whyCall(st *core.State, c *core.Call, works map[core.CallID]string) string {
+func (d View) whyCall(st *core.State, c *core.Call) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "call %s (pid %d, %s) of %s, open %s\n", c.ID, c.CLI.Pid, command(works, c.ID), c.Owner, d.ago(c.Opened))
+	fmt.Fprintf(&b, "call %s: %s, open %s\n", c.ID, core.RunText(c), d.ago(c.Opened))
 	now := d.now()
 	_, waits := st.CallWaits[c.ID]
 	var held *core.Call
@@ -329,10 +357,14 @@ func (d View) whyCall(st *core.State, c *core.Call, works map[core.CallID]string
 		}
 		if held != nil {
 			h := held.Admission.(core.QuietHeld)
-			fmt.Fprintf(&b, "waits on the hold of %s by %s, held %s, which lapses in %s\n", held.ID, held.Owner, d.ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
+			fmt.Fprintf(&b, "waits on the hold of %s: %s, held %s, which lapses in %s\n", held.ID, core.RunText(held), d.ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
 		}
 		if head != nil && head.ID != c.ID {
-			fmt.Fprintf(&b, "waits behind %s at the head\n", head.ID)
+			there := ""
+			if at := head.Admission.(core.QuietWaiting).Head; at != 0 {
+				there = ", there " + d.ago(at)
+			}
+			fmt.Fprintf(&b, "waits behind %s at the head: %s%s\n", head.ID, core.RunText(head), there)
 			return b.String()
 		}
 		if a.Head != 0 {
@@ -360,11 +392,11 @@ func (d View) whyCall(st *core.State, c *core.Call, works map[core.CallID]string
 			fmt.Fprintf(&b, "light, waiting: %s\n", core.MemText(st.Mem))
 			return b.String()
 		case drain && head != nil:
-			fmt.Fprintf(&b, "light, waiting: the machine drains for quiet %s by %s\n", head.ID, head.Owner)
+			fmt.Fprintf(&b, "light, waiting: the machine drains for quiet %s: %s\n", head.ID, core.RunText(head))
 			c = head
 		case held != nil && held.Admission.(core.QuietHeld).Drained:
 			h := held.Admission.(core.QuietHeld)
-			fmt.Fprintf(&b, "light, waiting: quiet %s by %s holds the drained machine, held %s, which lapses in %s\n", held.ID, held.Owner, d.ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
+			fmt.Fprintf(&b, "light, waiting: quiet %s holds the drained machine: %s, held %s, which lapses in %s\n", held.ID, core.RunText(held), d.ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
 			return b.String()
 		default:
 			fmt.Fprintf(&b, "light, waiting on quiet at most %s from its open\n", d.dur(core.LightWaitMax))
@@ -374,28 +406,12 @@ func (d View) whyCall(st *core.State, c *core.Call, works map[core.CallID]string
 	calls, leases := core.Outside(st, c)
 	fmt.Fprintf(&b, "outside its tree: %d running, %d starting\n", len(calls), len(leases))
 	for _, o := range calls {
-		fmt.Fprintf(&b, "  pid %d %s by %s, open %s (call %s)\n", o.CLI.Pid, command(works, o.ID), o.Owner, d.ago(o.Opened), o.ID)
+		fmt.Fprintf(&b, "  %s, open %s (call %s)\n", core.RunText(o), d.ago(o.Opened), o.ID)
 	}
 	for _, l := range leases {
-		fmt.Fprintf(&b, "  %s (%s) by %s, starting\n", l.ID, l.Name, l.Owner)
+		fmt.Fprintf(&b, "  %s (%s) %s, starting\n", l.ID, l.Name, core.Who(l.Owner))
 	}
 	return b.String()
-}
-
-// command is a run's command head, from its work key: the program's name
-// and its first argument; "?" when the daemon has none (a run opened
-// before its last restart, or a key over maxWork). The key joins the two
-// with a space, so a program path holding one reads short.
-func command(works map[core.CallID]string, id core.CallID) string {
-	w := works[id]
-	if w == "" {
-		return "?"
-	}
-	prog, arg, _ := strings.Cut(w, " ")
-	if arg == "" {
-		return filepath.Base(prog)
-	}
-	return filepath.Base(prog) + " " + arg
 }
 
 func (d View) now() core.Instant { return core.Instant(d.Clock().UnixMicro()) }

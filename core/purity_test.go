@@ -15,7 +15,7 @@ import (
 // pure is every package the core may import: no file, network, process,
 // clock or randomness. The toml package is used only to decode bytes.
 var pure = []string{
-	"encoding/json", "errors", "fmt", "maps", "slices", "sort", "strconv", "strings",
+	"cmp", "encoding/json", "errors", "fmt", "maps", "slices", "sort", "strconv", "strings",
 	"github.com/BurntSushi/toml",
 }
 
