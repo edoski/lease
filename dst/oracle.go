@@ -577,7 +577,7 @@ func (o *oracle) quiet() {
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
 		switch c := st.Calls[id]; c.Admission.(type) {
 		case core.QuietWaiting, core.QuietHeld:
-			if c.Owner.IsZero() {
+			if c.Owner.IsZero() && !o.inRunningTree(c) { // inside a running tree it is I15's
 				o.s.violate("I22", "quiet %s has no owner: a run no agent owns was queued for quiet (%T)", id, c.Admission)
 				return
 			}
