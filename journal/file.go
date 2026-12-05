@@ -13,7 +13,8 @@ import (
 )
 
 // compactAt: a log this many bytes long, and four times its live records,
-// is rewritten at start, so replay stays proportional to what lives.
+// is rewritten, at start and while it runs (Log.Append), so replay stays
+// proportional to what lives.
 const compactAt = 1 << 20
 
 // Open replays the journal at path, creating it if missing, and returns a
@@ -40,7 +41,7 @@ func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 	older := valid > 0 && !bytes.HasPrefix(data, []byte(header)) // Replay converted an older major
 	if older || valid > compactAt {
 		if live := Compact(leases, calls); older || len(live)*4 < valid {
-			if err := replace(path, live); err != nil {
+			if _, err := replace(path, live); err != nil {
 				return nil, nil, nil, err
 			}
 			valid = len(live)
@@ -59,7 +60,13 @@ func Open(path string) (*Log, []core.Lease, []core.Call, error) {
 		return nil, nil, nil, err
 	}
 	log := NewLog(f, int64(valid))
-	log.torn = torn
+	log.torn, log.path, log.live, log.due = torn, path, map[string][]byte{}, compactAt
+	for _, c := range calls {
+		log.keep(core.JournalCall{Call: c}, frame(nil, encode(core.JournalCall{Call: c})))
+	}
+	for _, l := range leases {
+		log.keep(core.JournalLease{Lease: l}, frame(nil, encode(core.JournalLease{Lease: l})))
+	}
 	return log, leases, calls, nil
 }
 
@@ -105,12 +112,13 @@ func syncDir(dir string) error {
 }
 
 // replace writes data beside path, fsyncs it, renames it over path and
-// fsyncs the folder, so a crash leaves either log whole.
-func replace(path string, data []byte) error {
+// fsyncs the folder, so a crash leaves either log whole. renamed says
+// whether path is the new file, also when the folder's fsync failed.
+func replace(path string, data []byte) (renamed bool, err error) {
 	tmp := path + ".compact"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = f.Write(data)
 	if err == nil {
@@ -124,7 +132,7 @@ func replace(path string, data []byte) error {
 	}
 	if err != nil {
 		os.Remove(tmp)
-		return err
+		return false, err
 	}
-	return syncDir(filepath.Dir(path))
+	return true, syncDir(filepath.Dir(path))
 }

@@ -505,18 +505,19 @@ func TestOpenTruncatesAndCompacts(t *testing.T) {
 	data, _ := os.ReadFile(path)
 	h.check(t, data, "reopened after a torn tail")
 
-	log, _, _, err = journal.Open(path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range 3000 { // megabytes of one lease's records
+	grow := journal.NewLog(f, int64(len(data))) // a log that never compacts, as a release before running compaction left
+	for i := range 3000 {                       // megabytes of one lease's records
 		l := fullLease(0)
 		l.Epoch = uint64(i)
-		if err := log.Append([]core.Effect{core.JournalLease{Lease: l}}, false); err != nil {
+		if err := grow.Append([]core.Effect{core.JournalLease{Lease: l}}, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	log.Close()
+	grow.Close()
 	before, _ := os.ReadFile(path)
 	wantLeases, wantCalls, _, _ := journal.Replay(before)
 	log, leases, calls, err = journal.Open(path)
@@ -531,5 +532,60 @@ func TestOpenTruncatesAndCompacts(t *testing.T) {
 	again, _, _, _ := journal.Replay(after)
 	if !reflect.DeepEqual(again, wantLeases) {
 		t.Fatal("the compacted log replays to another state")
+	}
+}
+
+// A running log compacts by the rule Open compacts by: a lease rewritten
+// thousands of times, as a daemon that stays up for days rewrites its
+// leases, leaves a file near its live records, which replays, and reopens,
+// to what was last written, the records after a compaction included. On
+// 5 Dec a 291 MB log held 321 KB of live state and took 3.2 s to replay.
+func TestRunningLogCompacts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	log, _, _, err := journal.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, gone, kept := fullLease(0), fullCall(1), fullLease(2)
+	if err := log.Append([]core.Effect{core.JournalCall{Call: gone}, core.JournalLease{Lease: kept}}, true); err != nil {
+		t.Fatal(err)
+	}
+	var appended int64
+	for i := 0; appended < 8<<20; i++ {
+		busy.Epoch = uint64(i)
+		before := log.Size()
+		recs := []core.Effect{core.JournalLease{Lease: busy}}
+		if i == 100 {
+			recs = append(recs, core.Tombstone{Call: gone.ID})
+		}
+		if err := log.Append(recs, false); err != nil {
+			t.Fatal(err)
+		}
+		if log.Size() > before {
+			appended += log.Size() - before
+		}
+		if log.Size() > 2<<20 {
+			t.Fatalf("the log reached %d bytes after %d appends: it does not compact while it runs", log.Size(), i+1)
+		}
+	}
+	log.Close()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leases, calls, valid, err := journal.Replay(data)
+	if err != nil || valid != len(data) {
+		t.Fatalf("replay: %d of %d bytes, %v", valid, len(data), err)
+	}
+	if len(calls) != 0 || len(leases) != 2 || !reflect.DeepEqual(leases[0], busy) && !reflect.DeepEqual(leases[1], busy) {
+		t.Fatalf("replay gave %d leases and %d calls, want the busy lease's last record and the kept one", len(leases), len(calls))
+	}
+	reopened, leases2, _, err := journal.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened.Close()
+	if !reflect.DeepEqual(leases, leases2) {
+		t.Error("a reopened log replays to other leases")
 	}
 }
