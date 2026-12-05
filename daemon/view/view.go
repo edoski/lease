@@ -135,7 +135,8 @@ func (d View) Ls(st *core.State, all bool, owner core.OwnerURI, cpu CPU) string 
 }
 
 // admission is one line per quiet call, held first, then the queue in its
-// order (§4.4).
+// order (§4.4); the head's, once its clocks run, ends with what it waits
+// on.
 func (d View) admission(st *core.State) string {
 	var b strings.Builder
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
@@ -144,9 +145,13 @@ func (d View) admission(st *core.State) string {
 			fmt.Fprintf(&b, "quiet: %s %s; %s\n", id, d.quiet(st, c), core.RunText(c))
 		}
 	}
-	for _, id := range st.Queue {
+	for i, id := range st.Queue {
 		if c := st.Calls[id]; c != nil {
-			fmt.Fprintf(&b, "quiet: %s %s; %s\n", id, d.quiet(st, c), core.RunText(c))
+			fmt.Fprintf(&b, "quiet: %s %s; %s", id, d.quiet(st, c), core.RunText(c))
+			if w, _ := c.Admission.(core.QuietWaiting); i == 0 && w.Head != 0 {
+				b.WriteString("; waits on " + d.outside(st, c))
+			}
+			b.WriteString("\n")
 		}
 	}
 	return b.String()
@@ -154,8 +159,8 @@ func (d View) admission(st *core.State) string {
 
 // quiet is where a quiet call stands: "held 4m[, urgent: <why>][,
 // drained][, disturbed by <n>]" or "waiting 5m0s[, urgent: <why>], <n>
-// ahead[, on <n> running outside it][, drains in 12m0s | , draining 3m,
-// refused in 27m0s]"; "" for light work.
+// ahead[, drains in 12m0s | , draining 3m, refused in 27m0s]"; "" for
+// light work.
 func (d View) quiet(st *core.State, c *core.Call) string {
 	urgent := func(why string) string {
 		if why == "" {
@@ -175,10 +180,6 @@ func (d View) quiet(st *core.State, c *core.Call) string {
 		return s
 	case core.QuietWaiting:
 		s := fmt.Sprintf("waiting %s%s, %d ahead", d.since(c.Opened), urgent(a.Urgent), slices.Index(st.Queue, c.ID))
-		if len(st.Queue) > 0 && st.Queue[0] == c.ID {
-			calls, leases := core.Outside(st, c)
-			s += fmt.Sprintf(", on %d running outside it", len(calls)+len(leases))
-		}
 		if a.Head != 0 {
 			start := a.Head.Add(core.QuietDrainAfter)
 			if d.now() < start {
@@ -190,6 +191,29 @@ func (d View) quiet(st *core.State, c *core.Call) string {
 	case core.Light:
 	}
 	return ""
+}
+
+// outside is a head's outside work in its ls line: "<n> running outside
+// it: <run>, open <dur>, …", the longest open first, three, then a count,
+// as its own waiting line names them.
+func (d View) outside(st *core.State, head *core.Call) string {
+	calls, leases := core.Outside(st, head)
+	n := len(calls) + len(leases)
+	s := fmt.Sprintf("%d running outside it", n)
+	var parts []string
+	for _, c := range calls {
+		parts = append(parts, fmt.Sprintf("%s, open %s", core.RunText(c), d.ago(c.Opened)))
+	}
+	for _, l := range leases {
+		parts = append(parts, fmt.Sprintf("%s starting, %s", l.ID, core.Who(l.Owner)))
+	}
+	if len(parts) > 3 {
+		parts = append(parts[:3], fmt.Sprintf("%d more", len(parts)-3))
+	}
+	if len(parts) > 0 {
+		s += ": " + strings.Join(parts, ", ")
+	}
+	return s
 }
 
 // cores is milli-cores as cores, to a tenth.
@@ -237,8 +261,7 @@ func sizeText(n int64) string {
 
 // Why: a lease's owner, holders, state, resolved versions and tools; a
 // call, by its id or its CLI's pid, and what it waits on; a pid, port or
-// path no lease owns is "not leased", with its listener (§4.1). works is
-// each open run's work key, which names its command.
+// path no lease owns is "not leased", with its listener (§4.1).
 func (d View) Why(st *core.State, what string) string {
 	if l := st.Leases[core.LeaseID(what)]; l != nil {
 		return d.whyLease(st, l)
@@ -337,7 +360,11 @@ func (d View) whyCall(st *core.State, c *core.Call) string {
 			fmt.Fprintf(&b, "waits on the hold of %s: %s, held %s, which lapses in %s\n", held.ID, core.RunText(held), d.ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
 		}
 		if head != nil && head.ID != c.ID {
-			fmt.Fprintf(&b, "waits behind %s at the head: %s, there %s\n", head.ID, core.RunText(head), d.ago(head.Admission.(core.QuietWaiting).Head))
+			there := ""
+			if at := head.Admission.(core.QuietWaiting).Head; at != 0 {
+				there = ", there " + d.ago(at)
+			}
+			fmt.Fprintf(&b, "waits behind %s at the head: %s%s\n", head.ID, core.RunText(head), there)
 			return b.String()
 		}
 		if a.Head != 0 {

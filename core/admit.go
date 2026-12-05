@@ -278,7 +278,7 @@ func (r *red) undrained(c *Call, w QuietWaiting, req ReqID) {
 		cause = "quiet: urgent, " + cause[len("quiet: "):]
 	}
 	r.end(c.ID)
-	r.refuseWith(req, &Refusal{Class: ClassWaiting, Cause: cause, Next: "rerun with run_in_background and --max 3600 once they end; lease ls --all shows them"})
+	r.refuseWith(req, &Refusal{Class: ClassWaiting, Cause: cause, Next: "rerun with run_in_background and --max 3600 once they end"})
 }
 
 // Outside is the work from outside head's tree that a quiet head waits
@@ -292,7 +292,15 @@ func Outside(s *State, head *Call) ([]*Call, []*Lease) {
 			calls = append(calls, c)
 		}
 	}
-	slices.SortStableFunc(calls, func(a, b *Call) int { return cmp.Compare(a.Opened, b.Opened) })
+	slices.SortStableFunc(calls, func(a, b *Call) int { // one rebuilt from its mark has no open: last
+		unknown := func(c *Call) int {
+			if c.Opened == 0 {
+				return 1
+			}
+			return 0
+		}
+		return cmp.Or(cmp.Compare(unknown(a), unknown(b)), cmp.Compare(a.Opened, b.Opened))
+	})
 	for _, l := range sortedLeases(s) {
 		if IsStarting(l.State) && !leaseInTree(s, l, head.ID) {
 			leases = append(leases, l)
@@ -305,7 +313,11 @@ func Outside(s *State, head *Call) ([]*Call, []*Lease) {
 func outsideText(s *State, calls []*Call, leases []*Lease) string {
 	var parts []string
 	for _, c := range calls {
-		parts = append(parts, fmt.Sprintf("%s, open %s", RunText(c), duration(since(s.now, c.Opened))))
+		open := "?"
+		if c.Opened != 0 {
+			open = duration(since(s.now, c.Opened))
+		}
+		parts = append(parts, fmt.Sprintf("%s, open %s", RunText(c), open))
 	}
 	for _, l := range leases {
 		parts = append(parts, fmt.Sprintf("%s starting, %s", l.ID, Who(l.Owner)))
@@ -469,19 +481,33 @@ func (r *red) lightWaiting(c *Call) *Refusal {
 
 // Command is a run's command head in a line, from its work key: its
 // program's name and its first argument, "pnpm -s"; "?" when the call has
-// none. The key joins the two with a space, so a program path holding one
-// reads short.
+// none. A control character reads as "?", so the line stays one line, and
+// past maxCommand runes it ends in "…". The key joins the two with a
+// space, so a program path holding one loses its start too.
 func Command(c *Call) string {
 	if c.Work == "" {
 		return "?"
 	}
 	prog, arg, _ := strings.Cut(c.Work, " ")
-	prog = prog[strings.LastIndexByte(prog, '/')+1:]
-	if arg == "" {
-		return prog
+	w := prog[strings.LastIndexByte(prog, '/')+1:]
+	if arg != "" {
+		w += " " + arg
 	}
-	return prog + " " + arg
+	w = strings.Map(func(r rune) rune {
+		if r < ' ' || r == 0x7f {
+			return '?'
+		}
+		return r
+	}, w)
+	if r := []rune(w); len(r) > maxCommand {
+		w = string(r[:maxCommand-1]) + "…"
+	}
+	return w
 }
+
+// maxCommand is the most runes of a command head a line prints: a first
+// argument is often a script's whole path.
+const maxCommand = 80
 
 // Who is an owner in a line: "by <owner>", or "no owner".
 func Who(o OwnerURI) string {

@@ -34,7 +34,7 @@ func TestWhyNamesWhatAQuietCallWaitsOn(t *testing.T) {
 	d := View{Clock: func() time.Time { return t0.Add(now) }}
 	want := []string{
 		"call 202@1: pid 202 (bench), by test:q, open 45m",
-		"quiet, waiting 45m0s, 0 ahead, on 1 running outside it, draining 15m0s, refused in 15m0s",
+		"quiet, waiting 45m0s, 0 ahead, draining 15m0s, refused in 15m0s",
 		"drain: on since 10:31:00 (15m ago): new plain runs from outside its tree wait; refused at 11:01:00 (in 15m0s)",
 		"outside its tree: 1 running, 0 starting",
 		"  pid 101 (make render), by test:a, open 46m (call 101@1)",
@@ -55,7 +55,7 @@ func TestWhyNamesWhatAQuietCallWaitsOn(t *testing.T) {
 			t.Errorf("why on a held plain run lacks %q:\n%s", w, got)
 		}
 	}
-	if ls := d.admission(CopyState(s)); !strings.Contains(ls, "quiet: 202@1 waiting 45m0s, 0 ahead, on 1 running outside it, draining 15m0s, refused in 15m0s; pid 202 (bench), by test:q") {
+	if ls := d.admission(CopyState(s)); !strings.Contains(ls, "quiet: 202@1 waiting 45m0s, 0 ahead, draining 15m0s, refused in 15m0s; pid 202 (bench), by test:q; waits on 1 running outside it: pid 101 (make render), by test:a, open 46m") {
 		t.Errorf("ls --all's quiet line lacks the drain:\n%s", ls)
 	}
 }

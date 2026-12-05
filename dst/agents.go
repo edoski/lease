@@ -378,7 +378,7 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 		return core.Open{Req: id, Now: s.now, Call: call, Ask: c.ask, Ports: []string{"E2E"}}
 	}, func(rep core.Reply) {
 		if rep.Refusal != nil || !p.alive {
-			if _, quiet := c.ask.(core.QuietWaiting); quiet && owner.IsZero() && parent == nil && rep.Refusal != nil {
+			if _, quiet := c.ask.(core.QuietWaiting); quiet && rep.Refusal != nil && rep.Refusal.Cause == core.NoOwnerQuiet().Cause {
 				s.Stats.NoOwnerQuiet++
 			}
 			s.cliExit(c)

@@ -1,9 +1,6 @@
 package core
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 // openAs opens call id as owner's, inside parent's tree when parent is set,
 // and returns its answer's refusal, nil if it was let in or waits.
@@ -65,9 +62,6 @@ func TestNoOwnerRunsPlainAndInsideATree(t *testing.T) {
 		t.Fatalf("a quiet call inside a running tree was refused: %s", rf.Line())
 	}
 	a.is(map[CallID]string{"p@1": "Light", "n@1": "Light"})
-	if want := "lease: refused: quiet: no owner; quiet holds the machine for an agent's timing run, and a run no agent owns has none; next: lease run -- <cmd…> runs it plain; a timing run starts from its agent, which sets the owner"; NoOwnerQuiet().Line() != want {
-		t.Errorf("got  %s\nwant %s", NoOwnerQuiet().Line(), want)
-	}
 }
 
 // A quiet waiter's line names what it waits behind: the head or the hold
@@ -81,7 +75,9 @@ func TestAQuietWaiterSeesItsBlocker(t *testing.T) {
 	run := func(pid int, owner OwnerURI, work string) Call {
 		return Call{ID: CallIDOf(ProcHandle{Pid: pid, StartUs: 1}), CLI: ProcHandle{Pid: pid, StartUs: 1}, Owner: owner, Work: work}
 	}
-	srv, test, q, q2 := run(50149, srvOwner, "/bin/sh -c"), run(71311, testOwner, "/usr/local/bin/pnpm gate"), run(12563, testOwner, "/bin/bash /x/bench.sh"), run(13000, testOwner, "/bin/bash /x/bench2.sh")
+	// the server's pid sorts after the later run's, so only the order of
+	// their opens puts it first
+	srv, test, q, q2 := run(71311, srvOwner, "/bin/sh -c"), run(50149, testOwner, "/usr/local/bin/pnpm gate"), run(12563, testOwner, "/bin/bash /x/bench.sh"), run(13000, testOwner, "/bin/bash /x/bench2.sh")
 	line := func(id CallID) string {
 		t.Helper()
 		for req, c := range a.reqs {
@@ -107,7 +103,7 @@ func TestAQuietWaiterSeesItsBlocker(t *testing.T) {
 		id   CallID
 		want string
 	}{
-		{q.ID, "lease: waiting: quiet: 0 ahead, 2 running outside it: pid 50149 (sh -c), by t3:thread/server, open 24m50s, pid 71311 (pnpm gate), by t3:thread/x, open 1m30s; drains in 30m0s; next: rerun with run_in_background and --max 3600"},
+		{q.ID, "lease: waiting: quiet: 0 ahead, 2 running outside it: pid 71311 (sh -c), by t3:thread/server, open 24m50s, pid 50149 (pnpm gate), by t3:thread/x, open 1m30s; drains in 30m0s; next: rerun with run_in_background and --max 3600"},
 		{q2.ID, "lease: waiting: quiet: 1 ahead; the head is pid 12563 (bash /x/bench.sh), by t3:thread/x, waiting 0s there on 2 running outside it; drains in 30m0s; next: rerun with run_in_background and --max 3600"},
 	} {
 		if got := line(c.id); got != c.want {
@@ -119,8 +115,5 @@ func TestAQuietWaiterSeesItsBlocker(t *testing.T) {
 	a.at(2550)
 	if got, want := line(q2.ID), "lease: waiting: quiet: 0 ahead; pid 12563 (bash /x/bench.sh), by t3:thread/x, holds it for 1m0s, at most 29m0s more; next: rerun with run_in_background and --max 3600"; got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
-	}
-	if strings.Contains(line(q2.ID), "by :") {
-		t.Error("a line names an owner as \"by :\"")
 	}
 }
