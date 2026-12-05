@@ -29,9 +29,11 @@ type Machine interface {
 	Ask(a core.AskOwners)
 }
 
-// Journal is the redo log: one append per reduction, fsynced when asked.
+// Journal is the redo log: one append per reduction, fsynced when asked,
+// and a compaction weighed once the reduction's effects are handed on.
 type Journal interface {
 	Append(recs []core.Effect, sync bool) error
+	CompactIfDue() error
 }
 
 // Plans writes a lease's plan.json, its record at create and at shed, which
@@ -238,6 +240,9 @@ func (x *Executor) execute(effs []core.Effect) {
 	}
 	for _, q := range pumps {
 		x.pump(q)
+	}
+	if err := x.log.CompactIfDue(); err != nil {
+		x.err = err
 	}
 }
 

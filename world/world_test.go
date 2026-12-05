@@ -202,9 +202,10 @@ func TestReconcileAdoptsMarksOfRecordedLeases(t *testing.T) {
 }
 
 type mem struct {
-	recs  [][]core.Effect
-	syncs []bool
-	fail  error
+	recs   [][]core.Effect
+	syncs  []bool
+	fail   error
+	events []string // append, reply and compact, in order
 }
 
 func (m *mem) Append(recs []core.Effect, sync bool) error {
@@ -212,6 +213,12 @@ func (m *mem) Append(recs []core.Effect, sync bool) error {
 		return m.fail
 	}
 	m.recs, m.syncs = append(m.recs, recs), append(m.syncs, sync)
+	m.events = append(m.events, "append")
+	return nil
+}
+
+func (m *mem) CompactIfDue() error {
+	m.events = append(m.events, "compact")
 	return nil
 }
 
@@ -269,7 +276,10 @@ func (m *machine) Run(j world.Job, done func(core.Input)) {
 		panic("unexpected " + m.ran[len(m.ran)-1])
 	}
 }
-func (m *machine) Reply(r core.Reply)   { m.replies = append(m.replies, r) }
+func (m *machine) Reply(r core.Reply) {
+	m.replies = append(m.replies, r)
+	m.log.events = append(m.log.events, "reply")
+}
 func (m *machine) Ask(a core.AskOwners) {}
 
 func get(req core.ReqID) core.Input {
@@ -309,6 +319,35 @@ func TestExecutorWritesPlansAtCreateAndShed(t *testing.T) {
 	}
 	if len(m.order) > 0 || !slices.Contains(m.ran, "StopStep") {
 		t.Fatalf("write order: %v (ran %v)", m.order, m.ran)
+	}
+}
+
+// The journal weighs a compaction once a reduction's effects are handed
+// on: a reply is out before the compaction that could cost two fsyncs.
+func TestExecutorCompactsAfterTheReply(t *testing.T) {
+	log := &mem{}
+	m := &machine{log: log}
+	x := world.New(log, &plans{}, m, world.Observer{})
+	if err := x.Recover(nil, nil, scan{}); err != nil {
+		t.Fatal(err)
+	}
+	for req := range core.ReqID(3) {
+		if err := x.Deliver(get(req + 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replies := 0
+	for i, e := range log.events {
+		if e != "reply" {
+			continue
+		}
+		replies++
+		if rest := log.events[i+1:]; !slices.Contains(rest, "compact") || slices.Index(rest, "append") >= 0 && slices.Index(rest, "append") < slices.Index(rest, "compact") {
+			t.Fatalf("reply %d is not followed by a compaction before the next append: %v", replies, log.events)
+		}
+	}
+	if replies != 3 {
+		t.Fatalf("events %v, want three replies, each before a compaction", log.events)
 	}
 }
 

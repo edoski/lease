@@ -232,6 +232,8 @@ func (l faultLog) Append(recs []core.Effect, sync bool) error {
 	return err
 }
 
+func (l faultLog) CompactIfDue() error { return l.log.CompactIfDue() }
+
 func (d *Daemon) post(f func()) { d.loop <- f }
 
 // Logf is a log line writer: a timestamp, the pid, then the line.

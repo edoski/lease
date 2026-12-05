@@ -505,18 +505,19 @@ func TestOpenTruncatesAndCompacts(t *testing.T) {
 	data, _ := os.ReadFile(path)
 	h.check(t, data, "reopened after a torn tail")
 
-	log, _, _, err = journal.Open(path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range 3000 { // megabytes of one lease's records
+	grow := journal.NewLog(f, int64(len(data))) // a log that never compacts, as a release before running compaction left
+	for i := range 3000 {                       // megabytes of one lease's records
 		l := fullLease(0)
 		l.Epoch = uint64(i)
-		if err := log.Append([]core.Effect{core.JournalLease{Lease: l}}, false); err != nil {
+		if err := grow.Append([]core.Effect{core.JournalLease{Lease: l}}, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	log.Close()
+	grow.Close()
 	before, _ := os.ReadFile(path)
 	wantLeases, wantCalls, _, _ := journal.Replay(before)
 	log, leases, calls, err = journal.Open(path)
@@ -531,5 +532,69 @@ func TestOpenTruncatesAndCompacts(t *testing.T) {
 	again, _, _, _ := journal.Replay(after)
 	if !reflect.DeepEqual(again, wantLeases) {
 		t.Fatal("the compacted log replays to another state")
+	}
+}
+
+// A running log compacts by the rule Open compacts by, as the executor
+// asks after each reduction: a lease rewritten thousands of times, as a
+// daemon that stays up for days rewrites its leases, leaves a file near its
+// live records. What the log held when it was opened survives the
+// rewrite, a tombstone drops its record, and the file replays, and
+// reopens, to what was last written.
+func TestRunningLogCompacts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	busy, gone, kept, held := fullLease(0), fullCall(1), fullLease(2), fullCall(3)
+	log, _, _, err := journal.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Append([]core.Effect{core.JournalCall{Call: gone}, core.JournalLease{Lease: kept}, core.JournalCall{Call: held}}, true); err != nil {
+		t.Fatal(err)
+	}
+	log.Close()
+	log, _, _, err = journal.Open(path) // kept and the calls are known only from the replay
+	if err != nil {
+		t.Fatal(err)
+	}
+	var appended int64
+	for i := 0; appended < 8<<20; i++ {
+		busy.Epoch = uint64(i)
+		before := log.Size()
+		recs := []core.Effect{core.JournalLease{Lease: busy}}
+		if i == 100 {
+			recs = append(recs, core.Tombstone{Call: gone.ID})
+		}
+		if err := log.Append(recs, false); err != nil {
+			t.Fatal(err)
+		}
+		appended += log.Size() - before
+		if err := log.CompactIfDue(); err != nil {
+			t.Fatal(err)
+		}
+		if log.Size() > 2<<20 {
+			t.Fatalf("the log reached %d bytes after %d appends: it does not compact while it runs", log.Size(), i+1)
+		}
+	}
+	log.Close()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leases, calls, valid, err := journal.Replay(data)
+	if err != nil || valid != len(data) {
+		t.Fatalf("replay: %d of %d bytes, %v", valid, len(data), err)
+	}
+	wantLeases, wantCalls := []core.Lease{busy, kept}, []core.Call{held}
+	slices.SortFunc(wantLeases, func(a, b core.Lease) int { return strings.Compare(string(a.ID), string(b.ID)) })
+	if !reflect.DeepEqual(leases, wantLeases) || !reflect.DeepEqual(calls, wantCalls) {
+		t.Fatalf("replay gave %d leases and %d calls, want the busy lease's last record, the kept lease and the held call", len(leases), len(calls))
+	}
+	reopened, leases2, calls2, err := journal.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened.Close()
+	if !reflect.DeepEqual(leases2, wantLeases) || !reflect.DeepEqual(calls2, wantCalls) {
+		t.Error("a reopened log replays to another state")
 	}
 }

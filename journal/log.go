@@ -13,6 +13,7 @@ import (
 	"hash/crc32"
 	"io"
 	"maps"
+	"os"
 	"slices"
 
 	"github.com/edoski/lease/core"
@@ -49,11 +50,21 @@ type File interface {
 	Sync() error
 }
 
-// Log appends records to a journal file.
+// Log appends records to a journal file. One that Open made also keeps
+// each live lease's and call's last record, from which it compacts the
+// file, at start and while the daemon runs (CompactIfDue), so replay stays
+// proportional to what lives however long the daemon stays up.
 type Log struct {
 	f    File
 	size int64
 	torn Torn
+	path string            // the file Open opened; "" for a log NewLog made, which never compacts
+	live map[string][]byte // each live lease's and call's last record, framed, as Compact writes it
+	held int               // their bytes
+	next int64             // the size below which no compaction is weighed
+	// Logf is told of a compaction that failed and changed nothing; nil
+	// tells nobody.
+	Logf func(format string, a ...any)
 }
 
 // Torn is the tail Open cut off after the last valid record: the byte it
@@ -75,6 +86,41 @@ func (t Torn) String() string {
 // NewLog appends to f, whose valid content is size bytes long.
 func NewLog(f File, size int64) *Log { return &Log{f: f, size: size} }
 
+// key names a lease's or a call's records in Log.live.
+func key(lease core.LeaseID, call core.CallID) string {
+	if lease != "" {
+		return "l" + string(lease)
+	}
+	return "c" + string(call)
+}
+
+// track records rec, e's framed record, as its id's latest: what Replay
+// keeps of it.
+func (l *Log) track(e core.Effect, rec []byte) {
+	set := func(k string, rec []byte) {
+		l.held += len(rec) - len(l.live[k])
+		l.live[k] = rec
+	}
+	drop := func(k string) {
+		l.held -= len(l.live[k])
+		delete(l.live, k)
+	}
+	switch e := e.(type) {
+	case core.JournalLease:
+		set(key(e.Lease.ID, ""), rec)
+	case core.JournalCall:
+		set(key("", e.Call.ID), rec)
+	case core.Tombstone:
+		if e.Lease != "" {
+			drop(key(e.Lease, ""))
+		}
+		if e.Call != "" {
+			drop(key("", e.Call))
+		}
+	default: // Append is given records only
+	}
+}
+
 // Append writes recs (JournalLease, JournalCall, Tombstone) in one write,
 // then fsyncs once if sync. An error leaves the log unusable: the daemon
 // exits, and the next start replays what reached the file.
@@ -83,9 +129,12 @@ func (l *Log) Append(recs []core.Effect, sync bool) error {
 	if l.size == 0 {
 		buf = append(buf, header...)
 	}
-	for _, e := range recs {
+	starts := make([]int, len(recs)+1)
+	for i, e := range recs {
+		starts[i] = len(buf)
 		buf = frame(buf, encode(e))
 	}
+	starts[len(recs)] = len(buf)
 	if len(buf) > 0 {
 		n, err := l.f.Write(buf)
 		l.size += int64(n)
@@ -98,7 +147,61 @@ func (l *Log) Append(recs []core.Effect, sync bool) error {
 			return fmt.Errorf("journal: fsync: %w", err)
 		}
 	}
+	if l.live != nil {
+		for i, e := range recs {
+			l.track(e, bytes.Clone(buf[starts[i]:starts[i+1]]))
+		}
+	}
 	return nil
+}
+
+// due: the log is at least compactAt long and four times its live
+// records, the rule compaction follows at start and while it runs.
+func (l *Log) due() bool {
+	return l.path != "" && l.size >= l.next && int64(len(header)+l.held)*4 < l.size
+}
+
+// CompactIfDue rewrites the file from its live records when due says so.
+// The executor calls it once a reduction's effects are handed on, so no
+// reply waits on its write and its two fsyncs. A rewrite that fails before
+// its rename changes nothing: Logf is told, and it is weighed again a
+// compactAt later. One that fails after it is the log's error, since the
+// file appended to is no longer the journal: the daemon exits, and the
+// next start replays the rewritten file.
+func (l *Log) CompactIfDue() error {
+	if !l.due() {
+		return nil
+	}
+	renamed, err := l.rewrite()
+	switch {
+	case renamed && err != nil:
+		return fmt.Errorf("journal: compact: %w", err)
+	case err != nil:
+		l.next = l.size + compactAt
+		if l.Logf != nil {
+			l.Logf("journal: compaction failed, the log is kept as it is: %v", err)
+		}
+	}
+	return nil
+}
+
+// rewrite replaces the file by the live records alone, in id order, calls
+// first, as Compact writes them, and appends to the new file.
+func (l *Log) rewrite() (renamed bool, err error) {
+	buf := []byte(header)
+	for _, k := range slices.Sorted(maps.Keys(l.live)) {
+		buf = append(buf, l.live[k]...)
+	}
+	if renamed, err = replace(l.path, buf); err != nil {
+		return renamed, err
+	}
+	f, err := os.OpenFile(l.path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return true, err
+	}
+	l.Close()
+	l.f, l.size, l.next = f, int64(len(buf)), compactAt
+	return true, nil
 }
 
 // Torn is the tail Open cut off; zero when it cut none.
