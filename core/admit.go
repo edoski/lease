@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -281,7 +282,8 @@ func (r *red) undrained(c *Call, w QuietWaiting, req ReqID) {
 }
 
 // Outside is the work from outside head's tree that a quiet head waits
-// on: each running call, and each lease in Starting.
+// on: each running call, the longest open first, and each lease in
+// Starting.
 func Outside(s *State, head *Call) ([]*Call, []*Lease) {
 	var calls []*Call
 	var leases []*Lease
@@ -290,6 +292,7 @@ func Outside(s *State, head *Call) ([]*Call, []*Lease) {
 			calls = append(calls, c)
 		}
 	}
+	slices.SortStableFunc(calls, func(a, b *Call) int { return cmp.Compare(a.Opened, b.Opened) })
 	for _, l := range sortedLeases(s) {
 		if IsStarting(l.State) && !leaseInTree(s, l, head.ID) {
 			leases = append(leases, l)
@@ -302,10 +305,10 @@ func Outside(s *State, head *Call) ([]*Call, []*Lease) {
 func outsideText(s *State, calls []*Call, leases []*Lease) string {
 	var parts []string
 	for _, c := range calls {
-		parts = append(parts, fmt.Sprintf("%s (pid %d, by %s, open %s)", c.ID, c.CLI.Pid, c.Owner, duration(since(s.now, c.Opened))))
+		parts = append(parts, fmt.Sprintf("%s, open %s", RunText(c), duration(since(s.now, c.Opened))))
 	}
 	for _, l := range leases {
-		parts = append(parts, fmt.Sprintf("%s starting (by %s)", l.ID, l.Owner))
+		parts = append(parts, fmt.Sprintf("%s starting, %s", l.ID, Who(l.Owner)))
 	}
 	if len(parts) > 3 {
 		parts = append(parts[:3], fmt.Sprintf("%d more", len(parts)-3))
@@ -392,23 +395,32 @@ func CheckUrgent(why string, quiet bool) *Refusal {
 }
 
 // quietWaiting is a quiet call's line at --max: its place, and what the
-// queue waits for.
+// queue waits for, named: the hold or the head ahead of it, or the head's
+// outside work, each with its pid, command, owner and age.
 func (r *red) quietWaiting(c *Call, w QuietWaiting) *Refusal {
 	s := r.s
 	cause := "quiet: "
 	if w.Urgent != "" {
 		cause += "urgent, "
 	}
-	cause += fmt.Sprintf("%d ahead, ", slices.Index(s.Queue, c.ID))
+	cause += fmt.Sprintf("%d ahead", slices.Index(s.Queue, c.ID))
 	if h := r.held(); h != nil {
-		cause += fmt.Sprintf("held by %s for %s", h.Owner, duration(since(s.now, h.Admission.(QuietHeld).Since)))
+		a := h.Admission.(QuietHeld)
+		cause += fmt.Sprintf("; %s, holds it for %s, at most %s more", RunText(h), duration(since(s.now, a.Since)), duration(since(a.Since.Add(QuietHoldMax), s.now)))
 	} else {
 		head := s.Calls[s.Queue[0]]
+		hw, _ := head.Admission.(QuietWaiting)
 		calls, leases := Outside(s, head)
-		cause += fmt.Sprintf("%d running outside it", len(calls)+len(leases))
-		if c.ID == head.ID {
-			cause += r.drainText(w)
+		n := len(calls) + len(leases)
+		switch {
+		case c.ID != head.ID:
+			cause += fmt.Sprintf("; the head is %s, waiting %s there on %d running outside it", RunText(head), duration(since(s.now, hw.Head)), n)
+		case n > 0:
+			cause += fmt.Sprintf(", %d running outside it: %s", n, outsideText(s, calls, leases))
+		default:
+			cause += ", 0 running outside it"
 		}
+		cause += r.drainText(hw)
 	}
 	if s.Low {
 		cause += "; " + MemText(s.Mem)
@@ -444,15 +456,44 @@ func (r *red) lightWaiting(c *Call) *Refusal {
 	if head, on := Drain(s, s.now); on {
 		calls, leases := Outside(s, head)
 		return &Refusal{Class: ClassWaiting, Next: "lease why " + string(head.ID) + ", or " + next,
-			Cause: fmt.Sprintf("draining for quiet: %d running, %s waiting %s", len(calls)+len(leases), head.ID, duration(since(s.now, head.Opened)))}
+			Cause: fmt.Sprintf("draining for quiet: %d running; the head is %s, waiting %s", len(calls)+len(leases), RunText(head), duration(since(s.now, head.Opened)))}
 	}
 	if h := r.held(); h != nil {
 		if a := h.Admission.(QuietHeld); a.Drained {
 			return &Refusal{Class: ClassWaiting, Next: "lease why " + string(h.ID) + ", or " + next,
-				Cause: fmt.Sprintf("quiet: %s holds the drained machine for %s, at most %s more", h.ID, duration(since(s.now, a.Since)), duration(since(a.Since.Add(QuietHoldMax), s.now)))}
+				Cause: fmt.Sprintf("quiet: %s, holds the drained machine for %s, at most %s more", RunText(h), duration(since(s.now, a.Since)), duration(since(a.Since.Add(QuietHoldMax), s.now)))}
 		}
 	}
 	return Refuse(ClassWaiting, "quiet")
+}
+
+// Command is a run's command head in a line, from its work key: its
+// program's name and its first argument, "pnpm -s"; "?" when the call has
+// none. The key joins the two with a space, so a program path holding one
+// reads short.
+func Command(c *Call) string {
+	if c.Work == "" {
+		return "?"
+	}
+	prog, arg, _ := strings.Cut(c.Work, " ")
+	prog = prog[strings.LastIndexByte(prog, '/')+1:]
+	if arg == "" {
+		return prog
+	}
+	return prog + " " + arg
+}
+
+// Who is an owner in a line: "by <owner>", or "no owner".
+func Who(o OwnerURI) string {
+	if o.IsZero() {
+		return "no owner"
+	}
+	return "by " + o.String()
+}
+
+// RunText names a run in a line: "pid 49914 (pnpm -s), no owner".
+func RunText(c *Call) string {
+	return fmt.Sprintf("pid %d (%s), %s", c.CLI.Pid, Command(c), Who(c.Owner))
 }
 
 // MemText is a wait on memory in a waiting line, with its numbers:

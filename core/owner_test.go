@@ -1,13 +1,21 @@
 package core
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // openAs opens call id as owner's, inside parent's tree when parent is set,
 // and returns its answer's refusal, nil if it was let in or waits.
 func (a *admission) openAs(id, parent CallID, owner OwnerURI, ask Ask) *Refusal {
+	return a.openCall(Call{ID: id, Owner: owner, Admitted: parent}, ask)
+}
+
+// openCall opens c now, as openAs does.
+func (a *admission) openCall(c Call, ask Ask) *Refusal {
 	a.req++
-	a.reqs[a.req] = id
-	effs := drive(a.t, a.s, Open{Req: a.req, Now: a.now, Call: Call{ID: id, Owner: owner, Admitted: parent}, Ask: ask})
+	a.reqs[a.req] = c.ID
+	effs := drive(a.t, a.s, Open{Req: a.req, Now: a.now, Call: c, Ask: ask})
 	a.answers(effs)
 	if r := replyTo(effs, a.req); r != nil {
 		return r.Refusal
@@ -59,5 +67,60 @@ func TestNoOwnerRunsPlainAndInsideATree(t *testing.T) {
 	a.is(map[CallID]string{"p@1": "Light", "n@1": "Light"})
 	if want := "lease: refused: quiet: no owner; quiet holds the machine for an agent's timing run, and a run no agent owns has none; next: lease run -- <cmd…> runs it plain; a timing run starts from its agent, which sets the owner"; NoOwnerQuiet().Line() != want {
 		t.Errorf("got  %s\nwant %s", NoOwnerQuiet().Line(), want)
+	}
+}
+
+// A quiet waiter's line names what it waits behind: the head or the hold
+// ahead of it, or, at the head, the runs from outside its tree, the
+// longest open first, each with its pid, command, owner and age. On 4 Dec
+// the waiters saw "by :" and a count. A timing run at the head behind a
+// server opened 25 minutes before now reads that server first.
+func TestAQuietWaiterSeesItsBlocker(t *testing.T) {
+	a := newAdmission(t)
+	srvOwner, _ := ParseOwner("t3:thread/server")
+	run := func(pid int, owner OwnerURI, work string) Call {
+		return Call{ID: CallIDOf(ProcHandle{Pid: pid, StartUs: 1}), CLI: ProcHandle{Pid: pid, StartUs: 1}, Owner: owner, Work: work}
+	}
+	srv, test, q, q2 := run(50149, srvOwner, "/bin/sh -c"), run(71311, testOwner, "/usr/local/bin/pnpm gate"), run(12563, testOwner, "/bin/bash /x/bench.sh"), run(13000, testOwner, "/bin/bash /x/bench2.sh")
+	line := func(id CallID) string {
+		t.Helper()
+		for req, c := range a.reqs {
+			if c != id {
+				continue
+			}
+			defer func() { a.s.CallWaits[id] = req }() // its CLI reruns and waits on
+			if r := replyTo(drive(t, a.s, Expired{Req: req, Now: a.now}), req); r != nil && r.Refusal != nil {
+				return r.Refusal.Line()
+			}
+		}
+		t.Fatalf("%s got no line", id)
+		return ""
+	}
+	a.at(1000)
+	a.openCall(srv, Light{})
+	a.at(2400)
+	a.openCall(test, Light{})
+	a.at(2490)
+	a.openCall(q, QuietWaiting{})
+	a.openCall(q2, QuietWaiting{})
+	for _, c := range []struct {
+		id   CallID
+		want string
+	}{
+		{q.ID, "lease: waiting: quiet: 0 ahead, 2 running outside it: pid 50149 (sh -c), by t3:thread/server, open 24m50s, pid 71311 (pnpm gate), by t3:thread/x, open 1m30s; drains in 30m0s; next: rerun with run_in_background and --max 3600"},
+		{q2.ID, "lease: waiting: quiet: 1 ahead; the head is pid 12563 (bash /x/bench.sh), by t3:thread/x, waiting 0s there on 2 running outside it; drains in 30m0s; next: rerun with run_in_background and --max 3600"},
+	} {
+		if got := line(c.id); got != c.want {
+			t.Errorf("got  %s\nwant %s", got, c.want)
+		}
+	}
+	a.end(test.ID)
+	a.end(srv.ID) // q is held
+	a.at(2550)
+	if got, want := line(q2.ID), "lease: waiting: quiet: 0 ahead; pid 12563 (bash /x/bench.sh), by t3:thread/x, holds it for 1m0s, at most 29m0s more; next: rerun with run_in_background and --max 3600"; got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+	if strings.Contains(line(q2.ID), "by :") {
+		t.Error("a line names an owner as \"by :\"")
 	}
 }

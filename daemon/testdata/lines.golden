@@ -261,22 +261,22 @@ exit 3
 
 ## waiting for quiet
 $ lease run --quiet --max 0.2 -- true
-lease: waiting: quiet: 0 ahead, held by test:other for 0s; next: rerun with run_in_background and --max 3600
+lease: waiting: quiet: 0 ahead; pid 0 (?), by test:other, holds it for 0s, at most 29m59s more; next: rerun with run_in_background and --max 3600
 exit 3
 
 ## an urgent quiet waits
 $ lease run --quiet --urgent prod down --max 0.2 -- true
-lease: waiting: quiet: urgent, 0 ahead, held by test:other for 0s; next: rerun with run_in_background and --max 3600
+lease: waiting: quiet: urgent, 0 ahead; pid 0 (?), by test:other, holds it for 0s, at most 29m59s more; next: rerun with run_in_background and --max 3600
 exit 3
 
 ## a plain run waits on a drain
 $ lease run --max 0.2 -- true
-lease: waiting: draining for quiet: 1 running, <call> waiting 30m0s; next: lease why <call>, or rerun with run_in_background and --max 3600
+lease: waiting: draining for quiet: 1 running; the head is pid 0 (?), by test:other, waiting 30m0s; next: lease why <call>, or rerun with run_in_background and --max 3600
 exit 3
 
 ## a quiet run the machine never drains for
 $ lease run --quiet --max 10 -- true
-lease: waiting: quiet: the machine did not drain in 30m0s, after 30m0s at the head; still running: <call> (pid 0, by test:other, open 1h0m0s); next: rerun with run_in_background and --max 3600 once they end; lease ls --all shows them
+lease: waiting: quiet: the machine did not drain in 30m0s, after 30m0s at the head; still running: pid 0 (?), by test:other, open 1h0m0s; next: rerun with run_in_background and --max 3600 once they end; lease ls --all shows them
 exit 3
 
 ## a quiet run with no owner

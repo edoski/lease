@@ -83,7 +83,7 @@ func TestADrainThatNeverEmptiesRefusesTheQuiet(t *testing.T) {
 			rf = r.Refusal
 		}
 	}
-	if rf == nil || rf.Class != ClassWaiting || !strings.Contains(rf.Cause, "did not drain") || !strings.Contains(rf.Cause, "1@1") {
+	if rf == nil || rf.Class != ClassWaiting || !strings.Contains(rf.Cause, "did not drain") || !strings.Contains(rf.Cause, "pid 0 (?), by t3:thread/x, open 1h0m10s") {
 		t.Fatalf("the quiet call's refusal is %+v, want waiting, naming the run that never ended", rf)
 	}
 }

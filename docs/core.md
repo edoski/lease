@@ -77,3 +77,7 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 
 - An `Open` asking `QuietWaiting` with a zero `Owner`, from outside every running call's tree, is refused at once with `core.NoOwnerQuiet` (`refused: quiet: no owner; …`, exit 2); its call never opens. Inside a running tree it is light work, as I15 says, owner or not. Evidence: `docs/research/quiet-5-dec.md`.
 - The simulation opens one top-level run in eight with no owner, a hook outside every thread, so some ask `--quiet`; its oracle checks that no call with no owner is ever `QuietWaiting` or `QuietHeld`.
+
+## Added for quiet's blocker lines
+
+- `Call.Work` is a run's command head as its CLI sent it (its program and first argument, at most 512 bytes), journaled with omitempty. `core.RunText` names a run in a line from it, `pid <n> (<cmd>), by <owner>` or `…, no owner`; quiet's waiting lines, the undrained refusal, `ls --all` and `why` all use it. The sampler reads the key from the call, so the daemon's own map of keys is gone. `Outside` lists runs the longest open first.

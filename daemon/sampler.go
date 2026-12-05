@@ -24,8 +24,8 @@ import (
 // says what a call used, so while any call is open, and only then, the
 // sampler reads the machine's CPU and each running call's tree once a
 // second. At a call's end the 90th percentile of its per-second use is
-// written to <root>/work.json under the run's work key: the command's
-// program, as PATH finds it, and its first argument.
+// written to <root>/work.json under the run's work key (core.Call.Work):
+// the command's program, as PATH finds it, and its first argument.
 
 // sampleEvery is the sampler's interval; tests shorten it.
 var sampleEvery = time.Second
@@ -44,14 +44,7 @@ type sampler struct {
 	last  view.CPU                      // the machine over the last tick's interval, for ls --all; zero if it read none
 	trees map[core.CallID]time.Duration // the last reading of each tree
 	uses  map[core.CallID][]core.Milli  // each interval's use, by call
-	works map[core.CallID]string        // each open run's work key
-}
-
-// recordAs keys a call's use by its run's work key, from its open.
-func (d *Daemon) recordAs(id core.CallID, work string) {
-	if work != "" && len(work) <= maxWork {
-		d.samp.works[id] = work
-	}
+	works map[core.CallID]string        // each tracked run's work key, kept past its call's end for learn
 }
 
 // sampling starts the sampler when a call opens, stops it when none is
@@ -91,11 +84,12 @@ func (d *Daemon) tick(gen uint64) {
 	trees := map[core.CallID][]core.CallID{} // each running run's tree
 	members := map[core.CallID]bool{}
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
-		if s.works[id] == "" || !core.Running(st, st.Calls[id]) {
+		if st.Calls[id].Work == "" || !core.Running(st, st.Calls[id]) {
 			continue
 		}
 		if _, seen := s.uses[id]; !seen {
 			s.uses[id] = []core.Milli{}
+			s.works[id] = st.Calls[id].Work
 		}
 		for _, c := range slices.Sorted(maps.Keys(st.Calls)) {
 			if core.InTree(st, st.Calls[c], id) {

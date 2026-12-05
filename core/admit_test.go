@@ -235,9 +235,9 @@ func TestQuietWaitingLine(t *testing.T) {
 		open bool
 		want string
 	}{
-		{1000, 2, false, "lease: waiting: quiet: urgent, 0 ahead, 1 running outside it; drains in 30m0s; next: rerun with run_in_background and --max 3600"},
-		{1000 + QuietDrainAfter + 60, 2, false, "lease: waiting: quiet: urgent, 0 ahead, 1 running outside it; draining for 1m0s, refused in 29m0s if they still run; next: rerun with run_in_background and --max 3600"},
-		{1000 + QuietDrainAfter + 120, 3, true, "lease: waiting: draining for quiet: 1 running, 2@1 waiting 32m0s; next: lease why 2@1, or rerun with run_in_background and --max 3600"},
+		{1000, 2, false, "lease: waiting: quiet: urgent, 0 ahead, 1 running outside it: pid 0 (?), by t3:thread/x, open 0s; drains in 30m0s; next: rerun with run_in_background and --max 3600"},
+		{1000 + QuietDrainAfter + 60, 2, false, "lease: waiting: quiet: urgent, 0 ahead, 1 running outside it: pid 0 (?), by t3:thread/x, open 31m0s; draining for 1m0s, refused in 29m0s if they still run; next: rerun with run_in_background and --max 3600"},
+		{1000 + QuietDrainAfter + 120, 3, true, "lease: waiting: draining for quiet: 1 running; the head is pid 0 (?), by t3:thread/x, waiting 32m0s; next: lease why 2@1, or rerun with run_in_background and --max 3600"},
 	} {
 		a.at(c.at)
 		if c.open {
@@ -250,7 +250,7 @@ func TestQuietWaitingLine(t *testing.T) {
 	a.end("1@1") // 2@1 is held, drained
 	a.at(1000 + QuietDrainAfter + 180)
 	a.open("4@1", "", Light{})
-	if got, want := line(4), "lease: waiting: quiet: 2@1 holds the drained machine for 1m0s, at most 29m0s more; next: lease why 2@1, or rerun with run_in_background and --max 3600"; got != want {
+	if got, want := line(4), "lease: waiting: quiet: pid 0 (?), by t3:thread/x, holds the drained machine for 1m0s, at most 29m0s more; next: lease why 2@1, or rerun with run_in_background and --max 3600"; got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 	if ClassWaiting.Exit() != 3 {

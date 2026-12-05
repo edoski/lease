@@ -583,6 +583,7 @@ type Call struct {
 	Admission Admission
 	Stuck     *Cause  `json:",omitempty"` // an ended call whose stop failed; the next start retries it
 	Opened    Instant `json:",omitempty"` // its open: a light call waits on quiet at most LightWaitMax from here (I17)
+	Work      string  `json:",omitempty"` // a run's command head, its program and first argument, as its CLI sent it; quiet's lines name a run by it
 }
 
 // Milli is CPU in thousandths of a core: 1000 is one core kept busy. The

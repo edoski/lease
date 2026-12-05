@@ -3,7 +3,6 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -291,6 +290,9 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 		return
 	}
 	call := core.Call{ID: id, CLI: peer, Owner: owner, Admitted: core.CallID(r.Admitted)}
+	if len(r.Work) <= maxWork {
+		call.Work = r.Work
+	}
 	var ask core.Ask = core.Light{}
 	if r.Urgent != "" {
 		if rf := core.CheckUrgent(r.Urgent, r.Quiet); rf != nil {
@@ -339,8 +341,7 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	if len(r.Ports) > 0 {
 		d.probeBusy(len(r.Ports) + 8)
 	}
-	d.readMemory() // the floor reads the machine as the call opens (I21); before recordAs, whose key a reduction without the call would drop
-	d.recordAs(id, r.Work)
+	d.readMemory() // the floor reads the machine as the call opens (I21)
 	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Ask: ask, Reattach: r.Reattach})
 	if !known && d.exe.State().Calls[id] != nil {
 		d.watchCall(id, peer)
@@ -639,14 +640,14 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 	if r.Op == wire.OpLs && r.All {
 		d.readMemory() // ls --all shows the machine now
 	}
-	st, cpu, works := view.CopyState(d.exe.State()), d.samp.last, maps.Clone(d.samp.works)
+	st, cpu := view.CopyState(d.exe.State()), d.samp.last
 	d.offLoop(func() func() { // the idle exit waits for the reply
 		var out wire.Reply
 		switch r.Op {
 		case wire.OpLs:
 			out.Text = d.view.Ls(st, r.All, owner, cpu)
 		case wire.OpWhy:
-			out.Text = d.view.Why(st, r.What, works)
+			out.Text = d.view.Why(st, r.What)
 		case wire.OpLogs:
 			if l := leaseIn(st, r.Target, owner); l != nil {
 				out.Text = d.view.Logs(l, r)
