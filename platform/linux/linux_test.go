@@ -255,10 +255,11 @@ func TestSubreap(t *testing.T) {
 	dir := t.TempDir()
 	cli := exec.Command(os.Args[0], "subreap-cli", dir)
 	cli.Env = append(os.Environ(), "TMPDIR=/tmp")
+	cli.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cli.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cli.Process.Kill(); cli.Wait() })
+	t.Cleanup(func() { syscall.Kill(-cli.Process.Pid, syscall.SIGKILL); cli.Wait() }) // the CLI and its command
 	h, ok := HandleOf(cli.Process.Pid)
 	if !ok {
 		t.Fatal("no handle for the CLI")

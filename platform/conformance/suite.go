@@ -277,9 +277,8 @@ func (s *suite) membership(t *testing.T) {
 
 // hiddenEnv: a process whose environment the OS hides, started without a
 // TMPDIR by a member, is a member by the closure (rule 4), which nothing
-// else could make it: a readable environment without a TMPDIR is no
-// member. It stays one once its parent is gone, and the lease's kill takes
-// it.
+// else could make it: no mark of its own can be read. It stays one once
+// its parent is gone, and the lease's kill takes it.
 func (s *suite) hiddenEnv(t *testing.T) {
 	p, root, k := s.setup(t)
 	dir := t.TempDir()

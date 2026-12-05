@@ -41,6 +41,7 @@ func TestResolve(t *testing.T) {
 		p(500, 1, 500, "/var/folders/x/T/"),                // a call's CLI: no member
 		p(501, 500, 501, ""),                               // the CLI's command, env unreadable
 		p(502, 500, 502, "/tmp/elsewhere/"),                // the CLI's command, its TMPDIR moved
+		p(503, 1, 500, "-"),                                // in the CLI's group, not its child: a pipeline's other side
 		p(600, 1, 600, "/Users/edo/.lease/aaaaa/tmp/web/"), // a shared daemon a member started
 		p(601, 600, 601, "/Users/edo/.lease/aaaaa/tmp/web/"),
 		p(700, 1, 699, ""),                               // group 699: its stamped leader exited; its pid may be reused
@@ -53,9 +54,16 @@ func TestResolve(t *testing.T) {
 		p(1002, 100, 1002, ""),                              // another user's, child of a member: no signal reaches it
 		p(1003, 1002, 1003, ""),                             // its child, ours: the closure stops at the foreign one
 	}
-	procs[13].Exe = "/opt/homebrew/bin/watchman"
-	procs[21].Scope, procs[22].Scope = api, api
-	procs[23].Foreign = true
+	for i, x := range procs {
+		switch x.H.Pid {
+		case 600:
+			procs[i].Exe = "/opt/homebrew/bin/watchman"
+		case 1000, 1001:
+			procs[i].Scope = api
+		case 1002:
+			procs[i].Foreign = true
+		}
+	}
 	stamps := []Member{
 		{H: hd(106), Tag: api},
 		{H: core.ProcHandle{Pid: 200, StartUs: 1}, Tag: api},
