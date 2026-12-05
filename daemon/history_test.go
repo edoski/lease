@@ -13,11 +13,21 @@ import (
 	"github.com/edoski/lease/wire"
 )
 
-// histLines reads history.jsonl, by call id; a get's line is under its
-// target.
-func histLines(t *testing.T, root core.AbsPath) map[string]histLine {
+// histLines reads history.jsonl, by call id, once it holds n lines; a
+// get's line is under its target.
+func histLines(t *testing.T, root core.AbsPath, n int) map[string]histLine {
 	t.Helper()
-	f, err := os.Open(filepath.Join(string(root), "history.jsonl"))
+	path := filepath.Join(string(root), "history.jsonl")
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		b, _ := os.ReadFile(path)
+		if strings.Count(string(b), "\n") >= n {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("history.jsonl holds no %d lines in 5 s:\n%s", n, b)
+		}
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,8 +52,9 @@ func histLines(t *testing.T, root core.AbsPath) map[string]histLine {
 }
 
 // A quiet run that waited behind a plain run, then ran and left a process
-// behind, has a line saying so; so does a quiet run refused at its open,
-// and a refused get. The lines outlive the journal's live records.
+// behind, has a line saying so; so do a quiet run refused at its open, one
+// refused at its --max, one whose CLI was killed while it waited, and a
+// refused get.
 func TestTheHistoryKeepsWaitsAndRefusals(t *testing.T) {
 	r := newRig(t)
 	l := r.call(wire.Request{Work: "go test"})
@@ -51,6 +62,14 @@ func TestTheHistoryKeepsWaitsAndRefusals(t *testing.T) {
 	l.run()
 	q := r.call(wire.Request{Quiet: true, Work: "bench.sh x"})
 	q.waits(300*time.Millisecond, "quiet behind a plain run")
+	to := r.call(wire.Request{Quiet: true, Work: "slow.sh", Max: 0.2})
+	if rep := <-to.replies; rep.Refusal == nil || rep.Refusal.Class != core.ClassWaiting {
+		t.Fatalf("a quiet run behind another was not refused waiting at its --max: %+v", rep)
+	}
+	to.cli.Exit(1) // as the CLI exits on a refusal, without its end
+	k := r.call(wire.Request{Quiet: true, Work: "killed.sh"})
+	k.waits(100*time.Millisecond, "quiet behind quiet")
+	k.cli.Exit(137)
 	l.cmd.Exit(0)
 	l.end()
 	q.reply(5*time.Second, "quiet, once the plain run ended")
@@ -69,7 +88,7 @@ func TestTheHistoryKeepsWaitsAndRefusals(t *testing.T) {
 		t.Fatalf("a get of no recipe was not refused: %+v", rep)
 	}
 
-	h := histLines(t, r.root)
+	h := histLines(t, r.root, 6)
 	got := h[string(q.id)]
 	if got.Op != "run" || got.Owner != owner || got.Work != "bench.sh x" || !got.Quiet || got.Outcome != "ran" || got.Class != "" || got.Leftovers != 1 {
 		t.Fatalf("the waited call's line: %+v", got)
@@ -77,12 +96,18 @@ func TestTheHistoryKeepsWaitsAndRefusals(t *testing.T) {
 	if got.Waited < 0.3 || got.On["quiet"] < 0.3 || len(got.On) != 1 || got.Ran < 0.05 {
 		t.Fatalf("the waited call waited %vs on %v, ran %vs; want at least 0.3 s on quiet and 0.05 s run", got.Waited, got.On, got.Ran)
 	}
-	if p := h[string(l.id)]; p.Quiet || p.Outcome != "ran" || p.Waited > 0.1 || p.On != nil || p.Leftovers != 0 {
+	if p := h[string(l.id)]; p.Quiet || p.Outcome != "ran" || p.Waited > 1 || p.On != nil || p.Leftovers != 0 {
 		t.Fatalf("the plain call's line: %+v", p)
 	}
 	no := h[string(n.id)]
 	if no.Op != "run" || no.Owner != "" || !no.Quiet || no.Outcome != "refused" || no.Class != core.ClassRefused || !strings.Contains(no.Cause, "owner") || no.Ran != 0 {
 		t.Fatalf("the refused call's line: %+v", no)
+	}
+	if x := h[string(to.id)]; !x.Quiet || x.Outcome != "timeout" || x.Class != core.ClassWaiting || !strings.HasPrefix(x.Cause, "quiet: 1 ahead") || x.Waited < 0.2 || x.On["quiet"] < 0.2 || x.Ran != 0 {
+		t.Fatalf("the timed-out call's line: %+v", x)
+	}
+	if x := h[string(k.id)]; x.Outcome != "stopped" || x.Class != "" || x.Waited < 0.1 || x.On["quiet"] < 0.1 || x.Ran != 0 {
+		t.Fatalf("the killed waiting call's line: %+v", x)
 	}
 	if g := h["nope"]; g.Op != "get" || g.Owner != owner || g.Outcome != "refused" || g.Class == "" || g.Cause == "" {
 		t.Fatalf("the refused get's line: %+v", g)

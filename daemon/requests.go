@@ -44,7 +44,7 @@ func (d *Daemon) handle(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds
 func (d *Daemon) refuse(c *wire.Conn, r *wire.Request, rf *core.Refusal) {
 	c.Write(wire.Reply{ID: r.ID, Refusal: rf})
 	if r.Op == wire.OpGet || r.Op == wire.OpOpen {
-		d.histRefused(r, rf, 0)
+		d.histRefused(r, rf, false, 0)
 	}
 }
 
@@ -69,6 +69,7 @@ func (d *Daemon) arm(id core.ReqID, p *pending, max float64) {
 	p.timer = time.AfterFunc(maxOf(max), func() {
 		d.post(func() {
 			if d.pend[id] == p {
+				p.maxed = true
 				d.deliver(core.Expired{Req: id, Now: d.now()})
 			}
 		})
@@ -345,7 +346,7 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 		d.probeBusy(len(r.Ports) + 8)
 	}
 	d.readMemory() // the floor reads the machine as the call opens (I21)
-	d.histOpen(id, r, owner)
+	d.histOpen(&call, r)
 	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Ask: ask, Reattach: r.Reattach})
 	if !known && d.exe.State().Calls[id] != nil {
 		d.watchCall(id, peer)
@@ -372,9 +373,6 @@ func (d *Daemon) end(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 		p.warn = core.EndWarn(call)
 	}
 	d.ends[id] = append(d.ends[id], p)
-	if h := d.hist[id]; h != nil {
-		h.ended = true
-	}
 	if open {
 		d.deliver(core.End{Call: id, Now: d.now()})
 		d.deliver(core.Hint{}) // a CLI connection: an outside event (§5.3)
@@ -466,9 +464,9 @@ func (d *Daemon) Reply(rep core.Reply) {
 	p.conn.Write(out)
 	switch {
 	case p.req.Op == wire.OpOpen:
-		d.histReplied(p.call, rep.Refusal)
+		d.histReplied(p.call, rep.Refusal, p.maxed)
 	case p.req.Op == wire.OpGet && rep.Refusal != nil:
-		d.histRefused(p.req, rep.Refusal, d.clock().Sub(p.t0))
+		d.histRefused(p.req, rep.Refusal, p.maxed, d.clock().Sub(p.t0))
 	}
 }
 

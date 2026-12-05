@@ -29,7 +29,7 @@ type histLine struct {
 	Owner     string             `json:"owner,omitempty"`
 	Work      string             `json:"work,omitempty"` // a run's command head; a get's target
 	Quiet     bool               `json:"quiet"`
-	Outcome   string             `json:"outcome"` // ran, stopped, refused or timeout
+	Outcome   string             `json:"outcome"` // ran, stopped (its CLI ended before it was let in), refused or timeout
 	Class     core.Class         `json:"class,omitempty"`
 	Cause     string             `json:"cause,omitempty"`
 	Waited    float64            `json:"waited"`
@@ -43,9 +43,8 @@ type histCall struct {
 	line   histLine
 	opened time.Time
 	let    time.Time // its open answered: let in, or refused
-	in     bool      // let in
 	rf     *core.Refusal
-	ended  bool                     // its CLI sent its end
+	maxed  bool                     // rf answered its --max
 	gone   time.Time                // its End was reduced
 	on     []string                 // what holds it now
 	since  time.Time                // when on was last weighed
@@ -62,28 +61,35 @@ func (d *Daemon) histPath() string { return filepath.Join(string(d.root), "histo
 
 // histOpen starts a call's line as its open arrives; a re-attach keeps the
 // line its first open started.
-func (d *Daemon) histOpen(id core.CallID, r *wire.Request, owner core.OwnerURI) {
-	if d.hist[id] != nil {
+func (d *Daemon) histOpen(c *core.Call, r *wire.Request) {
+	if d.hist[c.ID] != nil {
 		return
 	}
-	op := "run"
-	if r.Exec != "" {
-		op = "exec"
-	}
 	now := d.clock()
-	d.hist[id] = &histCall{line: histLine{Op: op, Call: id, Owner: ownerText(owner), Work: r.Work, Quiet: r.Quiet},
+	d.hist[c.ID] = &histCall{line: histLine{Op: opOf(r), Call: c.ID, Owner: ownerText(c.Owner), Work: c.Work, Quiet: r.Quiet},
 		opened: now, since: now, waited: map[string]time.Duration{}}
+}
+
+// opOf is a request's op in its line: run, exec or get.
+func opOf(r *wire.Request) string {
+	switch {
+	case r.Op == wire.OpGet:
+		return "get"
+	case r.Exec != "":
+		return "exec"
+	}
+	return "run"
 }
 
 // histReplied: a call's open was answered. A refused call that never
 // opened, or ended in the same reduction, has its line now; any other
 // has it at its CallStopped.
-func (d *Daemon) histReplied(id core.CallID, rf *core.Refusal) {
+func (d *Daemon) histReplied(id core.CallID, rf *core.Refusal, maxed bool) {
 	h := d.hist[id]
 	if h == nil || !h.let.IsZero() {
 		return
 	}
-	h.let, h.in, h.rf = d.clock(), rf == nil, rf
+	h.let, h.rf, h.maxed = d.clock(), rf, maxed
 	if rf != nil && d.exe.State().Calls[id] == nil {
 		d.histEnd(id, 0)
 	}
@@ -159,16 +165,12 @@ func (d *Daemon) histEnd(id core.CallID, leftovers int) {
 		}
 	}
 	switch {
-	case h.rf != nil && h.rf.Class == core.ClassWaiting:
-		l.Outcome, l.Class, l.Cause = "timeout", h.rf.Class, h.rf.Cause
 	case h.rf != nil:
-		l.Outcome, l.Class, l.Cause = "refused", h.rf.Class, h.rf.Cause
-	case h.in && h.ended:
-		l.Outcome = "ran"
+		l.Outcome, l.Class, l.Cause = refusedOutcome(h.maxed), h.rf.Class, h.rf.Cause
+	case h.let.IsZero():
+		l.Outcome = "stopped" // its CLI ended before it was let in
 	default:
-		l.Outcome = "stopped" // its CLI exited without its end: killed, or gone before it was let in
-	}
-	if h.in {
+		l.Outcome = "ran"
 		l.Ran = secs(h.gone.Sub(h.let))
 	}
 	l.Leftovers = leftovers
@@ -177,22 +179,23 @@ func (d *Daemon) histEnd(id core.CallID, leftovers int) {
 
 // histRefused writes the line of a get, or an open the core never saw,
 // refused; waited is from its request to the refusal.
-func (d *Daemon) histRefused(r *wire.Request, rf *core.Refusal, waited time.Duration) {
-	op := "get"
-	if r.Op == wire.OpOpen {
-		op = "run"
-		if r.Exec != "" {
-			op = "exec"
+func (d *Daemon) histRefused(r *wire.Request, rf *core.Refusal, maxed bool, waited time.Duration) {
+	l := histLine{Op: opOf(r), Owner: r.Owner, Work: r.Target, Quiet: r.Quiet, Outcome: refusedOutcome(maxed), Class: rf.Class, Cause: rf.Cause, Waited: secs(waited)}
+	if l.Op != "get" {
+		l.Work = ""
+		if len(r.Work) <= maxWork {
+			l.Work = r.Work
 		}
 	}
-	l := histLine{Op: op, Owner: r.Owner, Work: r.Target, Quiet: r.Quiet, Outcome: "refused", Class: rf.Class, Cause: rf.Cause, Waited: secs(waited)}
-	if op != "get" {
-		l.Work = r.Work
-	}
-	if rf.Class == core.ClassWaiting {
-		l.Outcome = "timeout"
-	}
 	d.histWrite(l)
+}
+
+// refusedOutcome: a refusal at the request's --max is its timeout.
+func refusedOutcome(maxed bool) string {
+	if maxed {
+		return "timeout"
+	}
+	return "refused"
 }
 
 // histWrite appends one line, moving the file to history.jsonl.1 first

@@ -109,6 +109,7 @@ type pending struct {
 	req   *wire.Request
 	t0    time.Time
 	timer *time.Timer
+	maxed bool // its --max passed: a refusal now is its timeout
 	lease core.LeaseID
 	until until // stop and rm: what they answer at
 	call  core.CallID
