@@ -21,9 +21,10 @@ import (
 
 // Platform is §6's fifteen operations. Membership follows §6's four rules
 // in order (Resolver): the daemon's own stamp, the scope (Linux), a
-// readable TMPDIR, then the closure over parents and process-group leaders
-// for an unreadable environment. A process whose executable, or an
-// ancestor's, is in machine config's [members] skip is no member.
+// readable TMPDIR under the root, then the closure over parents and
+// process-group leaders for any other process: its environment hidden, or
+// its TMPDIR moved or unset. A process whose executable, or an ancestor's,
+// is in machine config's [members] skip is no member.
 type Platform interface {
 	// Spawn starts s in the step's unit, with TMPDIR set to the step's mark
 	// and the drop list removed before exec (StepEnv). A step CheckStep

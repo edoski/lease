@@ -299,6 +299,7 @@ func runChild(argv []string, env []string, tmp string) int {
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(sigs)
+	adopt()
 	if err := cmd.Start(); err != nil {
 		printRefusal(core.Refuse(core.ClassRefused, "%v", err), nil)
 		return 126
@@ -317,8 +318,7 @@ func runChild(argv []string, env []string, tmp string) int {
 			}
 		}
 	}()
-	err = cmd.Wait()
-	return exitCode(cmd.ProcessState, err)
+	return waitChild(cmd)
 }
 
 // writePgid records the command's group and its leader's start time, which

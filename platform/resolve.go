@@ -81,11 +81,13 @@ func Handles(ms []Member) []core.ProcHandle {
 //
 //  1. a stamp whose handle the process still matches;
 //  2. the step scope that holds it (Linux);
-//  3. a readable environment decides alone: a TMPDIR under the root names a
-//     step, a lease or a call; any other TMPDIR, or none, names nothing;
-//  4. an unreadable environment of a process lease can signal: the call
-//     whose CLI is its parent, else its parent's tag, else its live group
-//     leader's.
+//  3. a readable TMPDIR under the root: it names a step, a lease or a
+//     call;
+//  4. any other process lease can signal, its environment hidden, or
+//     readable with its TMPDIR moved elsewhere or removed, as a renderer
+//     does for its browser and encoder: the call whose CLI is its parent,
+//     else its parent's tag, else its live group leader's. What a member
+//     starts is its work, whatever environment it gives it.
 //
 // A process whose executable, or any ancestor's, is in skip is no member.
 // It reads each process once, through proc, and only those it needs.
@@ -190,11 +192,7 @@ func (r *Resolver) rules(pid int) (Tag, bool) {
 	if p.Scope != nil {
 		return p.Scope, true
 	}
-	if p.Env {
-		t, ok := MarkOfTmp(r.root, p.Tmpdir)
-		if !ok {
-			return nil, false
-		}
+	if t, ok := MarkOfTmp(r.root, p.Tmpdir); ok && p.Env {
 		if s, lease := t.(StepTag); lease && s.Step == "" { // elsewhere in the lease's folder: the closure names the step
 			for _, up := range ups(p) {
 				if u, ok := r.of(up); ok {

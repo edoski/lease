@@ -31,7 +31,7 @@ func TestResolve(t *testing.T) {
 		p(100, 1, 100, "/Users/edo/.lease/aaaaa/tmp/web/"), // rule 3, a step
 		p(101, 100, 101, ""),                               // rule 4 by parent: its own group, no TMPDIR
 		p(102, 1, 100, ""),                                 // rule 4 by group leader, parent gone
-		p(103, 101, 103, "/var/folders/x/T/"),              // a readable foreign TMPDIR beats the closure
+		p(103, 101, 103, "/var/folders/x/T/"),              // a TMPDIR moved out of the root: the closure
 		p(104, 100, 100, "/Users/edo/.lease/aaaaa/home/"),  // the lease's folder: step from the closure
 		p(105, 1, 105, "/Users/edo/.lease/aaaaa/home/"),    // the lease's folder, no closure: the lease
 		p(106, 1, 106, ""),                                 // stamped: rule 1
@@ -40,10 +40,12 @@ func TestResolve(t *testing.T) {
 		p(300, 1, 300, "/Users/edo/.lease/c/500@5000/"),    // a call's command
 		p(500, 1, 500, "/var/folders/x/T/"),                // a call's CLI: no member
 		p(501, 500, 501, ""),                               // the CLI's command, env unreadable
+		p(502, 500, 502, "/tmp/elsewhere/"),                // the CLI's command, its TMPDIR moved
+		p(503, 1, 500, "-"),                                // in the CLI's group, not its child: a pipeline's other side
 		p(600, 1, 600, "/Users/edo/.lease/aaaaa/tmp/web/"), // a shared daemon a member started
 		p(601, 600, 601, "/Users/edo/.lease/aaaaa/tmp/web/"),
 		p(700, 1, 699, ""),                               // group 699: its stamped leader exited; its pid may be reused
-		p(701, 100, 701, "-"),                            // a readable env without TMPDIR: no closure
+		p(701, 100, 701, "-"),                            // a readable env without TMPDIR: the closure
 		p(800, 1, 800, "/Users/edo/.lease/bad/tmp/web/"), // not a key
 		p(900, 901, 900, ""), p(901, 900, 901, ""),       // a cycle names nothing
 		p(902, 1, 902, "/Users/edo/.leasex/aaaaa/tmp/web/"), // a sibling of the root
@@ -52,9 +54,16 @@ func TestResolve(t *testing.T) {
 		p(1002, 100, 1002, ""),                              // another user's, child of a member: no signal reaches it
 		p(1003, 1002, 1003, ""),                             // its child, ours: the closure stops at the foreign one
 	}
-	procs[12].Exe = "/opt/homebrew/bin/watchman"
-	procs[20].Scope, procs[21].Scope = api, api
-	procs[22].Foreign = true
+	for i, x := range procs {
+		switch x.H.Pid {
+		case 600:
+			procs[i].Exe = "/opt/homebrew/bin/watchman"
+		case 1000, 1001:
+			procs[i].Scope = api
+		case 1002:
+			procs[i].Foreign = true
+		}
+	}
 	stamps := []Member{
 		{H: hd(106), Tag: api},
 		{H: core.ProcHandle{Pid: 200, StartUs: 1}, Tag: api},
@@ -69,9 +78,9 @@ func TestResolve(t *testing.T) {
 		}
 	}
 	want := map[int]Tag{
-		100: web, 101: web, 102: web, 104: web, 105: StepTag{Key: "aaaaa"},
-		106: api, 107: api, 300: onCall, 501: onCall,
-		1000: web, 1001: api,
+		100: web, 101: web, 102: web, 103: web, 104: web, 105: StepTag{Key: "aaaaa"},
+		106: api, 107: api, 300: onCall, 501: onCall, 502: onCall,
+		701: web, 1000: web, 1001: api,
 	}
 	for pid, tag := range want {
 		if got[pid].Tag != tag || got[pid].H != hd(pid) {
@@ -87,12 +96,12 @@ func TestResolve(t *testing.T) {
 	for _, m := range r.Closed() {
 		closed[m.H.Pid] = true
 	}
-	for _, pid := range []int{101, 102, 107, 501} {
+	for _, pid := range []int{101, 102, 103, 107, 501, 502, 701} {
 		if !closed[pid] {
 			t.Errorf("Closed lacks pid %d, which only the closure names", pid)
 		}
 	}
-	if len(closed) != 4 {
+	if len(closed) != 7 {
 		t.Errorf("Closed = %v, want only what the closure named", r.Closed())
 	}
 }

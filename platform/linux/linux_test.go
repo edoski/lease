@@ -8,8 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,6 +29,19 @@ func TestMain(m *testing.M) {
 	}
 	if len(os.Args) > 6 && os.Args[1] == "t3-spawner" {
 		t3Spawner(os.Args[2:])
+	}
+	if len(os.Args) > 2 && os.Args[1] == "subreap-cli" {
+		subreapCLI(os.Args[2])
+	}
+	if len(os.Args) > 2 && os.Args[1] == "subreap-mid" {
+		subreapMid(os.Args[2])
+	}
+	if len(os.Args) > 2 && os.Args[1] == "subreap-detach" {
+		subreapDetach(os.Args[2])
+	}
+	if len(os.Args) > 1 && os.Args[1] == "subreap-sleep" {
+		time.Sleep(time.Hour)
+		os.Exit(0)
 	}
 	conformance.Main()
 	code := m.Run()
@@ -227,4 +242,98 @@ func TestRestartAfterKill(t *testing.T) {
 			t.Fatalf("restart %d: the old process lives", i)
 		}
 	}
+}
+
+// TestSubreap: a call's CLI that is the reaper of its command's orphans
+// keeps what the command detaches: a double fork into its own session,
+// its environment readable with no TMPDIR, has the CLI as its parent, so
+// it is the call's, and the CLI reaps it when it exits. Without Subreap its
+// parent is init or the user manager, and it is no member.
+func TestSubreap(t *testing.T) {
+	root := core.AbsPath(t.TempDir())
+	p := newPlatform(t, root, nil)
+	dir := t.TempDir()
+	cli := exec.Command(os.Args[0], "subreap-cli", dir)
+	cli.Env = append(os.Environ(), "TMPDIR=/tmp")
+	cli.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cli.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Kill(-cli.Process.Pid, syscall.SIGKILL); cli.Wait() }) // the CLI and its command
+	h, ok := HandleOf(cli.Process.Pid)
+	if !ok {
+		t.Fatal("no handle for the CLI")
+	}
+	call := core.CallIDOf(h)
+	must(t, os.MkdirAll(string(core.CallTmpDir(root, call)), 0o700))
+	var orphan int
+	for deadline := time.Now().Add(5 * time.Second); orphan == 0 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		b, _ := os.ReadFile(dir + "/orphan")
+		orphan, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+	}
+	if orphan == 0 {
+		t.Fatal("the command reported no orphan")
+	}
+	t.Cleanup(func() { syscall.Kill(orphan, syscall.SIGKILL) })
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if st, ok := readStat(orphan); ok && st.ppid == cli.Process.Pid {
+			break
+		}
+	}
+	if st, _ := readStat(orphan); st.ppid != cli.Process.Pid {
+		t.Fatalf("the orphan's parent is %d, want the CLI %d", st.ppid, cli.Process.Pid)
+	}
+	if m, _, ok := p.MemberOf(orphan); !ok || m != (core.Mark(core.CallMark{ID: call})) {
+		t.Errorf("MemberOf(orphan %d) = %v %v, want the call", orphan, m, ok)
+	}
+	syscall.Kill(orphan, syscall.SIGKILL)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if _, ok := readStat(orphan); !ok {
+			return
+		}
+	}
+	t.Error("the CLI left its adopted orphan a zombie")
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// subreapCLI is a call's CLI, the reaper of its command's orphans: it
+// runs a command that detaches a sleeper and stays, as runChild does.
+func subreapCLI(dir string) {
+	if Subreap() != nil {
+		os.Exit(1)
+	}
+	cmd := exec.Command(os.Args[0], "subreap-mid", dir)
+	if cmd.Start() != nil {
+		os.Exit(1)
+	}
+	WaitReaping(cmd.Process.Pid)
+	os.Exit(0)
+}
+
+// subreapMid is the command: it runs subreapDetach, then stays.
+func subreapMid(dir string) {
+	if exec.Command(os.Args[0], "subreap-detach", dir).Run() != nil {
+		os.Exit(1)
+	}
+	time.Sleep(time.Hour)
+	os.Exit(0)
+}
+
+// subreapDetach starts a sleeper in its own session with no TMPDIR,
+// reports it and exits at once, orphaning it: a double fork.
+func subreapDetach(dir string) {
+	cmd := exec.Command(os.Args[0], "subreap-sleep")
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TMPDIR=") })
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if cmd.Start() != nil {
+		os.Exit(1)
+	}
+	os.WriteFile(dir+"/orphan", []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+	os.Exit(0)
 }

@@ -151,7 +151,7 @@ func helper() {
 			"plain":   start(os.Environ(), "sleep"),
 			"session": startCmd(session, os.Environ()), // its own group: only its parent links it
 			"sh":      startCmd(exec.Command("/bin/sh", "-c", "/bin/sleep 3600 & wait"), os.Environ()),
-			"noTmp":   start(noTmp, "sleep"), // a readable env without TMPDIR: no member
+			"noTmp":   start(noTmp, "sleep"), // a readable env without TMPDIR: its parent links it
 		})
 	case "orphaner": // a child whose env macOS hides, then exit on USR1
 		c := make(chan os.Signal, 1)
@@ -274,30 +274,26 @@ func (m *mac) step(step string) map[int]core.ProcHandle {
 // TestClosure: children whose env macOS hides are members through their
 // parent or group leader: one in its own session, a shell's child, and an
 // orphan whose parent exited, also for a restarted daemon. A child whose
-// env is readable but has no TMPDIR is no member, as on Linux. With the
+// env is readable but has no TMPDIR is one too, as on Linux. With the
 // parent rule removed, the session child is lost.
 func TestClosure(t *testing.T) {
 	m := setupMac(t)
 	h := m.spawn("app", "tree", filepath.Join(m.dir, "tree"))
 	var tree map[string]int
 	m.read("tree", &tree)
-	t.Cleanup(func() { syscall.Kill(tree["noTmp"], syscall.SIGKILL) })
 	var ms map[int]core.ProcHandle
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		if ms = m.step("app"); len(ms) >= 5 { // tree, plain, session, sh and sh's sleep
+		if ms = m.step("app"); len(ms) >= 6 { // tree, plain, session, sh, sh's sleep and noTmp
 			break
 		}
 	}
-	for _, name := range []string{"plain", "session", "sh"} {
+	for _, name := range []string{"plain", "session", "sh", "noTmp"} {
 		if _, ok := ms[tree[name]]; !ok {
 			t.Errorf("%s child %d is no member", name, tree[name])
 		}
 	}
-	if _, ok := ms[tree["noTmp"]]; ok {
-		t.Error("a child with a readable env and no TMPDIR is a member")
-	}
-	if _, ok := ms[h.Pid]; !ok || len(ms) != 5 {
-		t.Errorf("%d members, want 5: %v", len(ms), ms)
+	if _, ok := ms[h.Pid]; !ok || len(ms) != 6 {
+		t.Errorf("%d members, want 6: %v", len(ms), ms)
 	}
 
 	o := m.spawn("orph", "orphaner", filepath.Join(m.dir, "orph"))

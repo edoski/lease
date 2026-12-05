@@ -71,6 +71,7 @@ func Run(t *testing.T, h Harness) {
 		{"LayoutAndLoad", s.layoutAndLoad},
 		{"CPU", s.cpu},
 		{"CallCPU", s.callCPU},
+		{"MovedTmp", s.movedTmp},
 	} {
 		t.Run(c.name, c.f)
 	}
@@ -276,9 +277,8 @@ func (s *suite) membership(t *testing.T) {
 
 // hiddenEnv: a process whose environment the OS hides, started without a
 // TMPDIR by a member, is a member by the closure (rule 4), which nothing
-// else could make it: a readable environment without a TMPDIR is no
-// member. It stays one once its parent is gone, and the lease's kill takes
-// it.
+// else could make it: no mark of its own can be read. It stays one once
+// its parent is gone, and the lease's kill takes it.
 func (s *suite) hiddenEnv(t *testing.T) {
 	p, root, k := s.setup(t)
 	dir := t.TempDir()
@@ -773,6 +773,39 @@ func (s *suite) callCPU(t *testing.T) {
 	}
 }
 
+// movedTmp: what a call's command starts is the call's though it moves
+// its TMPDIR out of the call's folder and leads its own session, as a
+// renderer does for its browser and encoder: it is a member, CallCPU
+// counts its burn, and KillCall stops it.
+func (s *suite) movedTmp(t *testing.T) {
+	p, root, _ := s.setup(t)
+	dir := t.TempDir()
+	call := core.CallID("4242@99")
+	must(t, os.MkdirAll(string(core.CallTmpDir(root, call)), 0o700))
+	cmd := s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(core.CallTmpDir(root, call))},
+		"spawn-moved", filepath.Join(dir, "child"), s.h.Helper, "conformance-helper", "burn", "300ms", filepath.Join(dir, "burnt"))
+	child := waitPid(t, filepath.Join(dir, "child"))
+	t.Cleanup(func() { syscall.Kill(child, syscall.SIGKILL) })
+	waitFile(t, filepath.Join(dir, "burnt"))
+	if m, _, ok := p.MemberOf(child); !ok || m != (core.Mark(core.CallMark{ID: call})) {
+		t.Errorf("MemberOf(%d) = %v %v, want the call", child, m, ok)
+	}
+	got, err := p.CallCPU([]core.CallID{call})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[call] < 250*time.Millisecond {
+		t.Errorf("CallCPU gives the call %v, want its child's 300 ms burn", got[call])
+	}
+	if _, err := p.KillCall(call, platform.Groups{}, "TERM", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if !reaped(cmd) || alive(child) {
+		t.Errorf("the call's command or its child %d alive after KillCall", child)
+	}
+}
+
 // burn keeps one core busy for d of this process's CPU time.
 func burn(d time.Duration) {
 	var ru syscall.Rusage
@@ -839,6 +872,14 @@ func Main() {
 	case "spawn-argv": // start os.Args[4:] as a child without TMPDIR, report it, stay
 		cmd := exec.Command(os.Args[4], os.Args[5:]...)
 		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TMPDIR=") })
+		if cmd.Start() != nil {
+			os.Exit(1)
+		}
+		write(arg(0), strconv.Itoa(cmd.Process.Pid))
+	case "spawn-moved": // start os.Args[4:] in its own session, its TMPDIR moved elsewhere, report it, stay
+		cmd := exec.Command(os.Args[4], os.Args[5:]...)
+		cmd.Env = append(slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TMPDIR=") }), "TMPDIR=/tmp/elsewhere")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if cmd.Start() != nil {
 			os.Exit(1)
 		}
