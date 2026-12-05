@@ -111,7 +111,8 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 		occurred_at,
 		CASE WHEN event_type = 'turn-item.updated' THEN json_extract(payload_json, '$.id') LIKE 'migration:%' END,
 		CASE WHEN event_type IN ('run.created', 'run.updated') THEN json_extract(payload_json, '$.id') END,
-		CASE WHEN event_type IN ('run.created', 'run.updated') THEN json_extract(payload_json, '$.status') END
+		CASE WHEN event_type IN ('run.created', 'run.updated') THEN json_extract(payload_json, '$.status') END,
+		CASE event_type WHEN 'message.updated' THEN json_extract(payload_json, '$.id') WHEN 'turn-item.updated' THEN json_extract(payload_json, '$.messageId') END
 		FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' ORDER BY sequence`)
 	check.Must(err)
 	defer rows.Close()
@@ -133,10 +134,10 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 	for rows.Next() {
 		var seq int64
 		var id, typ string
-		var title, kind, settled, agent, status, child, itemType, runID, runStatus sql.NullString
+		var title, kind, settled, agent, status, child, itemType, runID, runStatus, message sql.NullString
 		var at string
 		var deleted, open, migrated sql.NullBool
-		check.Must(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &child, &itemType, &at, &migrated, &runID, &runStatus))
+		check.Must(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &child, &itemType, &at, &migrated, &runID, &runStatus, &message))
 		rep.events++
 		rep.maxSeq = seq
 		if !seen[id] {
@@ -202,11 +203,16 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 				byChild[child.String] = helperState{ended: ended, at: at, agent: agent.String}
 			}
 		}
-		// A helper's own thread doing work while the helper reads ended. The
-		// helper's last assistant message lands just after its row ends, so
-		// that alone is no work.
+		// A helper's own thread doing work while the helper reads ended. Its
+		// last messages land just after its row ends, and T3 may rewrite its
+		// result message, task:<agent>:result, later still (6 to 19 s on
+		// 4 Dec, nothing else after it), so neither is work: any message
+		// within 5 s, or the result message within a minute. A tool call, a
+		// run, and any other message after 5 s still are.
 		if h, ok := byChild[id]; ok && h.ended && work[typ] && !migrated.Bool {
-			trailing := (typ == "message.updated" || itemType.String == "assistant_message") && seconds(h.at, at) < 5
+			after := seconds(h.at, at)
+			result := strings.HasSuffix(message.String, "task%3A"+url.PathEscape(h.agent)+"%3Aresult") && after < 60
+			trailing := (typ == "message.updated" || itemType.String == "assistant_message") && (after < 5 || result)
 			if !trailing {
 				rep.helperWorked = append(rep.helperWorked, fmt.Sprintf("seq %d %s %s in %s, %.0fs after agent %s ended", seq, typ, itemType.String, id, seconds(h.at, at), h.agent))
 			}
@@ -234,7 +240,7 @@ func (rep *replayed) print() bool {
 	fmt.Printf("- stop requests (run_interrupt_request) on a thread that read ended, with no run in flight: %d (no work)\n", rep.stopRequests)
 	fmt.Printf("- deletes are judged by the delete event's own snapshot; the snapshot's deletedAt is the field both sides read\n")
 	fmt.Printf("- helpers: %d subagent updates\n", rep.helperEvents)
-	fmt.Printf("  - **work in a helper's own thread while it read ended (its last message excepted): %d**\n", len(rep.helperWorked))
+	fmt.Printf("  - **work in a helper's own thread while it read ended (messages within 5 s of its end, and its result message's rewrites within a minute, excepted): %d**\n", len(rep.helperWorked))
 	list(rep.helperWorked)
 	fmt.Printf("  - an ended helper running again, a resumed subagent (it reads active again, so a shed lease resumes at its next use; no delete): %d\n", len(rep.helperResumed))
 	list(rep.helperResumed)
