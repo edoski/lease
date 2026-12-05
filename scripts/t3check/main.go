@@ -111,7 +111,8 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 		occurred_at,
 		CASE WHEN event_type = 'turn-item.updated' THEN json_extract(payload_json, '$.id') LIKE 'migration:%' END,
 		CASE WHEN event_type IN ('run.created', 'run.updated') THEN json_extract(payload_json, '$.id') END,
-		CASE WHEN event_type IN ('run.created', 'run.updated') THEN json_extract(payload_json, '$.status') END
+		CASE WHEN event_type IN ('run.created', 'run.updated') THEN json_extract(payload_json, '$.status') END,
+		CASE event_type WHEN 'message.updated' THEN json_extract(payload_json, '$.id') WHEN 'turn-item.updated' THEN json_extract(payload_json, '$.messageId') END
 		FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' ORDER BY sequence`)
 	check.Must(err)
 	defer rows.Close()
@@ -133,10 +134,10 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 	for rows.Next() {
 		var seq int64
 		var id, typ string
-		var title, kind, settled, agent, status, child, itemType, runID, runStatus sql.NullString
+		var title, kind, settled, agent, status, child, itemType, runID, runStatus, message sql.NullString
 		var at string
 		var deleted, open, migrated sql.NullBool
-		check.Must(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &child, &itemType, &at, &migrated, &runID, &runStatus))
+		check.Must(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &child, &itemType, &at, &migrated, &runID, &runStatus, &message))
 		rep.events++
 		rep.maxSeq = seq
 		if !seen[id] {
@@ -203,10 +204,13 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 			}
 		}
 		// A helper's own thread doing work while the helper reads ended. The
-		// helper's last assistant message lands just after its row ends, so
-		// that alone is no work.
+		// helper's last assistant message lands just after its row ends, and
+		// T3 may rewrite its result message, task:<agent>:result, later still
+		// (6 to 19 s on 4 Dec, nothing else after it), so neither alone is
+		// work. A tool call, a run or any other message still is.
 		if h, ok := byChild[id]; ok && h.ended && work[typ] && !migrated.Bool {
-			trailing := (typ == "message.updated" || itemType.String == "assistant_message") && seconds(h.at, at) < 5
+			result := strings.HasSuffix(message.String, "task%3A"+h.agent+"%3Aresult")
+			trailing := (typ == "message.updated" || itemType.String == "assistant_message") && (seconds(h.at, at) < 5 || result)
 			if !trailing {
 				rep.helperWorked = append(rep.helperWorked, fmt.Sprintf("seq %d %s %s in %s, %.0fs after agent %s ended", seq, typ, itemType.String, id, seconds(h.at, at), h.agent))
 			}
