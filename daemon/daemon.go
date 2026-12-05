@@ -82,7 +82,9 @@ type Daemon struct {
 	samp      sampler                        // every call's CPU, recorded (sampler.go)
 	wakeAt    core.Instant                   // the admission deadline wakeTimer is armed for
 	wakeTimer *time.Timer
-	work      *workBook // <root>/work.json, read at first need
+	work      *workBook                 // <root>/work.json, read at first need
+	hist      map[core.CallID]*histCall // each open call's history line, written at its end (history.go)
+	histf     histFile
 	exiting   bool
 
 	// read off the loop too, each guarding itself
@@ -107,6 +109,7 @@ type pending struct {
 	req   *wire.Request
 	t0    time.Time
 	timer *time.Timer
+	maxed bool // its --max passed: a refusal now is its timeout
 	lease core.LeaseID
 	until until // stop and rm: what they answer at
 	call  core.CallID
@@ -136,6 +139,7 @@ func build(deps Deps) *Daemon {
 		ends: map[core.CallID][]*pending{}, stoppedOf: map[core.CallID][]string{},
 		execRoots: map[core.CallID][]core.ProcHandle{},
 		members:   map[core.Key][]core.ProcHandle{}, stopping: map[core.CallID]bool{},
+		hist:   map[core.CallID]*histCall{},
 		inputs: plan.NewInputs(),
 		samp:   sampler{uses: map[core.CallID][]core.Milli{}, works: map[core.CallID]string{}},
 	}
@@ -394,7 +398,9 @@ func (d *Daemon) Executed(in core.Input, effs []core.Effect) {
 			p.conn.Write(wire.Reply{ID: p.req.ID, Stopped: stopped, Warn: append(slices.Clip(p.warn), warn...), Load: load(d.p.Load())})
 		}
 		delete(d.ends, cs.Call)
+		d.histEnd(cs.Call, len(stopped))
 	}
+	d.histWeigh()
 }
 
 // afterReduce answers stop and rm once done, or once their stop or delete

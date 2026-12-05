@@ -37,12 +37,15 @@ func (d *Daemon) handle(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds
 	case wire.OpDoctor:
 		d.doctor(c, r)
 	default:
-		refuse(c, r, core.Refuse(core.ClassRefused, "unknown op %s", r.Op))
+		d.refuse(c, r, core.Refuse(core.ClassRefused, "unknown op %s", r.Op))
 	}
 }
 
-func refuse(c *wire.Conn, r *wire.Request, rf *core.Refusal) {
+func (d *Daemon) refuse(c *wire.Conn, r *wire.Request, rf *core.Refusal) {
 	c.Write(wire.Reply{ID: r.ID, Refusal: rf})
+	if r.Op == wire.OpGet || r.Op == wire.OpOpen {
+		d.histRefused(r, rf, false, 0)
+	}
 }
 
 // callOf is the peer's call id: its own handle (§2); false when the
@@ -66,6 +69,7 @@ func (d *Daemon) arm(id core.ReqID, p *pending, max float64) {
 	p.timer = time.AfterFunc(maxOf(max), func() {
 		d.post(func() {
 			if d.pend[id] == p {
+				p.maxed = true
 				d.deliver(core.Expired{Req: id, Now: d.now()})
 			}
 		})
@@ -121,18 +125,18 @@ func (d *Daemon) get(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 		rf = d.noOwner("lease run <recipe> -- <cmd>") // a run needs none
 	}
 	if rf != nil {
-		refuse(c, r, rf)
+		d.refuse(c, r, rf)
 		return
 	}
 	if r.For != "" && r.For != "parent" && r.For != "root" {
-		refuse(c, r, &core.Refusal{Class: core.ClassRefused, Cause: "bad params: --for takes parent or root", Next: "lease get without --for"})
+		d.refuse(c, r, &core.Refusal{Class: core.ClassRefused, Cause: "bad params: --for takes parent or root", Next: "lease get without --for"})
 		return
 	}
 	var call core.CallID
 	if r.InCall {
 		id, ok := callOf(peer)
 		if !ok || d.exe.State().Calls[id] == nil {
-			refuse(c, r, core.Refuse(core.ClassRefused, "the call is not open"))
+			d.refuse(c, r, core.Refuse(core.ClassRefused, "the call is not open"))
 			return
 		}
 		call = id
@@ -142,7 +146,7 @@ func (d *Daemon) get(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 			anc, err := d.owners.ancestors(owner)
 			return func() {
 				if err != nil || len(anc) == 0 {
-					refuse(c, r, &core.Refusal{Class: core.ClassRefused, Cause: fmt.Sprintf("--for %s: %s has no known %s", r.For, owner, r.For), Next: "lease get without --for"})
+					d.refuse(c, r, &core.Refusal{Class: core.ClassRefused, Cause: fmt.Sprintf("--for %s: %s has no known %s", r.For, owner, r.For), Next: "lease get without --for"})
 					return
 				}
 				to := anc[0]
@@ -178,7 +182,7 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 		pl, rf := d.plan.For(r, name, params, maxOf(r.Max))
 		return func() {
 			if rf != nil {
-				refuse(c, r, rf)
+				d.refuse(c, r, rf)
 				return
 			}
 			if pl.Name == "" {
@@ -219,12 +223,12 @@ func (d *Daemon) stopOrRm(c *wire.Conn, r *wire.Request) {
 		rf = d.noOwner("")
 	}
 	if rf != nil {
-		refuse(c, r, rf)
+		d.refuse(c, r, rf)
 		return
 	}
 	l := d.leaseOf(r.Target, owner)
 	if l == nil {
-		refuse(c, r, core.Refuse(core.ClassGone, "no lease %s", r.Target))
+		d.refuse(c, r, core.Refuse(core.ClassGone, "no lease %s", r.Target))
 		return
 	}
 	caller := owner
@@ -249,7 +253,7 @@ func (d *Daemon) stopOrRm(c *wire.Conn, r *wire.Request) {
 
 func (d *Daemon) stopOrRmAs(c *wire.Conn, r *wire.Request, l *core.Lease, caller core.OwnerURI) {
 	if l == nil {
-		refuse(c, r, core.Refuse(core.ClassGone, "%s", r.Target))
+		d.refuse(c, r, core.Refuse(core.ClassGone, "%s", r.Target))
 		return
 	}
 	id, p := d.newReq(c, r)
@@ -280,13 +284,13 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	id, ok := callOf(peer)
 	if !ok {
 		closeFds(fds)
-		refuse(c, r, core.Refuse(core.ClassRefused, "cannot read the caller's process"))
+		d.refuse(c, r, core.Refuse(core.ClassRefused, "cannot read the caller's process"))
 		return
 	}
 	owner, rf := d.caller(r) // a run needs none: its recipe leases are the call's
 	if rf != nil {
 		closeFds(fds)
-		refuse(c, r, rf)
+		d.refuse(c, r, rf)
 		return
 	}
 	call := core.Call{ID: id, CLI: peer, Owner: owner, Admitted: core.CallID(r.Admitted)}
@@ -297,7 +301,7 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	if r.Urgent != "" {
 		if rf := core.CheckUrgent(r.Urgent, r.Quiet); rf != nil {
 			closeFds(fds)
-			refuse(c, r, rf)
+			d.refuse(c, r, rf)
 			return
 		}
 	}
@@ -308,12 +312,12 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 		l := d.leaseOf(r.Exec, owner)
 		if l == nil {
 			closeFds(fds)
-			refuse(c, r, core.Refuse(core.ClassGone, "no lease %s", r.Exec))
+			d.refuse(c, r, core.Refuse(core.ClassGone, "no lease %s", r.Exec))
 			return
 		}
 		if len(r.Argv) == 0 || !filepath.IsAbs(r.Argv[0]) || len(fds) < 3 {
 			closeFds(fds)
-			refuse(c, r, core.Refuse(core.ClassRefused, "exec needs a command and its stdio"))
+			d.refuse(c, r, core.Refuse(core.ClassRefused, "exec needs a command and its stdio"))
 			return
 		}
 		call.Exec = l.ID
@@ -331,7 +335,7 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	}
 	tmp := core.CallTmpDir(d.root, id)
 	if err := os.MkdirAll(string(tmp), 0o700); err != nil {
-		refuse(c, r, core.Refuse(core.ClassRefused, "%v", err))
+		d.refuse(c, r, core.Refuse(core.ClassRefused, "%v", err))
 		return
 	}
 	known := d.exe.State().Calls[id] != nil
@@ -342,6 +346,7 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 		d.probeBusy(len(r.Ports) + 8)
 	}
 	d.readMemory() // the floor reads the machine as the call opens (I21)
+	d.histOpen(&call, r)
 	d.deliver(core.Open{Req: rid, Now: d.now(), Call: call, Ports: r.Ports, Ask: ask, Reattach: r.Reattach})
 	if !known && d.exe.State().Calls[id] != nil {
 		d.watchCall(id, peer)
@@ -359,7 +364,7 @@ func closeFds(fds []int) {
 func (d *Daemon) end(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 	id, ok := callOf(peer)
 	if !ok {
-		refuse(c, r, core.Refuse(core.ClassRefused, "cannot read the caller's process"))
+		d.refuse(c, r, core.Refuse(core.ClassRefused, "cannot read the caller's process"))
 		return
 	}
 	call, open := d.exe.State().Calls[id]
@@ -457,6 +462,12 @@ func (d *Daemon) Reply(rep core.Reply) {
 		out.Body = d.apiBody(p, rep)
 	}
 	p.conn.Write(out)
+	switch {
+	case p.req.Op == wire.OpOpen:
+		d.histReplied(p.call, rep.Refusal, p.maxed)
+	case p.req.Op == wire.OpGet && rep.Refusal != nil:
+		d.histRefused(p.req, rep.Refusal, p.maxed, d.clock().Sub(p.t0))
+	}
 }
 
 func load(l core.LoadStamp) *core.LoadStamp { return &l }
@@ -487,7 +498,7 @@ func (d *Daemon) api(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 	ok = ok && h.Same(peer) // the member at the peer's pid is the peer, not a process that reused it
 	if r.Method == wire.MethodHello {
 		if rf := r.Hello(); rf != nil {
-			refuse(c, r, rf)
+			d.refuse(c, r, rf)
 			return
 		}
 		d.hello(c, r, m, ok)
@@ -495,7 +506,7 @@ func (d *Daemon) api(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 	}
 	method, rf := r.ClientMethod()
 	if rf != nil {
-		refuse(c, r, rf)
+		d.refuse(c, r, rf)
 		return
 	}
 	switch mt := method.(type) {
@@ -504,7 +515,7 @@ func (d *Daemon) api(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 	case core.ClientNeed:
 		if nk, isKind := mt.Need.Of.(core.NeedKind); isKind {
 			if _, ok := d.kinds.Kind(nk.Kind); !ok {
-				refuse(c, r, core.Refuse(core.ClassRefused, "no kind %s", nk.Kind))
+				d.refuse(c, r, core.Refuse(core.ClassRefused, "no kind %s", nk.Kind))
 				return
 			}
 		}
@@ -521,12 +532,12 @@ func (d *Daemon) api(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 func (d *Daemon) hello(c *wire.Conn, r *wire.Request, m core.Mark, ok bool) {
 	lm, isLease := m.(core.LeaseMark)
 	if !ok || !isLease {
-		refuse(c, r, core.Refuse(core.ClassRefused, "not a member"))
+		d.refuse(c, r, core.Refuse(core.ClassRefused, "not a member"))
 		return
 	}
 	l := d.exe.State().Leases[lm.ID]
 	if l == nil {
-		refuse(c, r, core.Refuse(core.ClassGone, "%s", lm.ID))
+		d.refuse(c, r, core.Refuse(core.ClassGone, "%s", lm.ID))
 		return
 	}
 	type added struct {
@@ -634,7 +645,7 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 	}
 	owner, rf := d.caller(r)
 	if rf != nil && (r.Op == wire.OpLs || r.Op == wire.OpLogs) {
-		refuse(c, r, rf)
+		d.refuse(c, r, rf)
 		return
 	}
 	if r.Op == wire.OpLs && r.All {
