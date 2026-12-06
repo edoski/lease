@@ -56,7 +56,7 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 
 ## Not built here
 
-`pid:` owners (§2.3; today they read as unknown, so they never end); the port move with `WARN` when a foreign process took a shed lease's port (E3); template-build arbitration (L5, in its store). After a restart the admission queue holds the waiting quiet calls urgent first, then by their journaled `Opened`; grants, holds' lapses and their disturbed counts are journaled with their calls. L8 built the client API's `need`, `--for` and an owner's ancestors' rights (in the daemon, through the owner source), and `ls`, `why` and `logs`, which read state and need no reducer input (`docs/cli.md`).
+`pid:` owners (§2.3; today they read as unknown, so they never end); the port move with `WARN` when a foreign process took a shed lease's port (E3); template-build arbitration (L5, in its store). After a restart the admission queue holds the waiting quiet calls urgent first, then by their journaled `Opened`; grants and holds' lapses are journaled with their calls. L8 built the client API's `need`, `--for` and an owner's ancestors' rights (in the daemon, through the owner source), and `ls`, `why` and `logs`, which read state and need no reducer input (`docs/cli.md`).
 
 ## Added by L8
 

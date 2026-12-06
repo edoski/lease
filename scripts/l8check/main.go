@@ -19,9 +19,9 @@
 //     killed, nothing left after.
 //   - quiet: Daedalus's check: a quiet call runs a lease get, a nested
 //     lease run, Chrome and ffmpeg inside its tree without waiting on
-//     itself; a plain lease run waits on it at most LightWaitMax, then
-//     runs beside it, and the quiet call's end counts it; a process outside
-//     lease does not wait.
+//     itself; a plain lease run waits until it ends, never beside it, and
+//     its end warns of no disturbance; a process outside lease does not
+//     wait.
 //   - journal: a journal whose tail is zeros, as ext4 leaves it after a
 //     hard reboot, starts and keeps the cut beside it; one holding a record
 //     a newer release wrote cannot start, and lease run hears why at once.
@@ -972,10 +972,10 @@ func legShadow(t *h) error {
 // ---------- quiet (Daedalus) ----------
 
 func legQuiet(t *h) error {
-	// the plain run must outlast its light window inside the quiet call's
-	// hold, or it starts as the quiet call ends and runs beside nothing
+	// the plain run must outlast the head's window inside the quiet call's
+	// hold, or a run let in at LightWaitMax would also start as it ends
 	if min := time.Duration(core.LightWaitMax)*time.Second + 15*time.Second; *quietDur < min {
-		return fmt.Errorf("-quiet-for %v is too short: the plain run waits up to %ds, so the quiet call must last at least %v", *quietDur, core.LightWaitMax, min)
+		return fmt.Errorf("-quiet-for %v is too short: the quiet call must last at least %v to tell a whole-hold wait from a %ds one", *quietDur, min, core.LightWaitMax)
 	}
 	dir := filepath.Join(t.root, "quiet")
 	os.MkdirAll(dir, 0o700)
@@ -1003,7 +1003,7 @@ func legQuiet(t *h) error {
 		return err
 	}
 	time.Sleep(3 * time.Second)
-	// a plain lease run waits on the quiet call at most LightWaitMax
+	// a plain lease run waits until the quiet call ends (I18)
 	rOpen := time.Now()
 	r := exec.Command(t.bin, "run", "--max", "3600", "--", "/bin/sh", "-c", fmt.Sprintf("date +%%s > %s/render.start", dir))
 	r.Env, r.Dir = t.env, t.co
@@ -1034,16 +1034,14 @@ func legQuiet(t *h) error {
 	}
 	rs, _ := os.ReadFile(filepath.Join(dir, "render.start"))
 	rsec, _ := strconv.ParseInt(strings.TrimSpace(string(rs)), 10, 64)
-	// The quiet call's light window starts when it reaches the queue's head
-	// (its open, or its hold) and lasts LightWaitMax: the plain run, opened
-	// after it, waits the rest of that window, never more.
-	bound := int64(core.LightWaitMax)
-	least := bound - int64(rOpen.Sub(t0).Seconds()) - 2
-	if waited := rsec - rOpen.Unix(); waited < least || waited > bound+5 {
-		return fmt.Errorf("the plain run waited %ds on the quiet call, want %d to %ds", waited, least, bound+5)
+	// The quiet call is held from its open on an idle test install, so the
+	// plain run, opened after it, starts only once its whole run has ended.
+	qEnd := t0.Add(qd).Unix()
+	if rsec < qEnd-2 || rsec > qEnd+5 {
+		return fmt.Errorf("the plain run started %ds after it opened, the quiet call ended %ds after it: want it to start as the quiet call ended", rsec-rOpen.Unix(), qEnd-rOpen.Unix())
 	}
-	if !strings.Contains(qout.String(), "WARN=quiet disturbed by 1 call") {
-		return fmt.Errorf("the quiet call's end does not count the plain run beside it: %s", qout.String())
+	if strings.Contains(qout.String(), "WARN=quiet disturbed by") {
+		return fmt.Errorf("a plain run ran beside the quiet call: %s", qout.String())
 	}
 	for _, f := range []string{"get.out", "nested.out"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {

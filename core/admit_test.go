@@ -117,33 +117,6 @@ func TestTreeWorkNeverWaits(t *testing.T) {
 	}
 }
 
-// A light call waits on a held quiet at most LightWaitMax, then runs
-// beside it, counted on the hold (I17).
-func TestLightWaitsOnAHoldAtMostLightWaitMax(t *testing.T) {
-	a := newAdmission(t)
-	a.at(1000)
-	a.open("1@1", "", QuietWaiting{})
-	a.at(1010)
-	a.open("2@1", "", Light{})
-	a.at(1010 + LightWaitMax - 1)
-	a.is(map[CallID]string{"1@1": "QuietHeld", "2@1": "Light"})
-	if a.ans["2@1"] {
-		t.Fatal("light work ran beside a hold before LightWaitMax")
-	}
-	if at, _ := Deadline(a.s); at != Instant(0).Add(1010+LightWaitMax) {
-		t.Fatalf("the next deadline is %d, want the light call's bound", at)
-	}
-	a.at(1010 + LightWaitMax)
-	a.is(map[CallID]string{"1@1": "QuietHeld", "2@1": "Light"})
-	if h := a.s.Calls["1@1"].Admission.(QuietHeld); h.Disturbed != 1 {
-		t.Fatalf("the hold counts %d disturbances, want 1", h.Disturbed)
-	}
-	want := []string{"quiet disturbed by 1 call: each waited 30s, then ran beside it"}
-	if got := EndWarn(a.s.Calls["1@1"]); !slices.Equal(got, want) {
-		t.Fatalf("EndWarn %q, want %q", got, want)
-	}
-}
-
 // The queue's head holds new light work back only during its one drain
 // window: past it light work runs at once, and the head keeps its place
 // until nothing outside its tree runs (I17).

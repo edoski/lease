@@ -715,6 +715,10 @@ run = ["${frob}"]
 		func(h *lines) { h.otherQuiet("1@1", ""); h.otherQuiet("2@1", "") },
 		run("run", "--quiet", "--urgent", "prod down", "--max", "0.2", "--", "true"),
 	}},
+	{name: "a plain run waits out a hold", steps: []func(*lines){
+		func(h *lines) { h.otherQuiet("1@1", ""); h.later(core.LightWaitMax + 60) },
+		run("run", "--max", "0.2", "--", "true"),
+	}},
 	{name: "a plain run waits on a drain", steps: []func(*lines){
 		func(h *lines) {
 			h.deliver(core.Open{Req: 0, Now: h.d.now(), Call: core.Call{ID: "1@1", Owner: mustOwner("test:other")}, Ask: core.Light{}})
@@ -737,7 +741,7 @@ run = ["${frob}"]
 	{name: "--urgent refused", steps: []func(*lines){
 		run("run", "--urgent", "prod down", "--", "true"), run("run", "--quiet", "--urgent=", "--", "true"),
 	}},
-	{name: "a quiet run lapses, disturbed", steps: []func(*lines){
+	{name: "a quiet run lapses", steps: []func(*lines){
 		func(h *lines) {
 			go func() {
 				h.untilHeld()

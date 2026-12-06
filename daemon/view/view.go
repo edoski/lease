@@ -347,8 +347,9 @@ func (d View) whyCall(st *core.State, c *core.Call) string {
 	case core.QuietHeld:
 		fmt.Fprintf(&b, "quiet, %s; lapses in %s\n", d.quiet(st, c), d.until(a.Since.Add(core.QuietHoldMax)))
 		if a.Drained {
-			b.WriteString("the hold began in a drain: plain runs from outside its tree wait until it ends\n")
+			b.WriteString("the hold began in a drain\n")
 		}
+		b.WriteString("plain runs from outside its tree wait until it ends\n")
 		return b.String()
 	case core.QuietWaiting:
 		fmt.Fprintf(&b, "quiet, %s\n", d.quiet(st, c))
@@ -394,12 +395,20 @@ func (d View) whyCall(st *core.State, c *core.Call) string {
 		case drain && head != nil:
 			fmt.Fprintf(&b, "light, waiting: the machine drains for quiet %s: %s\n", head.ID, core.RunText(head))
 			c = head
-		case held != nil && held.Admission.(core.QuietHeld).Drained:
+		case held != nil:
 			h := held.Admission.(core.QuietHeld)
-			fmt.Fprintf(&b, "light, waiting: quiet %s holds the drained machine: %s, held %s, which lapses in %s\n", held.ID, core.RunText(held), d.ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
+			machine := "the machine"
+			if h.Drained {
+				machine = "the drained machine"
+			}
+			fmt.Fprintf(&b, "light, waiting until it ends: quiet %s holds %s: %s, held %s, which lapses in %s\n", held.ID, machine, core.RunText(held), d.ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
+			return b.String()
+		case len(st.Queue) > 0:
+			w, _ := st.Calls[st.Queue[0]].Admission.(core.QuietWaiting)
+			fmt.Fprintf(&b, "light, waiting in the window of the quiet head %s, until %s\n", st.Queue[0], d.clock(w.Head.Add(core.LightWaitMax)))
 			return b.String()
 		default:
-			fmt.Fprintf(&b, "light, waiting on quiet at most %s from its open\n", d.dur(core.LightWaitMax))
+			fmt.Fprintf(&b, "light, waiting\n")
 			return b.String()
 		}
 	}

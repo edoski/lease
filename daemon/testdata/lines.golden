@@ -269,6 +269,11 @@ $ lease run --quiet --urgent prod down --max 0.2 -- true
 lease: waiting: quiet: urgent, 0 ahead; pid 0 (?), by test:other, holds it for 0s, at most 29m59s more; next: rerun with run_in_background and --max 3600
 exit 3
 
+## a plain run waits out a hold
+$ lease run --max 0.2 -- true
+lease: waiting: quiet: pid 0 (?), by test:other, holds the machine for 1m30s, at most 28m30s more; next: lease why <call>, or rerun with run_in_background and --max 3600
+exit 3
+
 ## a plain run waits on a drain
 $ lease run --max 0.2 -- true
 lease: waiting: draining for quiet: 1 running; the head is pid 0 (?), by test:other, waiting 30m0s; next: lease why <call>, or rerun with run_in_background and --max 3600
@@ -289,16 +294,15 @@ exit 0
 
 ## --urgent refused
 $ lease run --urgent prod down -- true
-lease: refused: bad params: --urgent orders quiet runs; a plain run waits at most 30s, so it has nothing to order; next: lease run -- <cmd…>, or lease run --quiet --urgent "<why>" -- <cmd…> for a timing a production problem waits on
+lease: refused: bad params: --urgent orders quiet runs; plain runs are not queued among them, so it has nothing to order; next: lease run -- <cmd…>, or lease run --quiet --urgent "<why>" -- <cmd…> for a timing a production problem waits on
 exit 2
 $ lease run --quiet --urgent= -- true
 lease: refused: bad params: --urgent needs its reason, one line of 1 to 200 bytes; next: lease run --quiet --urgent "<the production problem or the user blocked now>" -- <cmd…>
 exit 2
 
-## a quiet run lapses, disturbed
+## a quiet run lapses
 $ lease run --quiet -- /bin/sh -c while [ ! -e go ]; do sleep 0.05; done
 WARN=quiet lapsed after 30m0s: the run past it was not on a quiet machine
-WARN=quiet disturbed by 1 call: each waited 30s, then ran beside it
 lease: exit=0 <time> load=<load>
 exit 0
 
