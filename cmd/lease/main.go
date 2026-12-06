@@ -421,6 +421,9 @@ func ls(args []string) int {
 		return failed(rep)
 	}
 	fmt.Print(rep.Text)
+	if all && len(args) > 1 && args[1] == "--peers" {
+		lsPeers()
+	}
 	return 0
 }
 

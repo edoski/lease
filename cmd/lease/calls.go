@@ -127,8 +127,15 @@ func run(args []string) int {
 	var passed []string
 	quiet, urgent, urgentSet := false, "", false
 	max := 0.0
+	var po placeOpts
 	for i := 0; i < len(pre); i++ {
 		a := pre[i]
+		if len(targets) == 0 { // after the target, a recipe's own flags pass through
+			if n := po.flag(pre, i); n > 0 {
+				i += n - 1
+				continue
+			}
+		}
 		switch {
 		case a == "--quiet":
 			quiet = true
@@ -171,6 +178,18 @@ func run(args []string) int {
 		}
 	}
 	c := newClient()
+	if po.mode != "" && !po.placed {
+		stay := ""
+		switch {
+		case quiet:
+			stay = "a timing run (--quiet) is measured on its own machine"
+		case len(targets) > 0 || len(ports) > 0:
+			stay = "it uses leases or ports on this machine"
+		}
+		if code, ran := placeRun(c, po, cmd, stay); ran {
+			return code
+		}
+	}
 	owner := c.owner()
 	start := time.Now()
 	var load0 *core.LoadStamp
@@ -224,7 +243,7 @@ func run(args []string) int {
 		c.conn = nil
 	}
 	raiseOOM(c.cfg.OOMScore())
-	code := runChild(cmd, env, rep.Tmp)
+	code := runChild(cmd, env, rep.Tmp, po.placed)
 	end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
 	reportEnd(end)
 	fmt.Fprintf(os.Stderr, "lease: exit=%d %s load=%s→%s\n", code, dur(time.Since(start)), loadAvg(load0), loadText(end.Load))
@@ -279,7 +298,9 @@ func reportEnd(end wire.Reply) {
 
 // runChild runs the command as this CLI's child, in the caller's tree,
 // passing on the signals a terminal or harness sends.
-func runChild(argv []string, env []string, tmp string) int {
+// A placed run's command reads no stdin: its stdin is the caller's
+// heartbeat, which the watchdog reads.
+func runChild(argv []string, env []string, tmp string, placed bool) int {
 	path, err := exec.LookPath(argv[0])
 	if err != nil {
 		printRefusal(core.Refuse(core.ClassRefused, "%s: %v", argv[0], err), nil)
@@ -289,6 +310,9 @@ func runChild(argv []string, env []string, tmp string) int {
 	cmd.Args[0] = argv[0]
 	cmd.Env = env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if placed {
+		cmd.Stdin = nil
+	}
 	// its own group, which the daemon stops at the call's end: on macOS a
 	// leftover whose env is hidden and whose parent exited carries no
 	// readable mark, but keeps its group. Not on a terminal, where a
@@ -308,6 +332,9 @@ func runChild(argv []string, env []string, tmp string) int {
 		if h, ok := machine.HandleOf(cmd.Process.Pid); ok {
 			writePgid(tmp, h.Pid, h.StartUs)
 		}
+	}
+	if placed && setpgid {
+		go watchdog(cmd.Process.Pid)
 	}
 	go func() {
 		for s := range sigs {
