@@ -472,8 +472,9 @@ func (f *Platform) SetMemory(m platform.Mem) {
 	f.mem = m
 }
 
-// CallCPU sums the CPU time of each call's live marked processes.
-func (f *Platform) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error) {
+// CallCPU sums the CPU time of each call's live marked processes, and of
+// every live marked process.
+func (f *Platform) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, time.Duration, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := time.Now()
@@ -481,14 +482,17 @@ func (f *Platform) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, 
 	for _, c := range calls {
 		out[c] = 0
 	}
+	var marked time.Duration
 	for _, p := range f.live() {
 		if t, ok := p.mark(f); ok {
+			use := p.cpu.read(now)
+			marked += use
 			if ct, ok := t.(platform.CallTag); ok && slices.Contains(calls, ct.Call) {
-				out[ct.Call] += p.cpu.read(now)
+				out[ct.Call] += use
 			}
 		}
 	}
-	return out, nil
+	return out, marked, nil
 }
 
 func (f *Platform) Layout() core.Layout  { return core.Layout{Root: f.root, SocketLimit: 100} }

@@ -29,7 +29,7 @@ func BenchmarkSample(b *testing.B) {
 		}
 		b.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
 	}
-	got, err := p.CallCPU([]core.CallID{call})
+	got, _, err := p.CallCPU([]core.CallID{call})
 	if err != nil || got[call] == 0 {
 		b.Fatalf("CallCPU = %v %v", got, err)
 	}
@@ -42,7 +42,7 @@ func BenchmarkSample(b *testing.B) {
 	})
 	b.Run("CallCPU", func(b *testing.B) {
 		for range b.N {
-			if _, err := p.CallCPU([]core.CallID{call}); err != nil {
+			if _, _, err := p.CallCPU([]core.CallID{call}); err != nil {
 				b.Fatal(err)
 			}
 		}

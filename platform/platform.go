@@ -68,8 +68,11 @@ type Platform interface {
 	// the OS's ticks: an interval's idle share is read from two readings.
 	CPU() (CPUTimes, error)
 	// CallCPU is, for each call, the CPU time its marked processes used,
-	// with what the children they reaped used, from one scan (§4.4).
-	CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error)
+	// with what the children they reaped used, and the same summed over
+	// every process that carries any mark, a call's or a lease's, from one
+	// scan (§4.4). The machine's busy time beyond that sum is work lease
+	// did not start, which a quiet hold reports (I18).
+	CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, time.Duration, error)
 	// Memory is the machine's memory now: what is available for new work
 	// without swapping, and its total (§4.4). Linux reads MemAvailable;
 	// macOS reads free and file-backed pages, the kernel's own count of

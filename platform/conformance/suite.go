@@ -761,12 +761,15 @@ func (s *suite) callCPU(t *testing.T) {
 	s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(core.CallTmpDir(root, other))}, "sleep")
 	waitFile(t, filepath.Join(dir, "a"))
 	waitFile(t, filepath.Join(dir, "b"))
-	got, err := p.CallCPU([]core.CallID{call, other})
+	got, marked, err := p.CallCPU([]core.CallID{call, other})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got[call] < 550*time.Millisecond || got[call] > 5*time.Second {
 		t.Errorf("CallCPU gives the call %v, want its 300 ms burn and its reaped child's 300 ms", got[call])
+	}
+	if marked < got[call]+got[other] {
+		t.Errorf("CallCPU gives every marked process %v, less than its two calls' %v and %v", marked, got[call], got[other])
 	}
 	if d, ok := got[other]; !ok || d > 200*time.Millisecond {
 		t.Errorf("CallCPU gives the other call %v %v, want an idle process's", d, ok)
@@ -790,7 +793,7 @@ func (s *suite) movedTmp(t *testing.T) {
 	if m, _, ok := p.MemberOf(child); !ok || m != (core.Mark(core.CallMark{ID: call})) {
 		t.Errorf("MemberOf(%d) = %v %v, want the call", child, m, ok)
 	}
-	got, err := p.CallCPU([]core.CallID{call})
+	got, _, err := p.CallCPU([]core.CallID{call})
 	if err != nil {
 		t.Fatal(err)
 	}

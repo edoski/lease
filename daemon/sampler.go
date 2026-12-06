@@ -45,6 +45,11 @@ type sampler struct {
 	trees map[core.CallID]time.Duration // the last reading of each tree
 	uses  map[core.CallID][]core.Milli  // each interval's use, by call
 	works map[core.CallID]string        // each tracked run's work key, kept past its call's end for learn
+	// marked is every marked process's CPU time at the last reading;
+	// markedOK: that reading took it, so the next interval can use it.
+	marked   time.Duration
+	markedOK bool
+	outside  map[core.CallID][]core.Milli // each interval of a quiet call's hold: the machine's busy beyond every marked process
 }
 
 // sampling starts the sampler when a call opens, stops it when none is
@@ -61,10 +66,15 @@ func (d *Daemon) sampling() {
 		delete(s.uses, id)
 		delete(s.works, id)
 	}
+	for id := range s.outside {
+		if st.Calls[id] == nil {
+			delete(s.outside, id)
+		}
+	}
 	switch open := len(st.Calls) > 0; {
 	case open && !s.on:
 		s.on, s.gen = true, s.gen+1
-		s.at, s.cpu, s.trees = time.Time{}, platform.CPUTimes{}, map[core.CallID]time.Duration{}
+		s.at, s.cpu, s.trees, s.markedOK = time.Time{}, platform.CPUTimes{}, map[core.CallID]time.Duration{}, false
 		d.tick(s.gen)
 	case !open && s.on:
 		s.on, s.last = false, view.CPU{}
@@ -83,7 +93,11 @@ func (d *Daemon) tick(gen uint64) {
 	st := d.exe.State()
 	trees := map[core.CallID][]core.CallID{} // each running run's tree
 	members := map[core.CallID]bool{}
+	var held []core.CallID // holding quiet: what lease did not start is read for it
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
+		if _, ok := st.Calls[id].Admission.(core.QuietHeld); ok {
+			held = append(held, id)
+		}
 		if st.Calls[id].Work == "" || !core.Running(st, st.Calls[id]) {
 			continue
 		}
@@ -104,8 +118,10 @@ func (d *Daemon) tick(gen uint64) {
 		mem, merr := d.p.Memory()
 		cpu, err := d.p.CPU()
 		var used map[core.CallID]time.Duration
-		if err == nil && len(all) > 0 {
-			used, err = d.p.CallCPU(all)
+		var marked time.Duration
+		read := err == nil && (len(all) > 0 || len(held) > 0)
+		if read {
+			used, marked, err = d.p.CallCPU(all)
 		}
 		d.post(func() {
 			if !s.on || gen != s.gen {
@@ -115,9 +131,9 @@ func (d *Daemon) tick(gen uint64) {
 			s.last = view.CPU{} // a tick that reads no interval leaves no reading
 			if err != nil {
 				d.logf("sample: %v", err)
-				s.at = time.Time{} // the next reading only sets a base: no interval spans the gap
+				s.at, s.markedOK = time.Time{}, false // the next reading only sets a base: no interval spans the gap
 			} else {
-				d.sampled(now, cpu, trees, used)
+				d.sampled(now, cpu, trees, used, held, marked, read)
 			}
 			s.timer = time.AfterFunc(sampleEvery, func() { d.post(func() { d.tick(gen) }) })
 		})
@@ -149,10 +165,12 @@ func (d *Daemon) memory(m platform.Mem, err error) {
 // an interval whose counters read backwards (a wrap) is dropped. This is
 // where a reading would enter the core if admission ever read the machine;
 // today it is only recorded.
-func (d *Daemon) sampled(now time.Time, cpu platform.CPUTimes, trees map[core.CallID][]core.CallID, used map[core.CallID]time.Duration) {
+func (d *Daemon) sampled(now time.Time, cpu platform.CPUTimes, trees map[core.CallID][]core.CallID, used map[core.CallID]time.Duration, held []core.CallID, marked time.Duration, read bool) {
 	s := &d.samp
 	prev, prevAt, prevTrees := s.cpu, s.at, s.trees
+	prevMarked, prevMarkedOK := s.marked, s.markedOK
 	s.cpu, s.at, s.trees = cpu, now, map[core.CallID]time.Duration{}
+	s.marked, s.markedOK = marked, read
 	for id, members := range trees {
 		for _, c := range members {
 			s.trees[id] += used[c]
@@ -173,7 +191,47 @@ func (d *Daemon) sampled(now time.Time, cpu platform.CPUTimes, trees map[core.Ca
 		}
 	}
 	s.last = view.CPU{Cores: cpu.Cores, Busy: core.Milli(uint64(cpu.Cores) * 1000 * busy / (busy + idle))}
+	if read && prevMarkedOK && len(held) > 0 {
+		// A marked process that exits unreaped takes its time out of the
+		// sum: that interval reads no lease work, so it can read high.
+		lease := core.Milli(max(0, marked-prevMarked) * 1000 / dt)
+		out := max(0, s.last.Busy-lease)
+		if s.outside == nil {
+			s.outside = map[core.CallID][]core.Milli{}
+		}
+		for _, id := range held {
+			s.outside[id] = append(s.outside[id], out)
+		}
+	}
 }
+
+// outsideWarn is a quiet call's line at its end about the work lease did
+// not start that ran while it held the machine (I18): lease neither stops
+// nor slows it, so it can only mark the timing. It warns once that work
+// kept a whole core busy on average, a core the timing did not have; it
+// logs every hold's reading. A hold the daemon restarted during reads
+// from the restart on.
+func (d *Daemon) outsideWarn(id core.CallID) []string {
+	outs := d.samp.outside[id]
+	if len(outs) == 0 {
+		return nil
+	}
+	var sum int
+	for _, o := range outs {
+		sum += int(o)
+	}
+	mean := core.Milli(sum / len(outs))
+	sorted := slices.Sorted(slices.Values(outs))
+	p90 := sorted[(len(sorted)*9+9)/10-1]
+	d.logf("quiet %s: outside lease %d milli-cores on average, p90 %d, over %d seconds of its hold", id, mean, p90, len(outs))
+	if mean < 1000 {
+		return nil
+	}
+	return []string{fmt.Sprintf("quiet disturbed by work outside lease: %s of %d cores busy on average while it held the machine (p90 %s); lease does not stop what it did not start", cores(mean), d.samp.cpu.Cores, cores(p90))}
+}
+
+// cores is m in cores, to a tenth: "2.3".
+func cores(m core.Milli) string { return fmt.Sprintf("%.1f", float64(m)/1000) }
 
 // maxWorks is how many work keys work.json keeps: the most recently run.
 // A key is a program and its first argument, so a machine meets tens in

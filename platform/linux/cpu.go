@@ -56,26 +56,28 @@ func parseStat(b []byte) (platform.CPUTimes, error) {
 
 // CallCPU reads one scan's members of the calls, then each one's
 // /proc/<pid>/stat: utime, stime, and its reaped children's cutime and
-// cstime.
-func (p *Linux) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error) {
+// cstime; and every member's, whatever it is a member of.
+func (p *Linux) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, time.Duration, error) {
 	_, found, err := p.scan()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := make(map[core.CallID]time.Duration, len(calls))
 	for _, c := range calls {
 		out[c] = 0
 	}
+	var marked time.Duration
 	for _, m := range found {
-		ct, ok := m.Tag.(platform.CallTag)
-		if !ok || !slices.Contains(calls, ct.Call) {
+		t, ok := cpuOf(m.H)
+		if !ok {
 			continue
 		}
-		if t, ok := cpuOf(m.H); ok {
+		marked += t
+		if ct, ok := m.Tag.(platform.CallTag); ok && slices.Contains(calls, ct.Call) {
 			out[ct.Call] += t
 		}
 	}
-	return out, nil
+	return out, marked, nil
 }
 
 // cpuOf is h's CPU time with its reaped children's; false if h is gone.

@@ -1040,8 +1040,15 @@ func legQuiet(t *h) error {
 	if rsec < qEnd-2 || rsec > qEnd+5 {
 		return fmt.Errorf("the plain run started %ds after it opened, the quiet call ended %ds after it: want it to start as the quiet call ended", rsec-rOpen.Unix(), qEnd-rOpen.Unix())
 	}
-	if strings.Contains(qout.String(), "WARN=quiet disturbed by") {
+	if strings.Contains(qout.String(), " call that ran beside it") || strings.Contains(qout.String(), " calls that ran beside it") {
 		return fmt.Errorf("a plain run ran beside the quiet call: %s", qout.String())
+	}
+	// work outside this test install reads as outside lease: on a busy
+	// machine the quiet call's end says so
+	for _, l := range strings.Split(qout.String(), "\n") {
+		if strings.HasPrefix(l, "WARN=quiet disturbed by work outside lease") {
+			fmt.Printf("  %s\n", l)
+		}
 	}
 	for _, f := range []string{"get.out", "nested.out"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
