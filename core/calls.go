@@ -194,8 +194,8 @@ func (r *red) outsideWork(head *Call) bool {
 	return len(calls)+len(leases) > 0
 }
 
-// leaseInTree: l is owned or held by a call in root's tree.
-func leaseInTree(s *State, l *Lease, root CallID) bool {
+// LeaseInTree: l is owned or held by a call in root's tree.
+func LeaseInTree(s *State, l *Lease, root CallID) bool {
 	if l.Owner.scheme == "call" {
 		if c := s.Calls[CallID(l.Owner.opaque)]; c != nil && InTree(s, c, root) {
 			return true

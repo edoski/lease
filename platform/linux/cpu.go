@@ -78,6 +78,25 @@ func (p *Linux) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, err
 	return out, nil
 }
 
+// ProcCPU reads one scan's members of the calls and the leases, then each
+// one's CPU time, as CallCPU does.
+func (p *Linux) ProcCPU(calls []core.CallID, keys []core.Key) (map[core.ProcHandle]time.Duration, error) {
+	_, found, err := p.scan()
+	if err != nil {
+		return nil, err
+	}
+	out := map[core.ProcHandle]time.Duration{}
+	for _, m := range found {
+		if !platform.TagIn(m.Tag, calls, keys) {
+			continue
+		}
+		if t, ok := cpuOf(m.H); ok {
+			out[m.H] = t
+		}
+	}
+	return out, nil
+}
+
 // cpuOf is h's CPU time with its reaped children's; false if h is gone.
 func cpuOf(h core.ProcHandle) (time.Duration, bool) {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(h.Pid) + "/stat")

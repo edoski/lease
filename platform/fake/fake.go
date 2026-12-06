@@ -491,6 +491,21 @@ func (f *Platform) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, 
 	return out, nil
 }
 
+// ProcCPU is the CPU time of each live process that is a member of one of
+// calls or of a lease keyed in keys.
+func (f *Platform) ProcCPU(calls []core.CallID, keys []core.Key) (map[core.ProcHandle]time.Duration, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now()
+	out := map[core.ProcHandle]time.Duration{}
+	for _, p := range f.live() {
+		if t, ok := p.mark(f); ok && platform.TagIn(t, calls, keys) {
+			out[p.H] = p.cpu.read(now)
+		}
+	}
+	return out, nil
+}
+
 func (f *Platform) Layout() core.Layout  { return core.Layout{Root: f.root, SocketLimit: 100} }
 func (f *Platform) Load() core.LoadStamp { return core.LoadStamp{Load1Milli: 1000, Cores: cores} }
 

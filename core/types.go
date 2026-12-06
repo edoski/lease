@@ -582,7 +582,7 @@ type Call struct {
 	Ports     []uint16
 	Admission Admission
 	Stuck     *Cause  `json:",omitempty"` // an ended call whose stop failed; the next start retries it
-	Opened    Instant `json:",omitempty"` // its open: a light call waits on quiet at most LightWaitMax from here (I17)
+	Opened    Instant `json:",omitempty"` // its open: a light call opened before the head got there is not held back by its window (I17)
 	Work      string  `json:",omitempty"` // a run's command head, its program and first argument, as its CLI sent it; quiet's lines name a run by it
 }
 
@@ -610,12 +610,14 @@ func (m Reading) Resume() Bytes { return m.Floor + m.Floor/4 }
 // The bounds of quiet work (§4.4). Each bounds one operation, as
 // ready_within does, and is no lifecycle timer (§0).
 const (
-	// LightWaitMax is the longest a light call waits on quiet work outside
-	// a drain (I17).
+	// LightWaitMax is the queue's head's window: the longest it holds back
+	// a light call that opens while nothing holds quiet (I17). A hold
+	// holds light work back for its whole length (I18).
 	LightWaitMax Seconds = 30
 	// QuietHoldMax is the longest a quiet call holds the machine (I18): a
 	// timing run measured at 4 minutes, against long plain work sent to
-	// --quiet that held it 54 minutes and over an hour on 3 Dec.
+	// --quiet that held it 54 minutes and over an hour on 3 Dec. It is
+	// also the longest a plain run waits behind a hold.
 	QuietHoldMax Seconds = 30 * 60
 	// QuietDrainAfter is how long the queue's head waits before the machine
 	// drains for it (I20): a quiet call waits for the machine at most as
@@ -634,9 +636,9 @@ const (
 //go-sumtype:decl Admission
 
 // Admission is a call's class and where it stands in admission (§4.4).
-// Light work never waits on the machine, and on quiet work at most
-// LightWaitMax outside a drain; quiet work runs alone, for at most
-// QuietHoldMax.
+// Light work never waits on the machine; it waits on quiet work for one
+// hold, a drain and its hold, or the queue's head's window. Quiet work
+// runs alone, for at most QuietHoldMax.
 type Admission interface{ admission() }
 
 // Light: no --quiet, or a call inside a running call's tree, whose
@@ -652,10 +654,10 @@ type Light struct {
 // ahead of every waiting quiet that is not (I19). Head is when the call
 // last reached the queue's head with nothing holding quiet, 0 until then:
 // it starts the head's window (LightWaitMax), its drain (QuietDrainAfter
-// later) and the drain's end (QuietDrainMax after that). Disturbed counts the light calls
-// let in beside the hold once they had waited LightWaitMax. Drained: the
-// hold began in a drain, so it holds light work from outside its tree back
-// for its whole length (I20).
+// later) and the drain's end (QuietDrainMax after that). Disturbed is
+// only decoded: a release before I18's whole-hold wait counted the light
+// calls it let in beside a hold there, and the journal refuses a field it
+// does not know. Drained: the hold began in a drain (I20).
 type QuietWaiting struct {
 	Urgent string  `json:",omitempty"`
 	Head   Instant `json:",omitempty"`

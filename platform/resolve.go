@@ -5,6 +5,7 @@ package platform
 
 import (
 	"path/filepath"
+	"slices"
 
 	"github.com/edoski/lease/core"
 )
@@ -38,6 +39,17 @@ type CallTag struct{ Call core.CallID }
 
 func (StepTag) tag() {}
 func (CallTag) tag() {}
+
+// TagIn: t is a member of one of calls or of a lease keyed in keys.
+func TagIn(t Tag, calls []core.CallID, keys []core.Key) bool {
+	switch t := t.(type) {
+	case CallTag:
+		return slices.Contains(calls, t.Call)
+	case StepTag:
+		return slices.Contains(keys, t.Key)
+	}
+	return false
+}
 
 // InLease: t is a member of the lease keyed k, of its step when step is
 // set.

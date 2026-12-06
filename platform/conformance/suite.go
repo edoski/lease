@@ -771,6 +771,20 @@ func (s *suite) callCPU(t *testing.T) {
 	if d, ok := got[other]; !ok || d > 200*time.Millisecond {
 		t.Errorf("CallCPU gives the other call %v %v, want an idle process's", d, ok)
 	}
+	procs, err := p.ProcCPU([]core.CallID{call}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sum time.Duration
+	for _, d := range procs {
+		sum += d
+	}
+	if sum < 550*time.Millisecond || sum > 5*time.Second {
+		t.Errorf("ProcCPU gives the call's processes %v, want them to add up to its 300 ms burn and its reaped child's 300 ms", procs)
+	}
+	if others, err := p.ProcCPU(nil, nil); err != nil || len(others) != 0 {
+		t.Errorf("ProcCPU of no call and no lease gives %v %v, want none", others, err)
+	}
 }
 
 // movedTmp: what a call's command starts is the call's though it moves

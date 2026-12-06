@@ -370,7 +370,7 @@ func (d *Daemon) end(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 	call, open := d.exe.State().Calls[id]
 	p := &pending{conn: c, req: r}
 	if open {
-		p.warn = core.EndWarn(call)
+		p.warn = append(core.EndWarn(call), d.besideWarn(id)...)
 	}
 	d.ends[id] = append(d.ends[id], p)
 	if open {

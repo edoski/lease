@@ -61,17 +61,22 @@ type snap struct {
 	shed    map[core.LeaseID]uint64
 	calls   map[core.CallID]bool
 	held    map[core.CallID]core.QuietHeld // each held quiet
+	heads   map[core.CallID]core.Instant   // each waiting quiet's Head
 	waits   map[core.CallID]core.ReqID     // each call's open still waiting
 	parked  []core.CallID                  // execs waiting on memory to use their lease
 }
 
 func (o *oracle) snapshot() snap {
 	sn := snap{kinds: map[core.LeaseID]string{}, holders: map[core.LeaseID][]core.Holder{}, shed: map[core.LeaseID]uint64{}, calls: map[core.CallID]bool{},
-		held: map[core.CallID]core.QuietHeld{}, waits: maps.Clone(o.s.st.CallWaits), parked: slices.Clone(o.s.st.Parked)}
+		held: map[core.CallID]core.QuietHeld{}, heads: map[core.CallID]core.Instant{}, waits: maps.Clone(o.s.st.CallWaits), parked: slices.Clone(o.s.st.Parked)}
 	for id, c := range o.s.st.Calls {
 		sn.calls[id] = true
-		if h, ok := c.Admission.(core.QuietHeld); ok {
-			sn.held[id] = h
+		switch a := c.Admission.(type) {
+		case core.QuietHeld:
+			sn.held[id] = a
+		case core.QuietWaiting:
+			sn.heads[id] = a.Head
+		case core.Light:
 		}
 	}
 	for _, l := range sortedLeases(o.s.st) {
@@ -600,11 +605,12 @@ func (o *oracle) quiet() {
 
 // admission checks I17 to I20 after every step (§4.4).
 //
-// I17: outside a drain, a light run waits only behind a held quiet or the
-// queue's head in its window, and never past LightWaitMax from its open.
-// I18: a quiet is held only once no run from outside its tree runs and no
-// lease starts, and for at most QuietHoldMax; a run let in beside a hold
-// is counted on it; the queue's head waits only while outside work runs.
+// I17: outside a drain and a hold, a light run waits only on the queue's
+// head, in the window it opened in.
+// I18: a quiet is held only once no run from outside its tree runs, no
+// lease starts and no light run a hold kept back waits, and for at most
+// QuietHoldMax; no light run from outside a running tree is let in beside
+// it; the queue's head waits only while outside work runs.
 // I19: quiet is held urgent first, then in the order calls opened, and a
 // hold ends only with its call or at QuietHoldMax.
 // I20: the queue's head, its clocks started once nothing held quiet,
@@ -633,10 +639,6 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 		headSince = w.Head
 	}
 	drain := head != nil && headSince != 0 && now >= headSince.Add(core.QuietDrainAfter) && now < headSince.Add(core.QuietDrainAfter+core.QuietDrainMax)
-	drained := false
-	if held != nil {
-		drained = held.Admission.(core.QuietHeld).Drained
-	}
 
 	// I17
 	for _, id := range slices.Sorted(maps.Keys(st.CallWaits)) {
@@ -654,16 +656,11 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 			s.violate("I20", "light %s still waits on quiet %v after its open, past a drain and its hold, not counting its wait on memory", id, time.Duration(waited)*time.Microsecond)
 			return
 		}
-		if drain || drained {
-			continue // I20 bounds it, above
+		if drain || held != nil {
+			continue // the bound above holds it: a hold lasts at most QuietHoldMax (I18), a drain and its hold QuietDrainMax + QuietHoldMax (I20)
 		}
-		if now >= c.Opened.Add(core.LightWaitMax) {
-			s.violate("I17", "light %s still waits on quiet %v after its open", id, time.Duration(now-c.Opened)*time.Microsecond)
-			return
-		}
-		window := head != nil && now < headSince.Add(core.LightWaitMax)
-		if held == nil && !window {
-			s.violate("I17", "light %s waits with no quiet held and no head in its window", id)
+		if head == nil || c.Opened < headSince || now >= headSince.Add(core.LightWaitMax) {
+			s.violate("I17", "light %s waits with no quiet held and no head in a window it opened in", id)
 			return
 		}
 	}
@@ -675,7 +672,24 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 			s.violate("I18", "quiet %s held past QuietHoldMax, since %d", held.ID, h.Since)
 			return
 		}
-		if was, ok := before.held[held.ID]; !ok {
+		if _, ok := before.held[held.ID]; !ok {
+			since := before.heads[held.ID]
+			if since == 0 {
+				since = now // it reached the head and was held in this step
+			}
+			for _, id := range slices.Sorted(maps.Keys(st.CallWaits)) {
+				if h.Drained {
+					break // a drain keeps them back, through the hold after it (I20)
+				}
+				c := st.Calls[id]
+				if c == nil || c.Exec != "" || o.inRunningTree(c) || c.Opened >= since {
+					continue
+				}
+				if _, light := c.Admission.(core.Light); light {
+					s.violate("I18", "quiet %s held while light %s, kept back before it reached the head, still waits", held.ID, id)
+					return
+				}
+			}
 			for _, c := range slices.Sorted(maps.Keys(st.Calls)) {
 				if o.runs(c) && o.outside(c, held.ID) {
 					s.violate("I18", "quiet %s held while %s runs outside its tree", held.ID, c)
@@ -688,19 +702,18 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 					return
 				}
 			}
-		} else {
-			let := o.let(in, effs, before)
-			if h.Disturbed-was.Disturbed != let {
-				s.violate("I18", "quiet %s let in %d runs from outside its tree and counts %d", held.ID, let, h.Disturbed-was.Disturbed)
-				return
-			}
-			s.Stats.Disturbed += let
 		}
+		if let := o.let(in, effs, before); let > 0 {
+			s.violate("I18", "%d light runs from outside any running tree let in beside quiet %s", let, held.ID)
+			return
+		}
+	} else if len(before.held) > 0 {
+		s.Stats.KeptBack += o.let(in, effs, before)
 	}
 	// I20
-	if drain || drained {
+	if drain {
 		if let := o.let(in, effs, before); let > 0 {
-			s.violate("I20", "%d light runs from outside any running tree let in during a drain or its hold (drain %v, drained hold %v)", let, drain, drained)
+			s.violate("I20", "%d light runs from outside any running tree let in during a drain", let)
 			return
 		}
 	}
@@ -721,7 +734,7 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 			s.Stats.Undrained++
 		}
 	}
-	if held != nil && drained {
+	if held != nil && held.Admission.(core.QuietHeld).Drained {
 		if _, was := before.held[held.ID]; !was {
 			s.Stats.DrainedHolds++
 		}

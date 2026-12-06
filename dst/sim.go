@@ -118,7 +118,7 @@ type Stats struct {
 	KillsFailed    int // stops and deletes whose kill failed, leaving the processes alive
 	EngineFailed   int // object stops and destroys the engine refused, leaving the objects
 	UrgentHolds    int // urgent quiet calls held
-	Disturbed      int // light runs let in beside a held quiet after LightWaitMax
+	KeptBack       int // light runs a hold kept back, let in as it ended
 	Lapses         int // quiet holds lapsed at QuietHoldMax
 	Drains         int // quiet heads the machine drained for
 	DrainedHolds   int // holds that began in a drain
@@ -139,7 +139,7 @@ func (a *Stats) Add(b Stats) {
 	a.KillsFailed += b.KillsFailed
 	a.EngineFailed += b.EngineFailed
 	a.UrgentHolds += b.UrgentHolds
-	a.Disturbed += b.Disturbed
+	a.KeptBack += b.KeptBack
 	a.Lapses += b.Lapses
 	a.Drains += b.Drains
 	a.DrainedHolds += b.DrainedHolds

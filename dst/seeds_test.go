@@ -72,8 +72,8 @@ func TestSeeds(t *testing.T) {
 		t.Fatalf("%v\nrerun: DST_SEED=%d go test ./dst -run TestSeeds", first, failed.Load())
 	}
 	t.Logf("%d seeds green from %d", n, from)
-	t.Logf("exercised: %d daemon crashes (%d inside the executor: mid-write, before an fsync or an effect), %d machine crashes, %d torn bytes dropped at replay, %d leases rebuilt from plan.json, %d calls rebuilt from marks, %d fsyncs, %d failed kills, %d object stops the engine refused, %d urgent quiet holds, %d light runs let in beside a hold, %d holds lapsed, %d drains, %d drained holds, %d heads refused undrained, %d steps below the memory floor, %d of them with a call waiting on it, %d quiet runs with no owner refused",
-		stats.Crashes, stats.CrashPoints, stats.MachineCrashes, stats.TornBytes, stats.Rebuilt, stats.CallsFromMarks, stats.Fsyncs, stats.KillsFailed, stats.EngineFailed, stats.UrgentHolds, stats.Disturbed, stats.Lapses, stats.Drains, stats.DrainedHolds, stats.Undrained, stats.LowSteps, stats.MemoryWaits, stats.NoOwnerQuiet)
+	t.Logf("exercised: %d daemon crashes (%d inside the executor: mid-write, before an fsync or an effect), %d machine crashes, %d torn bytes dropped at replay, %d leases rebuilt from plan.json, %d calls rebuilt from marks, %d fsyncs, %d failed kills, %d object stops the engine refused, %d urgent quiet holds, %d light runs a hold kept back let in as it ended, %d holds lapsed, %d drains, %d drained holds, %d heads refused undrained, %d steps below the memory floor, %d of them with a call waiting on it, %d quiet runs with no owner refused",
+		stats.Crashes, stats.CrashPoints, stats.MachineCrashes, stats.TornBytes, stats.Rebuilt, stats.CallsFromMarks, stats.Fsyncs, stats.KillsFailed, stats.EngineFailed, stats.UrgentHolds, stats.KeptBack, stats.Lapses, stats.Drains, stats.DrainedHolds, stats.Undrained, stats.LowSteps, stats.MemoryWaits, stats.NoOwnerQuiet)
 	if n < 1000 {
 		return
 	}
@@ -89,7 +89,7 @@ func TestSeeds(t *testing.T) {
 		"machine crashes": stats.MachineCrashes, "torn bytes": stats.TornBytes,
 		"leases rebuilt from plan.json": stats.Rebuilt, "fsyncs": stats.Fsyncs, "failed kills": stats.KillsFailed,
 		"object stops the engine refused": stats.EngineFailed,
-		"urgent quiet holds":              stats.UrgentHolds, "light runs let in beside a hold": stats.Disturbed, "holds lapsed": stats.Lapses,
+		"urgent quiet holds":              stats.UrgentHolds, "light runs a hold kept back let in as it ended": stats.KeptBack, "holds lapsed": stats.Lapses,
 		"drains": stats.Drains, "drained holds": stats.DrainedHolds, "heads refused undrained": stats.Undrained,
 		"steps below the memory floor": stats.LowSteps, "calls waiting on memory": stats.MemoryWaits,
 		"quiet runs with no owner refused": stats.NoOwnerQuiet,
