@@ -654,10 +654,10 @@ type Light struct {
 // ahead of every waiting quiet that is not (I19). Head is when the call
 // last reached the queue's head with nothing holding quiet, 0 until then:
 // it starts the head's window (LightWaitMax), its drain (QuietDrainAfter
-// later) and the drain's end (QuietDrainMax after that). Disturbed counts the light calls
-// a release before I18's whole-hold wait let in beside the hold once they
-// had waited LightWaitMax; it stays so such a journaled hold still reads.
-// Drained: the hold began in a drain (I20).
+// later) and the drain's end (QuietDrainMax after that). Disturbed is
+// only decoded: a release before I18's whole-hold wait counted the light
+// calls it let in beside a hold there, and the journal refuses a field it
+// does not know. Drained: the hold began in a drain (I20).
 type QuietWaiting struct {
 	Urgent string  `json:",omitempty"`
 	Head   Instant `json:",omitempty"`

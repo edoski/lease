@@ -45,11 +45,11 @@ type sampler struct {
 	trees map[core.CallID]time.Duration // the last reading of each tree
 	uses  map[core.CallID][]core.Milli  // each interval's use, by call
 	works map[core.CallID]string        // each tracked run's work key, kept past its call's end for learn
-	// marked is every marked process's CPU time at the last reading;
-	// markedOK: that reading took it, so the next interval can use it.
-	marked   time.Duration
-	markedOK bool
-	outside  map[core.CallID][]core.Milli // each interval of a quiet call's hold: the machine's busy beyond every marked process
+	// own is the CPU time of each process of the held quiet call's tree
+	// and leases at the last reading, by handle; ownOf is that call.
+	own    map[core.ProcHandle]time.Duration
+	ownOf  core.CallID
+	beside map[core.CallID][]core.Milli // each interval of a quiet call's hold after its first: the machine's busy beyond its own tree and leases
 }
 
 // sampling starts the sampler when a call opens, stops it when none is
@@ -66,15 +66,15 @@ func (d *Daemon) sampling() {
 		delete(s.uses, id)
 		delete(s.works, id)
 	}
-	for id := range s.outside {
+	for id := range s.beside {
 		if st.Calls[id] == nil {
-			delete(s.outside, id)
+			delete(s.beside, id)
 		}
 	}
 	switch open := len(st.Calls) > 0; {
 	case open && !s.on:
 		s.on, s.gen = true, s.gen+1
-		s.at, s.cpu, s.trees, s.markedOK = time.Time{}, platform.CPUTimes{}, map[core.CallID]time.Duration{}, false
+		s.at, s.cpu, s.trees, s.own = time.Time{}, platform.CPUTimes{}, map[core.CallID]time.Duration{}, nil
 		d.tick(s.gen)
 	case !open && s.on:
 		s.on, s.last = false, view.CPU{}
@@ -93,10 +93,10 @@ func (d *Daemon) tick(gen uint64) {
 	st := d.exe.State()
 	trees := map[core.CallID][]core.CallID{} // each running run's tree
 	members := map[core.CallID]bool{}
-	var held []core.CallID // holding quiet: what lease did not start is read for it
+	var held core.CallID // holding quiet: its own tree and leases are read by process
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
 		if _, ok := st.Calls[id].Admission.(core.QuietHeld); ok {
-			held = append(held, id)
+			held = id
 		}
 		if st.Calls[id].Work == "" || !core.Running(st, st.Calls[id]) {
 			continue
@@ -113,15 +113,31 @@ func (d *Daemon) tick(gen uint64) {
 		}
 	}
 	all := slices.Sorted(maps.Keys(members))
+	var ownCalls []core.CallID
+	var ownKeys []core.Key
+	if held != "" {
+		for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
+			if core.InTree(st, st.Calls[id], held) {
+				ownCalls = append(ownCalls, id)
+			}
+		}
+		for _, id := range slices.Sorted(maps.Keys(st.Leases)) {
+			if l := st.Leases[id]; core.LeaseInTree(st, l, held) {
+				ownKeys = append(ownKeys, l.Key)
+			}
+		}
+	}
 	go func() {
 		now := d.clock()
 		mem, merr := d.p.Memory()
 		cpu, err := d.p.CPU()
 		var used map[core.CallID]time.Duration
-		var marked time.Duration
-		read := err == nil && (len(all) > 0 || len(held) > 0)
-		if read {
-			used, marked, err = d.p.CallCPU(all)
+		if err == nil && len(all) > 0 {
+			used, err = d.p.CallCPU(all)
+		}
+		var own map[core.ProcHandle]time.Duration
+		if err == nil && held != "" {
+			own, err = d.p.ProcCPU(ownCalls, ownKeys)
 		}
 		d.post(func() {
 			if !s.on || gen != s.gen {
@@ -131,9 +147,9 @@ func (d *Daemon) tick(gen uint64) {
 			s.last = view.CPU{} // a tick that reads no interval leaves no reading
 			if err != nil {
 				d.logf("sample: %v", err)
-				s.at, s.markedOK = time.Time{}, false // the next reading only sets a base: no interval spans the gap
+				s.at, s.own = time.Time{}, nil // the next reading only sets a base: no interval spans the gap
 			} else {
-				d.sampled(now, cpu, trees, used, held, marked, read)
+				d.sampled(now, cpu, trees, used, held, own)
 			}
 			s.timer = time.AfterFunc(sampleEvery, func() { d.post(func() { d.tick(gen) }) })
 		})
@@ -165,12 +181,12 @@ func (d *Daemon) memory(m platform.Mem, err error) {
 // an interval whose counters read backwards (a wrap) is dropped. This is
 // where a reading would enter the core if admission ever read the machine;
 // today it is only recorded.
-func (d *Daemon) sampled(now time.Time, cpu platform.CPUTimes, trees map[core.CallID][]core.CallID, used map[core.CallID]time.Duration, held []core.CallID, marked time.Duration, read bool) {
+func (d *Daemon) sampled(now time.Time, cpu platform.CPUTimes, trees map[core.CallID][]core.CallID, used map[core.CallID]time.Duration, held core.CallID, own map[core.ProcHandle]time.Duration) {
 	s := &d.samp
 	prev, prevAt, prevTrees := s.cpu, s.at, s.trees
-	prevMarked, prevMarkedOK := s.marked, s.markedOK
+	prevOwn, prevOwnOf := s.own, s.ownOf
 	s.cpu, s.at, s.trees = cpu, now, map[core.CallID]time.Duration{}
-	s.marked, s.markedOK = marked, read
+	s.own, s.ownOf = own, held
 	for id, members := range trees {
 		for _, c := range members {
 			s.trees[id] += used[c]
@@ -191,43 +207,50 @@ func (d *Daemon) sampled(now time.Time, cpu platform.CPUTimes, trees map[core.Ca
 		}
 	}
 	s.last = view.CPU{Cores: cpu.Cores, Busy: core.Milli(uint64(cpu.Cores) * 1000 * busy / (busy + idle))}
-	if read && prevMarkedOK && len(held) > 0 {
-		// A marked process that exits unreaped takes its time out of the
-		// sum: that interval reads no lease work, so it can read high.
-		lease := core.Milli(max(0, marked-prevMarked) * 1000 / dt)
-		out := max(0, s.last.Busy-lease)
-		if s.outside == nil {
-			s.outside = map[core.CallID][]core.Milli{}
-		}
-		for _, id := range held {
-			s.outside[id] = append(s.outside[id], out)
+	if held == "" || held != prevOwnOf || prevOwn == nil {
+		return // a hold's first reading only sets its base: the interval before it held nothing
+	}
+	// Each process's own interval: one that exits takes only its last
+	// part away, and one that starts brings all of its time, which is all
+	// inside the interval.
+	var mine time.Duration
+	for h, t := range own {
+		if before, ok := prevOwn[h]; ok {
+			mine += max(0, t-before)
+		} else {
+			mine += t
 		}
 	}
+	if s.beside == nil {
+		s.beside = map[core.CallID][]core.Milli{}
+	}
+	s.beside[held] = append(s.beside[held], max(0, s.last.Busy-core.Milli(mine*1000/dt)))
 }
 
-// outsideWarn is a quiet call's line at its end about the work lease did
-// not start that ran while it held the machine (I18): lease neither stops
-// nor slows it, so it can only mark the timing. It warns once that work
-// kept a whole core busy on average, a core the timing did not have; it
-// logs every hold's reading. A hold the daemon restarted during reads
-// from the restart on.
-func (d *Daemon) outsideWarn(id core.CallID) []string {
-	outs := d.samp.outside[id]
-	if len(outs) == 0 {
+// besideWarn is a quiet call's line at its end about the other work that
+// ran while it held the machine (I18): work lease did not start, which it
+// never stops or slows, and lease work a hold does not keep out, such as
+// an exec or a leased server. It can only mark the timing. It warns once
+// that work kept a whole core busy on average, a core the timing did not
+// have, and logs every hold's reading. A hold the daemon restarted during
+// reads from the restart on.
+func (d *Daemon) besideWarn(id core.CallID) []string {
+	beside := d.samp.beside[id]
+	if len(beside) == 0 {
 		return nil
 	}
 	var sum int
-	for _, o := range outs {
-		sum += int(o)
+	for _, b := range beside {
+		sum += int(b)
 	}
-	mean := core.Milli(sum / len(outs))
-	sorted := slices.Sorted(slices.Values(outs))
+	mean := core.Milli(sum / len(beside))
+	sorted := slices.Sorted(slices.Values(beside))
 	p90 := sorted[(len(sorted)*9+9)/10-1]
-	d.logf("quiet %s: outside lease %d milli-cores on average, p90 %d, over %d seconds of its hold", id, mean, p90, len(outs))
+	d.logf("quiet %s: other work used %d milli-cores on average, p90 %d, over %d seconds of its hold", id, mean, p90, len(beside))
 	if mean < 1000 {
 		return nil
 	}
-	return []string{fmt.Sprintf("quiet disturbed by work outside lease: %s of %d cores busy on average while it held the machine (p90 %s); lease does not stop what it did not start", cores(mean), d.samp.cpu.Cores, cores(p90))}
+	return []string{fmt.Sprintf("quiet disturbed by other work: %s of %d cores busy on average outside its run and its leases while it held the machine (p90 %s); lease stops none of it", cores(mean), d.samp.cpu.Cores, cores(p90))}
 }
 
 // cores is m in cores, to a tenth: "2.3".

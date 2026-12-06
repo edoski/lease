@@ -130,7 +130,7 @@ func (r *red) admit() {
 			}
 			break
 		}
-		if r.keptBack(w) { // guard:I18
+		if !r.drain() && r.keptBack(w) { // guard:I18
 			break // they run first, below; the head then waits for them as it does for any running work
 		}
 		if s.Low { // guard:I21
@@ -224,7 +224,10 @@ func (r *red) lightAdmitted(c *Call, held *Call, window, drain bool) bool {
 // keptBack: a light call from outside every running tree waits that opened
 // before the queue's head got there, at w.Head, so a hold kept it back.
 // It runs before the head is held: a queue of quiet calls keeps a plain
-// run back for one hold, never for each of them.
+// run back for one hold, never for each of them. Once the machine drains
+// for the head, which a memory floor that outlasts QuietDrainAfter can
+// bring about with nothing running, the drain keeps it back instead, and
+// the head is held drained (I20).
 func (r *red) keptBack(w QuietWaiting) bool {
 	for id := range r.s.CallWaits {
 		c := r.s.Calls[id]
@@ -319,7 +322,7 @@ func Outside(s *State, head *Call) ([]*Call, []*Lease) {
 		return cmp.Or(cmp.Compare(unknown(a), unknown(b)), cmp.Compare(a.Opened, b.Opened))
 	})
 	for _, l := range sortedLeases(s) {
-		if IsStarting(l.State) && !leaseInTree(s, l, head.ID) {
+		if IsStarting(l.State) && !LeaseInTree(s, l, head.ID) {
 			leases = append(leases, l)
 		}
 	}
@@ -371,25 +374,12 @@ func Deadline(s *State) (Instant, bool) {
 }
 
 // EndWarn is what a call's CLI prints at its end about its quiet: a hold
-// that lapsed, and light work a release before I18's whole-hold wait let
-// in beside it, as its journaled hold counts.
+// that lapsed. The daemon adds the other work that ran beside the hold.
 func EndWarn(c *Call) []string {
-	var h QuietHeld
-	var warn []string
-	switch a := c.Admission.(type) {
-	case QuietHeld:
-		h = a
-	case Light:
-		if a.Lapsed != nil {
-			h = *a.Lapsed
-			warn = append(warn, fmt.Sprintf("quiet lapsed after %s: the run past it was not on a quiet machine", duration(QuietHoldMax)))
-		}
-	case QuietWaiting:
+	if a, ok := c.Admission.(Light); ok && a.Lapsed != nil {
+		return []string{fmt.Sprintf("quiet lapsed after %s: the run past it was not on a quiet machine", duration(QuietHoldMax))}
 	}
-	if h.Disturbed > 0 {
-		warn = append(warn, fmt.Sprintf("quiet disturbed by %d %s that ran beside it", h.Disturbed, plural(h.Disturbed, "call")))
-	}
-	return warn
+	return nil
 }
 
 // NoOwnerQuiet refuses --quiet to a run with no owner from outside every
@@ -559,11 +549,4 @@ func duration(d Seconds) string {
 		return fmt.Sprintf("%dm%ds", m, sec)
 	}
 	return fmt.Sprintf("%ds", sec)
-}
-
-func plural(n int, word string) string {
-	if n == 1 {
-		return word
-	}
-	return word + "s"
 }

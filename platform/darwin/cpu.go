@@ -71,29 +71,45 @@ func (d *Darwin) CPU() (platform.CPUTimes, error) {
 }
 
 // CallCPU reads one scan's members of the calls, then each one's
-// proc_pid_rusage: its own CPU time and what its reaped children used;
-// and every member's, whatever it is a member of.
-func (d *Darwin) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, time.Duration, error) {
+// proc_pid_rusage: its own CPU time and what its reaped children used.
+func (d *Darwin) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error) {
 	_, found, err := d.scan()
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	out := make(map[core.CallID]time.Duration, len(calls))
 	for _, c := range calls {
 		out[c] = 0
 	}
-	var marked time.Duration
 	for _, m := range found {
-		t, ok := cpuOf(m.H)
-		if !ok {
+		ct, ok := m.Tag.(platform.CallTag)
+		if !ok || !slices.Contains(calls, ct.Call) {
 			continue
 		}
-		marked += t
-		if ct, ok := m.Tag.(platform.CallTag); ok && slices.Contains(calls, ct.Call) {
+		if t, ok := cpuOf(m.H); ok {
 			out[ct.Call] += t
 		}
 	}
-	return out, marked, nil
+	return out, nil
+}
+
+// ProcCPU reads one scan's members of the calls and the leases, then each
+// one's CPU time, as CallCPU does.
+func (d *Darwin) ProcCPU(calls []core.CallID, keys []core.Key) (map[core.ProcHandle]time.Duration, error) {
+	_, found, err := d.scan()
+	if err != nil {
+		return nil, err
+	}
+	out := map[core.ProcHandle]time.Duration{}
+	for _, m := range found {
+		if !platform.TagIn(m.Tag, calls, keys) {
+			continue
+		}
+		if t, ok := cpuOf(m.H); ok {
+			out[m.H] = t
+		}
+	}
+	return out, nil
 }
 
 // cpuOf is h's CPU time with its reaped children's; false if h is gone.

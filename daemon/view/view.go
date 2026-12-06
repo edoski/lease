@@ -158,7 +158,7 @@ func (d View) admission(st *core.State) string {
 }
 
 // quiet is where a quiet call stands: "held 4m[, urgent: <why>][,
-// drained][, disturbed by <n>]" or "waiting 5m0s[, urgent: <why>], <n>
+// drained]" or "waiting 5m0s[, urgent: <why>], <n>
 // ahead[, drains in 12m0s | , draining 3m, refused in 27m0s]"; "" for
 // light work.
 func (d View) quiet(st *core.State, c *core.Call) string {
@@ -173,9 +173,6 @@ func (d View) quiet(st *core.State, c *core.Call) string {
 		s := "held " + d.ago(a.Since) + urgent(a.Urgent)
 		if a.Drained {
 			s += ", drained"
-		}
-		if a.Disturbed > 0 {
-			s += fmt.Sprintf(", disturbed by %d", a.Disturbed)
 		}
 		return s
 	case core.QuietWaiting:

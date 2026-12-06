@@ -66,3 +66,34 @@ func TestPlainRunsAHoldKeptBackGoBeforeTheNextQuiet(t *testing.T) {
 		t.Fatal("a plain run started beside the next hold")
 	}
 }
+
+// A plain run a hold kept back, still waiting when the machine drains for
+// the next head because memory stayed below its floor that long, does not
+// keep that head from being held once memory frees: the head is held
+// drained and the run waits through that hold too (I20), rather than both
+// waiting on each other until the head is refused.
+func TestAKeptBackRunNeverBlocksADrainedHead(t *testing.T) {
+	const gib = Bytes(1 << 30)
+	a := newAdmission(t)
+	a.at(1000)
+	a.open("q@1", "", QuietWaiting{})
+	a.open("r@1", "", QuietWaiting{})
+	a.at(1100)
+	a.open("p@1", "", Light{})
+	a.deliver(Memory{Now: a.now, Reading: Reading{Avail: 2 * gib, Floor: 4 * gib}})
+	a.at(1200)
+	a.end("q@1") // r@1 reaches the head below the floor
+	a.at(1200 + QuietDrainAfter + 300)
+	a.deliver(Memory{Now: a.now, Reading: Reading{Avail: 8 * gib, Floor: 4 * gib}})
+	a.is(map[CallID]string{"r@1": "QuietHeld", "p@1": "Light"})
+	if h := a.s.Calls["r@1"].Admission.(QuietHeld); !h.Drained {
+		t.Fatal("the head held once memory freed is not marked drained")
+	}
+	if a.ans["p@1"] {
+		t.Fatal("a plain run started beside a drained hold")
+	}
+	a.end("r@1")
+	if !a.ans["p@1"] {
+		t.Fatal("the plain run still waits once the drained hold ended")
+	}
+}

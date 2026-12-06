@@ -472,9 +472,8 @@ func (f *Platform) SetMemory(m platform.Mem) {
 	f.mem = m
 }
 
-// CallCPU sums the CPU time of each call's live marked processes, and of
-// every live marked process.
-func (f *Platform) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, time.Duration, error) {
+// CallCPU sums the CPU time of each call's live marked processes.
+func (f *Platform) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := time.Now()
@@ -482,17 +481,29 @@ func (f *Platform) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, 
 	for _, c := range calls {
 		out[c] = 0
 	}
-	var marked time.Duration
 	for _, p := range f.live() {
 		if t, ok := p.mark(f); ok {
-			use := p.cpu.read(now)
-			marked += use
 			if ct, ok := t.(platform.CallTag); ok && slices.Contains(calls, ct.Call) {
-				out[ct.Call] += use
+				out[ct.Call] += p.cpu.read(now)
 			}
 		}
 	}
-	return out, marked, nil
+	return out, nil
+}
+
+// ProcCPU is the CPU time of each live process that is a member of one of
+// calls or of a lease keyed in keys.
+func (f *Platform) ProcCPU(calls []core.CallID, keys []core.Key) (map[core.ProcHandle]time.Duration, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now()
+	out := map[core.ProcHandle]time.Duration{}
+	for _, p := range f.live() {
+		if t, ok := p.mark(f); ok && platform.TagIn(t, calls, keys) {
+			out[p.H] = p.cpu.read(now)
+		}
+	}
+	return out, nil
 }
 
 func (f *Platform) Layout() core.Layout  { return core.Layout{Root: f.root, SocketLimit: 100} }

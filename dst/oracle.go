@@ -657,7 +657,7 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 			return
 		}
 		if drain || held != nil {
-			continue // I20 bounds it, above
+			continue // the bound above holds it: a hold lasts at most QuietHoldMax (I18), a drain and its hold QuietDrainMax + QuietHoldMax (I20)
 		}
 		if head == nil || c.Opened < headSince || now >= headSince.Add(core.LightWaitMax) {
 			s.violate("I17", "light %s waits with no quiet held and no head in a window it opened in", id)
@@ -672,12 +672,15 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 			s.violate("I18", "quiet %s held past QuietHoldMax, since %d", held.ID, h.Since)
 			return
 		}
-		if was, ok := before.held[held.ID]; !ok {
+		if _, ok := before.held[held.ID]; !ok {
 			since := before.heads[held.ID]
 			if since == 0 {
 				since = now // it reached the head and was held in this step
 			}
 			for _, id := range slices.Sorted(maps.Keys(st.CallWaits)) {
+				if h.Drained {
+					break // a drain keeps them back, through the hold after it (I20)
+				}
 				c := st.Calls[id]
 				if c == nil || c.Exec != "" || o.inRunningTree(c) || c.Opened >= since {
 					continue
@@ -699,9 +702,6 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 					return
 				}
 			}
-		} else if h.Disturbed != was.Disturbed {
-			s.violate("I18", "quiet %s counts %d runs beside it, was %d", held.ID, h.Disturbed, was.Disturbed)
-			return
 		}
 		if let := o.let(in, effs, before); let > 0 {
 			s.violate("I18", "%d light runs from outside any running tree let in beside quiet %s", let, held.ID)
