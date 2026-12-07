@@ -76,7 +76,7 @@ func placeRun(c *client, mode string, cmd []string, stay string, max float64) (c
 		wg.Go(func() { here = c.machine(entry, tools, nil) })
 		for i, p := range peers {
 			wg.Go(func() {
-				ms[i], outs[i] = peerMachine(c, p, probeIn{Tools: tools, Entry: entry, Repo: repo, Key: key, With: e.With}, 15*time.Second)
+				ms[i], outs[i] = peerMachine(c, p, probeIn{Tools: tools, Entry: entry, Repo: repo, Key: key, With: e.With}, 15*time.Second, true)
 			})
 		}
 		wg.Wait()
@@ -126,9 +126,10 @@ func (c *client) machine(entry string, tools []string, bin []string) place.Machi
 	return m
 }
 
-// peerMachine reads a peer through its `lease place-probe`, within limit. A
-// peer that did not answer is not asked again for downFor.
-func peerMachine(c *client, peer string, in probeIn, limit time.Duration) (place.Machine, probeOut) {
+// peerMachine reads a peer through its `lease place-probe`, within limit.
+// A peer that did not answer a decision's probe (remember) is not asked
+// again for downFor; ls's short read only reads that mark.
+func peerMachine(c *client, peer string, in probeIn, limit time.Duration, remember bool) (place.Machine, probeOut) {
 	m := place.Machine{Name: peer}
 	down := filepath.Join(string(c.root), "placed", "down-"+peer)
 	if fi, err := os.Stat(down); err == nil && time.Since(fi.ModTime()) < downFor {
@@ -144,12 +145,16 @@ func peerMachine(c *client, peer string, in probeIn, limit time.Duration) (place
 		if err != nil {
 			why = firstLine(err.Error())
 		}
-		os.MkdirAll(filepath.Dir(down), 0o700)
-		os.WriteFile(down, []byte(why), 0o600)
+		if remember {
+			os.MkdirAll(filepath.Dir(down), 0o700)
+			os.WriteFile(down, []byte(why), 0o600)
+		}
 		m.Err = "unreachable: " + why
 		return m, probeOut{}
 	}
-	os.Remove(down)
+	if remember {
+		os.Remove(down)
+	}
 	m.State, m.Tools, m.Runs = po.State, po.Tools, po.Runs
 	return m, po
 }

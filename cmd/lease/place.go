@@ -241,7 +241,7 @@ func lsPlace(c *client) {
 	var wg sync.WaitGroup
 	for i, p := range peers {
 		wg.Go(func() {
-			m, _ := peerMachine(c, p, probeIn{}, 3*time.Second)
+			m, _ := peerMachine(c, p, probeIn{}, 3*time.Second, false)
 			lines[i] = m.Summary()
 		})
 	}

@@ -46,17 +46,21 @@ func TestTheMachineOpSaysWhatAPlainRunWouldMeet(t *testing.T) {
 }
 
 // A run of a [place] entry, here or placed here, leaves its entry, the
-// machine that placed it and the load it opened at in its history line,
-// which is what placement predicts the next run's time from.
+// machine that placed it, the load it opened at and its command's exit code
+// in its history line, which is what placement predicts the next run's
+// time from.
 func TestAPlacedRunsLineNamesItsEntryOriginAndLoad(t *testing.T) {
 	r := newRig(t)
 	l := r.call(wire.Request{Work: "pnpm -C", Place: "studio-test", From: "edos-macbook"})
 	l.reply(5*time.Second, "plain")
 	l.run()
 	l.cmd.Exit(0)
-	l.end()
+	code := 1
+	l.cli.Exit(0)
+	l.send(wire.Request{ID: 3, Op: wire.OpEnd, Code: &code})
+	l.reply(5*time.Second, "end")
 	got := histLines(t, r.root, 1)[string(l.id)]
-	if got.Place != "studio-test" || got.From != "edos-macbook" || got.Load != 0.125 || got.Outcome != "ran" {
+	if got.Place != "studio-test" || got.From != "edos-macbook" || got.Load != 0.125 || got.Outcome != "ran" || got.Exit == nil || *got.Exit != 1 {
 		t.Fatalf("%+v", got)
 	}
 }
