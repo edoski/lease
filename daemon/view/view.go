@@ -156,10 +156,8 @@ func (d View) Machine(st *core.State, cpu CPU) place.State {
 	}
 	if len(st.Queue) > 0 {
 		m.Quiet = place.QuietWaiting
-		if c := st.Calls[st.Queue[0]]; c != nil {
-			if w, ok := c.Admission.(core.QuietWaiting); ok && w.Head != 0 && d.now() >= w.Head.Add(core.QuietDrainAfter) {
-				m.Quiet = place.QuietDraining
-			}
+		if _, draining := core.Drain(st, d.now()); draining {
+			m.Quiet = place.QuietDraining
 		}
 	}
 	return m

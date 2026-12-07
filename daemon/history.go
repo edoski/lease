@@ -38,7 +38,8 @@ type histLine struct {
 	Waited    float64            `json:"waited"`
 	On        map[string]float64 `json:"on,omitempty"` // what held it, each for how long: memory, quiet, lease
 	Ran       float64            `json:"ran"`
-	Leftovers int                `json:"leftovers"` // processes still carrying its mark, stopped at its end
+	Leftovers int                `json:"leftovers"`      // processes still carrying its mark, stopped at its end
+	Exit      *int               `json:"exit,omitempty"` // a run's command's exit code, as its CLI ended it
 }
 
 // histCall is what the daemon gathers about an open call for its line.
@@ -70,8 +71,10 @@ func (d *Daemon) histOpen(c *core.Call, r *wire.Request) {
 	}
 	now := d.clock()
 	l := histLine{Op: opOf(r), Call: c.ID, Owner: ownerText(c.Owner), Work: c.Work, Quiet: r.Quiet, Place: r.Place, From: r.From}
-	if ld := d.p.Load(); l.Op == "run" && ld.Cores > 0 {
-		l.Load = math.Round(float64(ld.Load1Milli)/float64(ld.Cores)) / 1000
+	if l.Op == "run" {
+		if ld := d.p.Load(); ld.Cores > 0 {
+			l.Load = math.Round(float64(ld.Load1Milli)/float64(ld.Cores)) / 1000
+		}
 	}
 	d.hist[c.ID] = &histCall{line: l, opened: now, since: now, waited: map[string]time.Duration{}}
 }

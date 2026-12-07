@@ -59,6 +59,7 @@ type Request struct {
 	Reattach bool     `json:"reattach,omitempty"` // run: the open was answered before a restart, so the call was let in
 	Place    string   `json:"place,omitempty"`    // run: the lease.toml [place] entry it runs, here or placed
 	From     string   `json:"from,omitempty"`     // run: the machine that placed it here
+	Code     *int     `json:"code,omitempty"`     // end of a run: its command's exit code, for its history line
 
 	// ls, why, logs, owns
 	All  bool   `json:"all,omitempty"`

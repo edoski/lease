@@ -46,6 +46,6 @@ func word(glob, w string) bool {
 	if ok, _ := path.Match(glob, w); ok {
 		return true
 	}
-	ok, _ := path.Match(glob, path.Base(w))
+	ok, _ := path.Match(glob, w[strings.LastIndexByte(w, '/')+1:]) // its base name; "" for "x/"
 	return ok
 }

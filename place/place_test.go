@@ -34,7 +34,7 @@ func TestDecide(t *testing.T) {
 		{"a Mac draining for quiet moves the suite", suite,
 			m("mac", macDraining, "node", "24.19.0"), m("ovh", ovhCalm, "node", "24.22.3"), "ovh", "here would wait: it drains"},
 		{"a Mac short of cores moves it to a freer OVH", suite,
-			m("mac", macBusy, "node", "24.19.0"), m("ovh", ovhCalm, "node", "24.22.3"), "ovh", "here has -6.1 free cores for its 6.7"},
+			m("mac", macBusy, "node", "24.19.0"), m("ovh", ovhCalm, "node", "24.22.3"), "ovh", "here has no free core (6.1 over) for its 6.7"},
 		{"a calm Mac keeps it", suite,
 			m("mac", macCalm, "node", "24.19.0"), m("ovh", ovhCalm, "node", "24.22.3"), "mac", "here has 9.9 free cores"},
 		{"a declared stay never moves", Job{Stay: "a timing run (--quiet)"},

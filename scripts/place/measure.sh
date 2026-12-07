@@ -1,9 +1,9 @@
 #!/bin/bash
 # Measures the cost of moving an amoreg-academy checkout from the Mac to OVH, three ways.
-# Usage: measure.sh <checkout>   (a throwaway clone; the script commits to and dirties it). docs/placement.md
+# Usage: measure.sh <checkout> [peer]   (a throwaway clone: the script commits to it and dirties it; peer defaults to amoreg-ovh). docs/placement.md
 set -euo pipefail
 CO=$1
-H=amoreg-ovh
+H=${2:-amoreg-ovh}
 R='~/.cache/lease-place-measure'
 t() { local s=$(perl -MTime::HiRes=time -e 'printf "%.3f", time'); "$@" >/dev/null 2>&1; local e=$(perl -MTime::HiRes=time -e 'printf "%.3f", time'); perl -e "printf '%.2f', $e-$s"; }
 ssh $H "rm -rf $R && mkdir -p $R"

@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -195,14 +194,13 @@ func run(args []string) int {
 		}
 	}
 	c := newClient()
-	var sp spec
-	var afterPlaced func()
+	var pr *placedRun // this run is a peer's, placed here (docs/placement.md)
 	entry := ""
 	switch {
 	case placedArg != "":
-		sp, afterPlaced = placed(placedArg)
-		entry = sp.Entry
-		defer unregister(register(c, placedRec{Role: "in", From: sp.From, Entry: sp.Entry, Cmd: strings.Join(cmd, " "), Owner: c.owner()}))
+		pr = placed(c, placedArg, cmd)
+		defer pr.close()
+		entry, cmd = pr.entry, pr.cmd
 	case admitted(c.root) == "": // a run inside a call's tree is that call's work, where it runs
 		stay := ""
 		switch {
@@ -211,16 +209,18 @@ func run(args []string) int {
 		case len(targets) > 0 || len(ports) > 0:
 			stay = "it uses leases or ports on this machine"
 		}
-		code, ran, e := placeRun(c, mode, cmd, stay)
+		code, ran, e := placeRun(c, mode, cmd, stay, max)
 		if ran {
 			return code
 		}
-		entry = e
+		if !quiet {
+			entry = e // what its history line is learned under
+		}
 	}
 	owner := c.owner()
 	start := time.Now()
 	var load0 *core.LoadStamp
-	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Work: workOf(cmd), Max: max, Admitted: admitted(c.root), Place: entry, From: sp.From}
+	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Work: workOf(cmd), Max: max, Admitted: admitted(c.root), Place: entry, From: pr.from()}
 	reattach := func() error {
 		open.Reattach = true // the open was answered: the call was let in
 		rep := c.do(open, nil, nil)
@@ -250,18 +250,10 @@ func run(args []string) int {
 		}
 	}
 	set("TMPDIR", rep.Tmp)
-	if placedArg != "" {
-		// the placed command's leases are its call's, deleted when it ends:
+	if t, ok := platformCall(c.root, rep.Tmp); ok && pr != nil {
+		// a placed command's leases are its call's, deleted when it ends:
 		// this machine cannot ask the placing machine's owners
-		if t, ok := platformCall(c.root, rep.Tmp); ok {
-			set("LEASE_OWNER", core.CallOwner(t).String())
-		}
-		if bin := c.cfg.Place.Path; len(bin) > 0 {
-			set("PATH", strings.Join(append(slices.Clone(bin), os.Getenv("PATH")), ":"))
-		}
-		if sp.Prepare != "" {
-			cmd = append([]string{"sh", "-c", sp.Prepare + ` && exec "$@"`, "sh"}, cmd...)
-		}
+		set("LEASE_OWNER", core.CallOwner(t).String())
 	}
 	ctx := context()
 	for _, t := range targets {
@@ -283,11 +275,9 @@ func run(args []string) int {
 		c.conn = nil
 	}
 	raiseOOM(c.cfg.OOMScore())
-	code := runChild(cmd, env, rep.Tmp, placedArg != "")
-	if afterPlaced != nil {
-		afterPlaced()
-	}
-	end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
+	code := runChild(cmd, env, rep.Tmp, pr.watch())
+	pr.keep()
+	end := c.do(&wire.Request{Op: wire.OpEnd, Code: &code}, nil, nil)
 	reportEnd(end)
 	fmt.Fprintf(os.Stderr, "lease: exit=%d %s load=%s→%s\n", code, dur(time.Since(start)), loadAvg(load0), loadText(end.Load))
 	return code
@@ -341,9 +331,10 @@ func reportEnd(end wire.Reply) {
 
 // runChild runs the command as this CLI's child, in the caller's tree,
 // passing on the signals a terminal or harness sends.
-// A placed run's command reads no stdin: its stdin is the caller's
-// heartbeat, which the watchdog reads.
-func runChild(argv []string, env []string, tmp string, placed bool) int {
+// watch, when set, is a placed run's (watchdog): the command then reads no
+// stdin, since the CLI's stdin is its caller's heartbeat, and watch runs
+// beside it until it ends.
+func runChild(argv []string, env []string, tmp string, watch func(pgid int, done <-chan struct{})) int {
 	path, err := exec.LookPath(argv[0])
 	if err != nil {
 		printRefusal(core.Refuse(core.ClassRefused, "%s: %v", argv[0], err), nil)
@@ -353,7 +344,7 @@ func runChild(argv []string, env []string, tmp string, placed bool) int {
 	cmd.Args[0] = argv[0]
 	cmd.Env = env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if placed {
+	if watch != nil {
 		cmd.Stdin = nil
 	}
 	// its own group, which the daemon stops at the call's end: on macOS a
@@ -376,8 +367,10 @@ func runChild(argv []string, env []string, tmp string, placed bool) int {
 			writePgid(tmp, h.Pid, h.StartUs)
 		}
 	}
-	if placed && setpgid {
-		go watchdog(cmd.Process.Pid)
+	if watch != nil && setpgid {
+		done := make(chan struct{})
+		defer close(done)
+		go watch(cmd.Process.Pid, done)
 	}
 	go func() {
 		for s := range sigs {

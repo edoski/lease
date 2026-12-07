@@ -1,0 +1,384 @@
+package main
+
+// The peer's half of placement (docs/placement.md): `lease place-probe`,
+// and `lease run --placed`'s preparation and watchdog.
+
+import (
+	"archive/tar"
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// placeProbe is `lease place-probe <base64 probeIn>`: this machine's half
+// of a decision, as one JSON line. With a repository named, it makes its
+// folder and bare repo, marks it used, and makes the inputs' folders.
+func placeProbe(args []string) int {
+	var in probeIn
+	b, err := base64.StdEncoding.DecodeString(strings.Join(args, ""))
+	if err != nil || json.Unmarshal(b, &in) != nil {
+		refused("bad params", "lease place-probe <base64 JSON>")
+	}
+	c := newClient()
+	m := c.machine(in.Entry, in.Tools, c.cfg.Place.Path)
+	if m.Err != "" {
+		refused(m.Err, "lease doctor")
+	}
+	dir := placementDir(c.root)
+	out := probeOut{State: m.State, Tools: m.Tools, Runs: m.Runs, Dir: dir, Origins: map[string]string{}}
+	if in.Repo != "" {
+		if !oneName(in.Repo) || !oneName(in.Key) {
+			refused("bad params: repo and key are names", "")
+		}
+		base := filepath.Join(dir, in.Repo)
+		if _, err := os.Stat(filepath.Join(base, "repo.git")); err != nil {
+			if out, err := exec.Command("git", "init", "-q", "--bare", filepath.Join(base, "repo.git")).CombinedOutput(); err != nil {
+				refused("git init: "+firstLine(string(out)), "")
+			}
+		}
+		os.WriteFile(filepath.Join(base, "used"), nil, 0o644) // its mtime keeps prune off a repository about to be pushed
+		for _, w := range in.With {
+			if filepath.IsLocal(w) {
+				os.MkdirAll(filepath.Join(base, "in-"+in.Key, filepath.Dir(w)), 0o755)
+			}
+		}
+	}
+	origins, _ := filepath.Glob(filepath.Join(dir, "*", "w-*.origin"))
+	for _, o := range origins {
+		if b, err := os.ReadFile(o); err == nil {
+			k := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(o), "w-"), ".origin")
+			out.Origins[filepath.Base(filepath.Dir(o))+"/"+k] = strings.TrimSpace(string(b))
+		}
+	}
+	printJSON(out)
+	return 0
+}
+
+// placedRun is `lease run --placed`'s: what it runs, where, and what it
+// keeps for the placing machine to fetch.
+type placedRun struct {
+	sp     spec
+	entry  string
+	cmd    []string
+	out    string // where the artefacts go, under the repository's folder
+	work   string // the work folder: the checkout's copy
+	unlock []*os.File
+	unreg  func()
+}
+
+// placed prepares a placed run before its call opens: it reads the
+// uncommitted state off stdin, takes a free work folder of the checkout
+// (each locked for the run's life, and the repository shared-locked
+// against prune), makes it the pushed commit plus that state, links the
+// inputs, puts [place] path before PATH, and moves into the caller's
+// folder.
+func placed(c *client, arg string, cmd []string) *placedRun {
+	var sp spec
+	b, err := base64.StdEncoding.DecodeString(arg)
+	if err != nil || json.Unmarshal(b, &sp) != nil || !oneName(sp.Repo) || !oneName(sp.Key) || !oneName(sp.Out) || sp.SHA == "" || !filepath.IsLocal(sp.Dir) {
+		refused("bad params: --placed takes the placing CLI's spec", "")
+	}
+	fail := func(what string, err error) { refuse(placeRefusal(what + ": " + err.Error())) }
+	var n [8]byte
+	if _, err := io.ReadFull(os.Stdin, n[:]); err != nil {
+		fail("reading the uncommitted state", err)
+	}
+	size := binary.BigEndian.Uint64(n[:])
+	if size > maxDirty {
+		fail("reading the uncommitted state", fmt.Errorf("%d bytes", size))
+	}
+	dirty := make([]byte, size)
+	if _, err := io.ReadFull(os.Stdin, dirty); err != nil {
+		fail("reading the uncommitted state", err)
+	}
+	dir := placementDir(c.root)
+	base := filepath.Join(dir, sp.Repo)
+	pr := &placedRun{sp: sp, entry: sp.Entry, out: filepath.Join(base, sp.Out)}
+	repoLock, ok := lock(filepath.Join(base, "repo.lock"), unix.LOCK_SH)
+	if !ok {
+		fail("work folder", fmt.Errorf("%s is being removed", base))
+	}
+	pr.unlock = append(pr.unlock, repoLock)
+	for _, k := range sp.Prune {
+		if repo, key, ok := strings.Cut(k, "/"); ok && oneName(repo) && oneName(key) {
+			prune(filepath.Join(dir, repo), key, repo != sp.Repo)
+		}
+	}
+	outs, _ := filepath.Glob(filepath.Join(base, "out-*")) // a placing CLI that died before fetching
+	for _, o := range outs {
+		if fi, err := os.Stat(o); err == nil && time.Since(fi.ModTime()) > time.Hour {
+			os.RemoveAll(o)
+		}
+	}
+	work := ""
+	for i := 0; work == ""; i++ { // never refused by a count: one folder per run at once
+		w := filepath.Join(base, fmt.Sprintf("w-%s.%d", sp.Key, i))
+		if f, ok := lock(w+".lock", unix.LOCK_EX); ok {
+			work, pr.unlock = w, append(pr.unlock, f)
+		}
+	}
+	os.WriteFile(filepath.Join(base, "w-"+sp.Key+".origin"), []byte(sp.Origin+"\n"), 0o644)
+	git := func(dir string, args ...string) error {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("git %s: %v: %s", args[0], err, firstLine(string(out)))
+		}
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(work, ".git")); err != nil {
+		os.RemoveAll(work)
+		git(base, "--git-dir=repo.git", "worktree", "prune")
+		if err := git(base, "--git-dir=repo.git", "worktree", "add", "-q", "--detach", work, sp.SHA); err != nil {
+			fail("work folder", err)
+		}
+	}
+	for _, step := range [][]string{{"checkout", "-q", "-f", "--detach", sp.SHA}, {"clean", "-q", "-ffdx", "-e", "node_modules"}} {
+		if err := git(work, step...); err != nil {
+			fail("work folder", err)
+		}
+	}
+	if err := untar(dirty, work); err != nil {
+		fail("the uncommitted state", err)
+	}
+	for _, w := range sp.With {
+		at := filepath.Join(work, w)
+		if !filepath.IsLocal(w) {
+			fail("input "+w, fmt.Errorf("not inside the checkout"))
+		}
+		if _, err := os.Lstat(at); err == nil {
+			fail("input "+w, fmt.Errorf("the checkout already has it"))
+		}
+		os.MkdirAll(filepath.Dir(at), 0o755)
+		if err := os.Symlink(filepath.Join(base, "in-"+sp.Key, w), at); err != nil {
+			fail("input "+w, err)
+		}
+	}
+	pr.work = work
+	if err := os.Chdir(filepath.Join(work, sp.Dir)); err != nil {
+		fail("work folder", err)
+	}
+	if bin := c.cfg.Place.Path; len(bin) > 0 { // before the command's own program is looked up
+		os.Setenv("PATH", strings.Join(append(slices.Clone(bin), os.Getenv("PATH")), ":"))
+	}
+	pr.cmd = cmd
+	if sp.Prepare != "" {
+		pr.cmd = append([]string{"sh", "-c", sp.Prepare + ` && exec "$@"`, "sh"}, cmd...)
+	}
+	pr.unreg = register(c.root, placedRec{Role: "in", From: sp.From, Cmd: strings.Join(cmd, " "), Owner: c.owner()})
+	return pr
+}
+
+func (pr *placedRun) from() string {
+	if pr == nil {
+		return ""
+	}
+	return pr.sp.From
+}
+
+// watch is runChild's watchdog for a placed run, nil for any other.
+func (pr *placedRun) watch() func(int, <-chan struct{}) {
+	if pr == nil {
+		return nil
+	}
+	return watchdog
+}
+
+// keep copies the declared artefacts out of the work folder, for the
+// placing CLI to fetch once the folder's lock is gone.
+func (pr *placedRun) keep() {
+	if pr == nil {
+		return
+	}
+	os.MkdirAll(pr.out, 0o755)
+	for _, f := range pr.sp.Fetch {
+		src := filepath.Join(pr.work, f)
+		if _, err := os.Lstat(src); err != nil || !filepath.IsLocal(f) {
+			continue
+		}
+		dst := filepath.Join(pr.out, filepath.Dir(f))
+		os.MkdirAll(dst, 0o755)
+		if b, err := exec.Command("cp", "-a", src, dst+"/").CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "WARN=place: keeping %s: %v %s\n", f, err, firstLine(string(b)))
+		}
+	}
+}
+
+// close releases the run's locks and its ls record.
+func (pr *placedRun) close() {
+	for _, f := range pr.unlock {
+		f.Close()
+	}
+	if pr.unreg != nil {
+		pr.unreg()
+	}
+}
+
+// lock takes path's flock of kind (LOCK_EX or LOCK_SH) without waiting;
+// it lasts until the file is closed or the process ends.
+func lock(path string, kind int) (*os.File, bool) {
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, false
+	}
+	if unix.Flock(int(f.Fd()), kind|unix.LOCK_NB) != nil {
+		f.Close()
+		return nil, false
+	}
+	return f, true
+}
+
+// prune removes a gone checkout's work folders, each only when no run
+// holds it, then its inputs once no folder of it is left, and, when whole,
+// its repository's folder once that has no checkout left, has not been
+// probed for an hour, and no run holds it.
+func prune(base, key string, whole bool) {
+	left := false
+	folders, _ := filepath.Glob(filepath.Join(base, "w-"+key+".*"))
+	for _, w := range folders {
+		if strings.HasSuffix(w, ".lock") || strings.HasSuffix(w, ".origin") {
+			continue
+		}
+		f, ok := lock(w+".lock", unix.LOCK_EX)
+		if !ok {
+			left = true
+			continue
+		}
+		os.RemoveAll(w)
+		os.Remove(w + ".lock")
+		f.Close()
+	}
+	if left {
+		return
+	}
+	os.RemoveAll(filepath.Join(base, "in-"+key))
+	os.Remove(filepath.Join(base, "w-"+key+".origin"))
+	exec.Command("git", "--git-dir="+filepath.Join(base, "repo.git"), "worktree", "prune").Run()
+	if rest, _ := filepath.Glob(filepath.Join(base, "w-*")); !whole || len(rest) > 0 {
+		return
+	}
+	if fi, err := os.Stat(filepath.Join(base, "used")); err == nil && time.Since(fi.ModTime()) < time.Hour {
+		return
+	}
+	if f, ok := lock(filepath.Join(base, "repo.lock"), unix.LOCK_EX); ok {
+		os.RemoveAll(base)
+		f.Close()
+	}
+}
+
+// untar applies the uncommitted state in work: diff.patch with git apply,
+// files/ written over the tree, never outside it (os.Root).
+func untar(b []byte, work string) error {
+	root, err := os.OpenRoot(work)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	tr := tar.NewReader(bytes.NewReader(b))
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch name, isFile := strings.CutPrefix(h.Name, "files/"); {
+		case h.Name == "diff.patch":
+			if h.Size == 0 {
+				continue
+			}
+			cmd := exec.Command("git", "apply", "--whitespace=nowarn", "-")
+			cmd.Dir, cmd.Stdin = work, tr
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("git apply: %v: %s", err, firstLine(string(out)))
+			}
+		case !isFile || !filepath.IsLocal(name):
+			return fmt.Errorf("%q is not a file inside the checkout", h.Name)
+		default:
+			if d := filepath.Dir(name); d != "." {
+				if err := root.MkdirAll(d, 0o755); err != nil {
+					return err
+				}
+			}
+			root.Remove(name)
+			if h.Typeflag == tar.TypeSymlink {
+				if err := root.Symlink(h.Linkname, name); err != nil {
+					return err
+				}
+				continue
+			}
+			f, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(h.Mode)&0o777)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(f, tr)
+			f.Close()
+			if err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// watchdog reads a placed run's heartbeat on stdin. When it ends, or falls
+// silent for beatLost, it hangs up the command's group, then terminates it,
+// then exits, so the daemon stops whatever is left (I12); it returns as
+// soon as the command has ended by itself.
+func watchdog(pgid int, done <-chan struct{}) {
+	beats := make(chan struct{})
+	go func() {
+		b := make([]byte, 64)
+		for {
+			if _, err := os.Stdin.Read(b); err != nil {
+				close(beats)
+				return
+			}
+			beats <- struct{}{}
+		}
+	}()
+	t := time.NewTimer(beatLost)
+	why := ""
+loop:
+	for {
+		select {
+		case <-done:
+			return
+		case _, ok := <-beats:
+			if !ok {
+				why = "its caller closed the link"
+				break loop
+			}
+			t.Reset(beatLost)
+		case <-t.C:
+			why = "no heartbeat for " + beatLost.String()
+			break loop
+		}
+	}
+	fmt.Fprintf(os.Stderr, "lease: placed run: %s; hanging up pid %d's group\n", why, pgid)
+	syscall.Kill(-pgid, syscall.SIGHUP)
+	for _, next := range []syscall.Signal{syscall.SIGTERM, 0} {
+		select {
+		case <-done:
+			return
+		case <-time.After(5 * time.Second):
+		}
+		if next == 0 {
+			os.Exit(129) // the call ends with this CLI; the daemon stops the rest
+		}
+		syscall.Kill(-pgid, next)
+	}
+}

@@ -215,12 +215,21 @@ func Decide(job Job, here Machine, peers []Machine) Decision {
 	}
 	need := math.Max(job.Cores, 1)
 	if here.Free() >= need {
-		return stay(fmt.Sprintf("here has %.1f free cores for its %.1f (%s)%s", here.Free(), need, here.loadText(), besides))
+		return stay(fmt.Sprintf("here has %s for its %.1f (%s)%s", here.freeText(), need, here.loadText(), besides))
 	}
 	if best.Free()-here.Free() >= Margin {
-		return move(best, fmt.Sprintf("here has %.1f free cores for its %.1f (%s); %s has %.1f (%s)", here.Free(), need, here.loadText(), best.Name, best.Free(), best.loadText()))
+		return move(best, fmt.Sprintf("here has %s for its %.1f (%s); %s has %s (%s)", here.freeText(), need, here.loadText(), best.Name, best.freeText(), best.loadText()))
 	}
-	return stay(fmt.Sprintf("here is short (%.1f free for %.1f) but %s is not %g cores freer (%.1f)%s", here.Free(), need, best.Name, Margin, best.Free(), besides))
+	return stay(fmt.Sprintf("here has %s for its %.1f, but %s is not %g cores freer (%s)%s", here.freeText(), need, best.Name, Margin, best.freeText(), besides))
+}
+
+// freeText is Free as an agent reads it: "7.8 free cores", or "no free
+// core (6.1 over)" on a machine whose load passes its cores.
+func (m State) freeText() string {
+	if f := m.Free(); f < 0 {
+		return fmt.Sprintf("no free core (%.1f over)", -f)
+	}
+	return fmt.Sprintf("%.1f free cores", m.Free())
 }
 
 func (m State) loadText() string {
