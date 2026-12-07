@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -99,6 +100,13 @@ func printJSON(v any) {
 	os.Stdout.Write(append(b, '\n'))
 }
 
+// platformCall is the call whose folder tmp is.
+func platformCall(root core.AbsPath, tmp string) (core.CallID, bool) {
+	t, _ := platform.MarkOfTmp(root, tmp)
+	c, ok := t.(platform.CallTag)
+	return c.Call, ok
+}
+
 // admitted is the call whose folder the caller's TMPDIR lies in, if any:
 // the call tree it belongs to (§4.4).
 func admitted(root core.AbsPath) string {
@@ -127,12 +135,21 @@ func run(args []string) int {
 	var passed []string
 	quiet, urgent, urgentSet := false, "", false
 	max := 0.0
-	var po placeOpts
+	mode, placedArg := "", ""
 	for i := 0; i < len(pre); i++ {
 		a := pre[i]
 		if len(targets) == 0 { // after the target, a recipe's own flags pass through
-			if n := po.flag(pre, i); n > 0 {
-				i += n - 1
+			switch v, has := strings.CutPrefix(a, "--place="); {
+			case has:
+				mode = v
+				continue
+			case (a == "--place" || a == "--placed") && i+1 < len(pre):
+				i++
+				if a == "--place" {
+					mode = pre[i]
+				} else {
+					placedArg = pre[i]
+				}
 				continue
 			}
 		}
@@ -178,7 +195,15 @@ func run(args []string) int {
 		}
 	}
 	c := newClient()
-	if po.mode != "" && !po.placed {
+	var sp spec
+	var afterPlaced func()
+	entry := ""
+	switch {
+	case placedArg != "":
+		sp, afterPlaced = placed(placedArg)
+		entry = sp.Entry
+		defer unregister(register(c, placedRec{Role: "in", From: sp.From, Entry: sp.Entry, Cmd: strings.Join(cmd, " "), Owner: c.owner()}))
+	case admitted(c.root) == "": // a run inside a call's tree is that call's work, where it runs
 		stay := ""
 		switch {
 		case quiet:
@@ -186,14 +211,16 @@ func run(args []string) int {
 		case len(targets) > 0 || len(ports) > 0:
 			stay = "it uses leases or ports on this machine"
 		}
-		if code, ran := placeRun(c, po, cmd, stay); ran {
+		code, ran, e := placeRun(c, mode, cmd, stay)
+		if ran {
 			return code
 		}
+		entry = e
 	}
 	owner := c.owner()
 	start := time.Now()
 	var load0 *core.LoadStamp
-	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Work: workOf(cmd), Max: max, Admitted: admitted(c.root)}
+	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Work: workOf(cmd), Max: max, Admitted: admitted(c.root), Place: entry, From: sp.From}
 	reattach := func() error {
 		open.Reattach = true // the open was answered: the call was let in
 		rep := c.do(open, nil, nil)
@@ -223,6 +250,19 @@ func run(args []string) int {
 		}
 	}
 	set("TMPDIR", rep.Tmp)
+	if placedArg != "" {
+		// the placed command's leases are its call's, deleted when it ends:
+		// this machine cannot ask the placing machine's owners
+		if t, ok := platformCall(c.root, rep.Tmp); ok {
+			set("LEASE_OWNER", core.CallOwner(t).String())
+		}
+		if bin := c.cfg.Place.Path; len(bin) > 0 {
+			set("PATH", strings.Join(append(slices.Clone(bin), os.Getenv("PATH")), ":"))
+		}
+		if sp.Prepare != "" {
+			cmd = append([]string{"sh", "-c", sp.Prepare + ` && exec "$@"`, "sh"}, cmd...)
+		}
+	}
 	ctx := context()
 	for _, t := range targets {
 		g := c.do(&wire.Request{Op: wire.OpGet, Owner: owner, Target: t, Params: params, Args: passed, Max: max, Ctx: ctx, InCall: true}, nil, reattach)
@@ -243,7 +283,10 @@ func run(args []string) int {
 		c.conn = nil
 	}
 	raiseOOM(c.cfg.OOMScore())
-	code := runChild(cmd, env, rep.Tmp, po.placed)
+	code := runChild(cmd, env, rep.Tmp, placedArg != "")
+	if afterPlaced != nil {
+		afterPlaced()
+	}
 	end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
 	reportEnd(end)
 	fmt.Fprintf(os.Stderr, "lease: exit=%d %s load=%s→%s\n", code, dur(time.Since(start)), loadAvg(load0), loadText(end.Load))
