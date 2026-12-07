@@ -99,6 +99,13 @@ func printJSON(v any) {
 	os.Stdout.Write(append(b, '\n'))
 }
 
+// platformCall is the call whose folder tmp is.
+func platformCall(root core.AbsPath, tmp string) (core.CallID, bool) {
+	t, _ := platform.MarkOfTmp(root, tmp)
+	c, ok := t.(platform.CallTag)
+	return c.Call, ok
+}
+
 // admitted is the call whose folder the caller's TMPDIR lies in, if any:
 // the call tree it belongs to (§4.4).
 func admitted(root core.AbsPath) string {
@@ -127,8 +134,24 @@ func run(args []string) int {
 	var passed []string
 	quiet, urgent, urgentSet := false, "", false
 	max := 0.0
+	mode, placedArg := "", ""
 	for i := 0; i < len(pre); i++ {
 		a := pre[i]
+		if len(targets) == 0 { // after the target, a recipe's own flags pass through
+			switch v, has := strings.CutPrefix(a, "--place="); {
+			case has:
+				mode = v
+				continue
+			case (a == "--place" || a == "--placed") && i+1 < len(pre):
+				i++
+				if a == "--place" {
+					mode = pre[i]
+				} else {
+					placedArg = pre[i]
+				}
+				continue
+			}
+		}
 		switch {
 		case a == "--quiet":
 			quiet = true
@@ -171,10 +194,33 @@ func run(args []string) int {
 		}
 	}
 	c := newClient()
+	var pr *placedRun // this run is a peer's, placed here (docs/placement.md)
+	entry := ""
+	switch {
+	case placedArg != "":
+		pr = placed(c, placedArg, cmd)
+		defer pr.close()
+		entry, cmd = pr.entry, pr.cmd
+	case admitted(c.root) == "": // a run inside a call's tree is that call's work, where it runs
+		stay := ""
+		switch {
+		case quiet:
+			stay = "a timing run (--quiet) is measured on its own machine"
+		case len(targets) > 0 || len(ports) > 0:
+			stay = "it uses leases or ports on this machine"
+		}
+		code, ran, e := placeRun(c, mode, cmd, stay, max)
+		if ran {
+			return code
+		}
+		if !quiet {
+			entry = e // what its history line is learned under
+		}
+	}
 	owner := c.owner()
 	start := time.Now()
 	var load0 *core.LoadStamp
-	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Work: workOf(cmd), Max: max, Admitted: admitted(c.root)}
+	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Work: workOf(cmd), Max: max, Admitted: admitted(c.root), Place: entry, From: pr.from()}
 	reattach := func() error {
 		open.Reattach = true // the open was answered: the call was let in
 		rep := c.do(open, nil, nil)
@@ -204,6 +250,11 @@ func run(args []string) int {
 		}
 	}
 	set("TMPDIR", rep.Tmp)
+	if t, ok := platformCall(c.root, rep.Tmp); ok && pr != nil {
+		// a placed command's leases are its call's, deleted when it ends:
+		// this machine cannot ask the placing machine's owners
+		set("LEASE_OWNER", core.CallOwner(t).String())
+	}
 	ctx := context()
 	for _, t := range targets {
 		g := c.do(&wire.Request{Op: wire.OpGet, Owner: owner, Target: t, Params: params, Args: passed, Max: max, Ctx: ctx, InCall: true}, nil, reattach)
@@ -224,8 +275,9 @@ func run(args []string) int {
 		c.conn = nil
 	}
 	raiseOOM(c.cfg.OOMScore())
-	code := runChild(cmd, env, rep.Tmp)
-	end := c.do(&wire.Request{Op: wire.OpEnd}, nil, nil)
+	code := runChild(cmd, env, rep.Tmp, pr.watch())
+	pr.keep()
+	end := c.do(&wire.Request{Op: wire.OpEnd, Code: &code}, nil, nil)
 	reportEnd(end)
 	fmt.Fprintf(os.Stderr, "lease: exit=%d %s load=%s→%s\n", code, dur(time.Since(start)), loadAvg(load0), loadText(end.Load))
 	return code
@@ -279,7 +331,10 @@ func reportEnd(end wire.Reply) {
 
 // runChild runs the command as this CLI's child, in the caller's tree,
 // passing on the signals a terminal or harness sends.
-func runChild(argv []string, env []string, tmp string) int {
+// watch, when set, is a placed run's (watchdog): the command then reads no
+// stdin, since the CLI's stdin is its caller's heartbeat, and watch runs
+// beside it until it ends.
+func runChild(argv []string, env []string, tmp string, watch func(pgid int, done <-chan struct{})) int {
 	path, err := exec.LookPath(argv[0])
 	if err != nil {
 		printRefusal(core.Refuse(core.ClassRefused, "%s: %v", argv[0], err), nil)
@@ -289,6 +344,9 @@ func runChild(argv []string, env []string, tmp string) int {
 	cmd.Args[0] = argv[0]
 	cmd.Env = env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if watch != nil {
+		cmd.Stdin = nil
+	}
 	// its own group, which the daemon stops at the call's end: on macOS a
 	// leftover whose env is hidden and whose parent exited carries no
 	// readable mark, but keeps its group. Not on a terminal, where a
@@ -308,6 +366,11 @@ func runChild(argv []string, env []string, tmp string) int {
 		if h, ok := machine.HandleOf(cmd.Process.Pid); ok {
 			writePgid(tmp, h.Pid, h.StartUs)
 		}
+	}
+	if watch != nil && setpgid {
+		done := make(chan struct{})
+		defer close(done)
+		go watch(cmd.Process.Pid, done)
 	}
 	go func() {
 		for s := range sigs {

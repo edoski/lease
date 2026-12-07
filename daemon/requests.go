@@ -32,7 +32,7 @@ func (d *Daemon) handle(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds
 		d.end(c, peer, r)
 	case wire.OpAPI:
 		d.api(c, peer, r)
-	case wire.OpLs, wire.OpWhy, wire.OpLogs, wire.OpOwns, wire.OpState:
+	case wire.OpLs, wire.OpWhy, wire.OpLogs, wire.OpOwns, wire.OpState, wire.OpMachine:
 		d.read(c, r)
 	case wire.OpDoctor:
 		d.doctor(c, r)
@@ -369,6 +369,9 @@ func (d *Daemon) end(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 	}
 	call, open := d.exe.State().Calls[id]
 	p := &pending{conn: c, req: r}
+	if h := d.hist[id]; h != nil && r.Code != nil {
+		h.line.Exit = r.Code
+	}
 	if open {
 		p.warn = append(core.EndWarn(call), d.besideWarn(id)...)
 	}
@@ -640,6 +643,12 @@ func (d *Daemon) read(c *wire.Conn, r *wire.Request) {
 	}
 	if r.Op == wire.OpState {
 		b, _ := json.Marshal(d.view.Snapshot(d.exe.State()))
+		c.Write(wire.Reply{ID: r.ID, Body: b})
+		return
+	}
+	if r.Op == wire.OpMachine { // no folder walks: placement asks it on every placed run
+		d.readMemory()
+		b, _ := json.Marshal(d.view.Machine(d.exe.State(), d.samp.last))
 		c.Write(wire.Reply{ID: r.ID, Body: b})
 		return
 	}

@@ -2,7 +2,7 @@
 // the installer and the internal verbs (docs/design.md §4.1).
 //
 //	lease get [--for parent|root] [--max S] [--json] <recipe|kind|lease-id> [name=N] [k=v…] [--flag…]
-//	lease run [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet [--urgent WHY]] [--max S] -- <cmd…>
+//	lease run [--place here|PEER] [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet [--urgent WHY]] [--max S] -- <cmd…>
 //	lease exec <lease> -- <cmd…>
 //	lease stop <lease>
 //	lease rm <lease>
@@ -11,7 +11,8 @@
 //	lease logs <lease> [step] [--tail N] [--grep TEXT]
 //
 // Internal: lease daemon, lease setup, lease doctor, lease owns <pid…>,
-// lease shim, lease api <method> '<json>', lease exec-wrap.
+// lease shim, lease api <method> '<json>', lease exec-wrap, lease
+// place-probe <base64 JSON> (docs/placement.md).
 package main
 
 import (
@@ -74,6 +75,8 @@ func main() {
 		os.Exit(doctor(args))
 	case "state":
 		os.Exit(state(args))
+	case "place-probe":
+		os.Exit(placeProbe(args))
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -84,7 +87,7 @@ func main() {
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   lease get [--for parent|root] [--max S] [--json] <recipe|kind|lease-id> [name=N] [k=v…] [--flag…]
-  lease run [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet [--urgent WHY]] [--max S] -- <cmd…>
+  lease run [--place here|PEER] [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet [--urgent WHY]] [--max S] -- <cmd…>
   lease exec <lease> -- <cmd…>
   lease stop <lease>
   lease rm <lease>
@@ -421,6 +424,9 @@ func ls(args []string) int {
 		return failed(rep)
 	}
 	fmt.Print(rep.Text)
+	if all {
+		lsPlace(c)
+	}
 	return 0
 }
 

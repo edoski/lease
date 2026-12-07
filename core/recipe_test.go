@@ -135,3 +135,36 @@ func TestWordRoundTrips(t *testing.T) {
 		t.Errorf("a text word with ${ is JSON %s", b)
 	}
 }
+
+// A [place] entry names the command that may run on a peer and what it
+// needs there; one that names no command, or a path outside the checkout,
+// is refused, so a run never syncs or fetches outside it.
+func TestPlaceEntries(t *testing.T) {
+	f, err := ParseRecipes([]byte(`lease = 1
+[place.studio-test]
+match = "pnpm -C studio test"
+tools = { node = "24.", ffmpeg = "9" }
+prepare = "pnpm install --frozen-lockfile --prefer-offline"
+with = ["content"]
+fetch = ["studio/test-results"]
+`))
+	if err != nil || len(f.Place) != 1 {
+		t.Fatalf("%+v %v", f, err)
+	}
+	e := f.Place[0]
+	if e.Name != "studio-test" || strings.Join(e.Match, " ") != "pnpm -C studio test" || e.Tools["ffmpeg"] != "9" || e.With[0] != "content" || e.Fetch[0] != "studio/test-results" || e.Prepare == "" {
+		t.Fatalf("%+v", e)
+	}
+	for _, bad := range []string{
+		"[place.x]\nprepare = \"true\"\n",
+		"[place.x]\nmatch = \"go test\"\nwith = [\"../other\"]\n",
+		"[place.x]\nmatch = \"go test\"\nfetch = [\"/etc\"]\n",
+		"[place.x]\nmatch = \"go test\"\nfetch = [\"a/../b\"]\n",
+		"[place.x]\nmatch = \"go [test\"\n",
+		"[place.x]\nmatch = \"go test\"\nenv = [\"TOKEN\"]\n",
+	} {
+		if _, err := ParseRecipes([]byte("lease = 1\n" + bad)); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}

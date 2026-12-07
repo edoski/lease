@@ -20,7 +20,7 @@ import (
 // so the test process itself adopts nothing.
 func TestRunChildAdoptsOrphans(t *testing.T) {
 	if dir := os.Getenv("LEASE_TEST_RUNCHILD"); dir != "" {
-		code := runChild([]string{"/bin/sh", "-c", `sh -c 'sleep 60 & echo $! > "$0/orphan"' "$0"; kill -TERM $$`, dir}, os.Environ(), "")
+		code := runChild([]string{"/bin/sh", "-c", `sh -c 'sleep 60 & echo $! > "$0/orphan"' "$0"; kill -TERM $$`, dir}, os.Environ(), "", nil)
 		os.WriteFile(filepath.Join(dir, "code"), []byte(strconv.Itoa(code)), 0o600)
 		time.Sleep(time.Minute)
 		os.Exit(0)

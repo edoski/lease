@@ -27,7 +27,10 @@ type histLine struct {
 	Op        string             `json:"op"` // run, exec or get
 	Call      core.CallID        `json:"call,omitempty"`
 	Owner     string             `json:"owner,omitempty"`
-	Work      string             `json:"work,omitempty"` // a run's command head; a get's target
+	Work      string             `json:"work,omitempty"`  // a run's command head; a get's target
+	Place     string             `json:"place,omitempty"` // a run's lease.toml [place] entry
+	From      string             `json:"from,omitempty"`  // the machine that placed the run here
+	Load      float64            `json:"load,omitempty"`  // a run's: the machine's 1-minute load per core as it opened
 	Quiet     bool               `json:"quiet"`
 	Outcome   string             `json:"outcome"` // ran, stopped (its CLI ended before it was let in), refused or timeout
 	Class     core.Class         `json:"class,omitempty"`
@@ -35,7 +38,8 @@ type histLine struct {
 	Waited    float64            `json:"waited"`
 	On        map[string]float64 `json:"on,omitempty"` // what held it, each for how long: memory, quiet, lease
 	Ran       float64            `json:"ran"`
-	Leftovers int                `json:"leftovers"` // processes still carrying its mark, stopped at its end
+	Leftovers int                `json:"leftovers"`      // processes still carrying its mark, stopped at its end
+	Exit      *int               `json:"exit,omitempty"` // a run's command's exit code, as its CLI ended it
 }
 
 // histCall is what the daemon gathers about an open call for its line.
@@ -66,8 +70,13 @@ func (d *Daemon) histOpen(c *core.Call, r *wire.Request) {
 		return
 	}
 	now := d.clock()
-	d.hist[c.ID] = &histCall{line: histLine{Op: opOf(r), Call: c.ID, Owner: ownerText(c.Owner), Work: c.Work, Quiet: r.Quiet},
-		opened: now, since: now, waited: map[string]time.Duration{}}
+	l := histLine{Op: opOf(r), Call: c.ID, Owner: ownerText(c.Owner), Work: c.Work, Quiet: r.Quiet, Place: r.Place, From: r.From}
+	if l.Op == "run" {
+		if ld := d.p.Load(); ld.Cores > 0 {
+			l.Load = math.Round(float64(ld.Load1Milli)/float64(ld.Cores)) / 1000
+		}
+	}
+	d.hist[c.ID] = &histCall{line: l, opened: now, since: now, waited: map[string]time.Duration{}}
 }
 
 // opOf is a request's op in its line: run, exec or get.

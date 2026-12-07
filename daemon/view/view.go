@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/daemon/machine"
+	"github.com/edoski/lease/place"
 	"github.com/edoski/lease/platform"
 	"github.com/edoski/lease/wire"
 )
@@ -133,6 +135,35 @@ func (d View) Ls(st *core.State, all bool, owner core.OwnerURI, cpu CPU) string 
 	}
 	return b.String()
 }
+
+// Machine is the machine now as placement reads it (docs/placement.md):
+// its load and cores, the sampler's busy cores, memory against the floor,
+// and what quiet work does to a new plain run.
+func (d View) Machine(st *core.State, cpu CPU) place.State {
+	ld := d.Platform.Load()
+	m := place.State{Cores: ld.Cores, Load1: float64(ld.Load1Milli) / 1000, Busy: -1, Low: st.Low}
+	if cpu.Cores > 0 {
+		m.Busy = float64(cpu.Busy) / 1000
+	}
+	if st.Mem.Floor > 0 || st.Mem.Avail > 0 {
+		m.Avail, m.Floor = gib(st.Mem.Avail), gib(st.Mem.Floor)
+	}
+	for _, c := range st.Calls {
+		if _, ok := c.Admission.(core.QuietHeld); ok {
+			m.Quiet = place.QuietHeld
+			return m
+		}
+	}
+	if len(st.Queue) > 0 {
+		m.Quiet = place.QuietWaiting
+		if _, draining := core.Drain(st, d.now()); draining {
+			m.Quiet = place.QuietDraining
+		}
+	}
+	return m
+}
+
+func gib(b core.Bytes) float64 { return math.Round(float64(b)/(1<<30)*10) / 10 }
 
 // admission is one line per quiet call, held first, then the queue in its
 // order (§4.4); the head's, once its clocks run, ends with what it waits

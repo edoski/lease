@@ -18,18 +18,19 @@ import (
 
 // Ops.
 const (
-	OpGet    = "get"    // make, resume or hold a lease and wait until ready
-	OpStop   = "stop"   // shed a lease now
-	OpRm     = "rm"     // delete a lease now
-	OpOpen   = "open"   // open (or re-attach) the peer's call: lease run, lease exec
-	OpEnd    = "end"    // the peer's call is done; answered once its leftovers are stopped
-	OpLs     = "ls"     // list leases
-	OpWhy    = "why"    // explain a lease, pid, port or path
-	OpLogs   = "logs"   // a lease's step logs
-	OpOwns   = "owns"   // the kill guard's lookup: which leased pids belong to whom
-	OpAPI    = "api"    // lease-client/1, from a member of a lease
-	OpState  = "state"  // the daemon's own view, for the test suite
-	OpDoctor = "doctor" // what lease doctor needs from the daemon
+	OpGet     = "get"     // make, resume or hold a lease and wait until ready
+	OpStop    = "stop"    // shed a lease now
+	OpRm      = "rm"      // delete a lease now
+	OpOpen    = "open"    // open (or re-attach) the peer's call: lease run, lease exec
+	OpEnd     = "end"     // the peer's call is done; answered once its leftovers are stopped
+	OpLs      = "ls"      // list leases
+	OpWhy     = "why"     // explain a lease, pid, port or path
+	OpLogs    = "logs"    // a lease's step logs
+	OpOwns    = "owns"    // the kill guard's lookup: which leased pids belong to whom
+	OpAPI     = "api"     // lease-client/1, from a member of a lease
+	OpState   = "state"   // the daemon's own view, for the test suite
+	OpDoctor  = "doctor"  // what lease doctor needs from the daemon
+	OpMachine = "machine" // the machine now, for placement: place.State as JSON in Body
 )
 
 // Request is one CLI or client request.
@@ -56,6 +57,9 @@ type Request struct {
 	Argv     []string `json:"argv,omitempty"`     // exec: the command; argv[0] absolute
 	Admitted string   `json:"admitted,omitempty"` // the call whose TMPDIR the caller carried
 	Reattach bool     `json:"reattach,omitempty"` // run: the open was answered before a restart, so the call was let in
+	Place    string   `json:"place,omitempty"`    // run: the lease.toml [place] entry it runs, here or placed
+	From     string   `json:"from,omitempty"`     // run: the machine that placed it here
+	Code     *int     `json:"code,omitempty"`     // end of a run: its command's exit code, for its history line
 
 	// ls, why, logs, owns
 	All  bool   `json:"all,omitempty"`

@@ -61,7 +61,22 @@ type Config struct {
 		// DefaultOOMScoreAdj.
 		OOMScoreAdj int `toml:"oom_score_adj"`
 	} `toml:"memory"`
+	Place struct {
+		// Peers are the ssh hosts a run declared in a lease.toml's [place]
+		// may move to (docs/placement.md). None: every run stays here.
+		Peers []string `toml:"peers"`
+		// Lease is the lease CLI on the peers, relative to their home
+		// unless absolute. "" is DefaultPeerLease.
+		Lease string `toml:"lease"`
+		// Path is folders put before PATH for runs placed on this machine,
+		// and for the tool versions it reports to their callers: a tool at
+		// the version the other machine has, kept for placed runs only.
+		Path []string `toml:"path"`
+	} `toml:"place"`
 }
+
+// DefaultPeerLease is where lease setup links the CLI on every machine.
+const DefaultPeerLease = ".local/bin/lease"
 
 // DefaultFloor is [memory] floor when the config names none: 10% of the
 // machine's memory, the available memory below which earlyoom, a standard
@@ -136,6 +151,19 @@ func parse(b []byte) (*Config, error) {
 		if !filepath.IsAbs(p) {
 			return nil, fmt.Errorf("%q is not an absolute path", p)
 		}
+	}
+	for _, p := range c.Place.Path {
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("[place] path %q is not absolute", p)
+		}
+	}
+	for _, p := range c.Place.Peers {
+		if p == "" || strings.HasPrefix(p, "-") || strings.ContainsAny(p, " \t\n/") {
+			return nil, fmt.Errorf("[place] peers: %q is not an ssh host", p)
+		}
+	}
+	if c.Place.Lease == "" {
+		c.Place.Lease = DefaultPeerLease
 	}
 	for m, b := range c.PG.Bin {
 		if !filepath.IsAbs(b) {
