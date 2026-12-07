@@ -3,7 +3,14 @@ name: ci
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', '**.md']
   pull_request:
+    paths-ignore: ['docs/**', '**.md']
+
+# A newer push to the same branch cancels the run it replaces.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 # The jobs run in parallel, so a run takes as long as its slowest job (the
 # real-OS suites), not the sum of all of them.
@@ -76,14 +83,14 @@ jobs:
           systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" -E GOCACHE="$(go env GOCACHE)" -E GOMODCACHE="$(go env GOMODCACHE)" \
             "$RUNNER_TEMP/l8check" -legs idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,journal,bench,memory -quiet-for 50s -shadow-want unknown -bench-gate=false
 
-  # 10,000 seeds in five shards of 2,000, side by side: a shard takes as
-  # long as the 2,000 one job ran before.
+  # A pull request runs the first 2,000 seeds; main runs 10,000 in five
+  # shards of 2,000, side by side.
   simulation:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       matrix:
-        from: [1, 2001, 4001, 6001, 8001]
+        from: ${{ fromJSON(github.event_name == 'push' && '[1, 2001, 4001, 6001, 8001]' || '[1]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
