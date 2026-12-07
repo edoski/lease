@@ -1,9 +1,10 @@
 #!/bin/bash
-# Measures the cost of moving an amoreg-academy checkout from the Mac to OVH, three ways.
-# Usage: measure.sh <checkout> [peer]   (a throwaway clone: the script commits to it and dirties it; peer defaults to amoreg-ovh). docs/placement.md
+# Measures the cost of moving a checkout (academy's, for the numbers in docs/placement.md) from the Mac to a peer, three ways.
+# Usage: measure.sh <checkout> [peer]   (a throwaway clone: the script commits to it and dirties it; peer defaults to the first of this machine's [place] peers). docs/placement.md
 set -euo pipefail
 CO=$1
-H=${2:-amoreg-ovh}
+H=${2:-$(sed -n 's/^peers *= *\[ *"\([^"]*\)".*/\1/p' "${LEASE_ROOT:-$HOME/.lease}/config.toml" 2>/dev/null | head -1)}
+[ -n "$H" ] || { echo "measure: no peer: name one, or list it in [place] peers of ~/.lease/config.toml"; exit 2; }
 R='~/.cache/lease-place-measure'
 t() { local s=$(perl -MTime::HiRes=time -e 'printf "%.3f", time'); "$@" >/dev/null 2>&1; local e=$(perl -MTime::HiRes=time -e 'printf "%.3f", time'); perl -e "printf '%.2f', $e-$s"; }
 ssh $H "rm -rf $R && mkdir -p $R"

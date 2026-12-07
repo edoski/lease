@@ -61,9 +61,9 @@ func TestLoadRefusesUnknownKeysAndRelativePaths(t *testing.T) {
 // for runs placed here.
 func TestPlaceConfig(t *testing.T) {
 	root := core.AbsPath(t.TempDir())
-	os.WriteFile(filepath.Join(string(root), "config.toml"), []byte("[place]\npeers = [\"amoreg-ovh\"]\npath = [\"/opt/ffmpeg-9/bin\"]\n"), 0o600)
+	os.WriteFile(filepath.Join(string(root), "config.toml"), []byte("[place]\npeers = [\"ovh\"]\npath = [\"/opt/ffmpeg-9/bin\"]\n"), 0o600)
 	c, err := Load(root)
-	if err != nil || c.Place.Peers[0] != "amoreg-ovh" || c.Place.Lease != DefaultPeerLease || c.Place.Path[0] != "/opt/ffmpeg-9/bin" {
+	if err != nil || c.Place.Peers[0] != "ovh" || c.Place.Lease != DefaultPeerLease || c.Place.Path[0] != "/opt/ffmpeg-9/bin" {
 		t.Fatalf("%+v %v", c.Place, err)
 	}
 }

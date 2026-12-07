@@ -1,4 +1,6 @@
-# amoreg-eve/lease.toml: how lease runs eve's own runtimes on an agent machine.
+# eve's lease.toml: how lease runs eve's own runtimes on an agent machine.
+# eve's repo holds the live copy; here its state folder, variable and database
+# names are neutral stand-ins, so only `sandbox` (l8check's eve leg) runs as is.
 # The shape before unit E3: eve's CLI runs its own `self` mechanism inside a grant (--instance 1).
 # Unit E3 lands this file in eve without --instance 1, which selects eve's lease adapter.
 # Production and the fixer never read this file.
@@ -10,7 +12,7 @@ lease = 1
 summary = "eve sandbox: server, web and fakes; pg, api and seed on request"
 args = "pass"
 dirs = ["home"]
-socket_tail = 67   # /amoreg-eve-sandbox/<16 hex>/postgres/socket/.s.PGSQL.65535
+socket_tail = 67   # /<eve's 18-character state folder>/<16 hex>/postgres/socket/.s.PGSQL.65535
 env = { XDG_STATE_HOME = "${dir.home}" }
 export = { WEB = "${out.webUrl}", SERVER = "${out.serverUrl}" }
 
@@ -38,7 +40,7 @@ cwd = "apps/server"
 run = ["pnpm", "-s", "sandbox", "practice", "up", "${args}"]
 leaves = true
 converges = false   # unmeasured; false is the side that keeps data
-output = { file = "${dir.home}/amoreg-eve-sandbox/practice/host.json" }
+output = { file = "${dir.home}/eve-sandbox/practice/host.json" }
 stop = ["pnpm", "-s", "sandbox", "practice", "down"]
 
 # The databases of CI's "Plugins, auth restart and replica failover" job.
@@ -46,10 +48,10 @@ stop = ["pnpm", "-s", "sandbox", "practice", "down"]
 [recipe.test-db]
 summary = "PostgreSQL 17 test databases, user postgres"
 needs = { pg = { use = "pg", major = "17", user = "postgres", password = "test", databases = ["plugin_connections_test", "replica_test"] } }
-export = { PLUGIN_CONNECTION_TEST_DATABASE_URL = "${need.pg.url.plugin_connections_test}", AMOREG_REPLICA_TEST_DATABASE_URL = "${need.pg.url.replica_test}" }
+export = { PLUGIN_CONNECTION_TEST_DATABASE_URL = "${need.pg.url.plugin_connections_test}", APP_REPLICA_TEST_DATABASE_URL = "${need.pg.url.replica_test}" }
 
 # CI's comments job database, with pgvector.
 [recipe.comments-db]
 summary = "PostgreSQL 17 with vector"
-needs = { pg = { use = "pg", major = "17", extensions = ["vector"], user = "postgres", password = "test", databases = ["amoreg_comments_test"] } }
-export = { POSTGRES_URL = "${need.pg.url.amoreg_comments_test}" }
+needs = { pg = { use = "pg", major = "17", extensions = ["vector"], user = "postgres", password = "test", databases = ["app_comments_test"] } }
+export = { POSTGRES_URL = "${need.pg.url.app_comments_test}" }

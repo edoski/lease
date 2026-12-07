@@ -60,8 +60,8 @@ var (
 	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
 	rootFlag  = flag.String("root", "", "the test root; default ~/.lx/l8c (short, for socket paths)")
 	labelFlag = flag.String("label", "", "the activation's label; default dev.lease.test.l8c (Mac), leasel8c (Linux)")
-	eveDir    = flag.String("eve", "", "a scratch checkout of amoreg-eve with apps/server installed")
-	gtmDir    = flag.String("gtm", "", "a scratch checkout of amoreg-gtm, installed")
+	eveDir    = flag.String("eve", "", "a scratch checkout of eve with apps/server installed")
+	gtmDir    = flag.String("gtm", "", "a scratch checkout of gtm, installed")
 	quietDur  = flag.Duration("quiet-for", 4*time.Minute, "the quiet call's length (Daedalus: 4 minutes)")
 	benchN    = flag.Int("bench-n", 300, "ready gets per bench run")
 	benchRuns = flag.Int("bench-runs", 3, "bench runs")
@@ -1154,7 +1154,7 @@ func legEve(t *h) error {
 	id, web, server := kv(out, "LEASE"), kv(out, "WEB"), kv(out, "SERVER")
 	fmt.Printf("  started %s: WEB=%s SERVER=%s %s\n", id, web, server, kv(out, "READY"))
 	key := id[strings.LastIndexByte(id, '-')+1:]
-	homes, _ := filepath.Glob(filepath.Join(t.root, key, "home", "amoreg-eve-sandbox", "*", "home"))
+	homes, _ := filepath.Glob(filepath.Join(t.root, key, "home", "*-sandbox", "*", "home")) // eve's state folder
 	if len(homes) != 1 {
 		return fmt.Errorf("eve's home: %v", homes)
 	}
