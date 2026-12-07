@@ -41,6 +41,8 @@ func TestLoadRefusesUnknownKeysAndRelativePaths(t *testing.T) {
 		"[owner]\nfrom = [\"$LEASE_OWNER\"]\nfrm = []\n",
 		"[owner]\nsources = [\"lease-t3\"]\n",
 		"[pg.bin]\n17 = \"bin\"\n",
+		"[place]\npath = [\"bin\"]\n",
+		"[place]\npeers = [\"-oProxyCommand=x\"]\n",
 	} {
 		os.WriteFile(filepath.Join(string(root), "config.toml"), []byte(bad), 0o600)
 		if _, err := Load(root); err == nil {
@@ -51,6 +53,18 @@ func TestLoadRefusesUnknownKeysAndRelativePaths(t *testing.T) {
 	c, err = Load(root)
 	if err != nil || !c.Acts("t3") || c.Acts("pid") || c.PG.Bin["17"] != "/opt/pg/17/bin" || c.Spawn.DropEnv[0] != "T3CODE_THREAD_ID" {
 		t.Fatalf("Load = %+v %v", c, err)
+	}
+}
+
+// [place] names the peers a declared run may move to, the lease CLI on
+// them (by default where lease setup links it) and this machine's folders
+// for runs placed here.
+func TestPlaceConfig(t *testing.T) {
+	root := core.AbsPath(t.TempDir())
+	os.WriteFile(filepath.Join(string(root), "config.toml"), []byte("[place]\npeers = [\"amoreg-ovh\"]\npath = [\"/opt/ffmpeg-9/bin\"]\n"), 0o600)
+	c, err := Load(root)
+	if err != nil || c.Place.Peers[0] != "amoreg-ovh" || c.Place.Lease != DefaultPeerLease || c.Place.Path[0] != "/opt/ffmpeg-9/bin" {
+		t.Fatalf("%+v %v", c.Place, err)
 	}
 }
 

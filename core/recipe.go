@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"strings"
 
@@ -23,6 +24,19 @@ const (
 // RecipeFile is a parsed lease.toml.
 type RecipeFile struct {
 	Recipes map[string]Recipe
+	Place   []PlaceEntry // by name: the commands that may run on a peer (docs/placement.md)
+}
+
+// PlaceEntry is one [place.<name>] of a lease.toml: a command that may run
+// on a peer machine, and what it needs there. A command no entry matches
+// runs here.
+type PlaceEntry struct {
+	Name    string
+	Match   []string          // the command's words, globs, as the heavy guard reads them (cmdmatch.Match)
+	Tools   map[string]string // tool → the version prefix it needs on the peer: "9", "24."
+	Prepare string            // a shell line run there first, in the checkout: its dependencies
+	With    []string          // inputs outside git it reads, relative to the checkout
+	Fetch   []string          // artefacts brought back, relative to the checkout
 }
 
 type Recipe struct {
@@ -72,6 +86,15 @@ type StepDecl struct {
 type tomlFile struct {
 	Lease  *int                  `toml:"lease"`
 	Recipe map[string]tomlRecipe `toml:"recipe"`
+	Place  map[string]tomlPlace  `toml:"place"`
+}
+
+type tomlPlace struct {
+	Match   string            `toml:"match"`
+	Tools   map[string]string `toml:"tools"`
+	Prepare string            `toml:"prepare"`
+	With    []string          `toml:"with"`
+	Fetch   []string          `toml:"fetch"`
 }
 
 type tomlRecipe struct {
@@ -141,7 +164,40 @@ func ParseRecipes(b []byte) (*RecipeFile, error) {
 		}
 		out.Recipes[name] = r
 	}
+	for _, name := range slices.Sorted(maps.Keys(f.Place)) {
+		e, err := parsePlace(name, f.Place[name])
+		if err != nil {
+			return nil, fmt.Errorf("place %s: %w", name, err)
+		}
+		out.Place = append(out.Place, e)
+	}
 	return out, nil
+}
+
+func parsePlace(name string, tp tomlPlace) (PlaceEntry, error) {
+	e := PlaceEntry{Name: name, Match: strings.Fields(tp.Match), Tools: tp.Tools, Prepare: tp.Prepare, With: tp.With, Fetch: tp.Fetch}
+	if !validName(name) {
+		return e, fmt.Errorf("bad name %q", name)
+	}
+	if len(e.Match) == 0 {
+		return e, errors.New("match names no command")
+	}
+	for _, w := range e.Match {
+		if _, err := path.Match(w, ""); err != nil {
+			return e, fmt.Errorf("match %q: %v", tp.Match, err)
+		}
+	}
+	for t := range e.Tools {
+		if !validName(t) {
+			return e, fmt.Errorf("bad tool name %q", t)
+		}
+	}
+	for _, p := range append(slices.Clone(e.With), e.Fetch...) {
+		if p == "" || path.IsAbs(p) || path.Clean(p) != p || p == "." || p == ".." || strings.HasPrefix(p, "../") {
+			return e, fmt.Errorf("%q is not a clean path inside the checkout", p)
+		}
+	}
+	return e, nil
 }
 
 func parseRecipe(name string, tr tomlRecipe) (Recipe, error) {
