@@ -2,7 +2,6 @@ package hooks
 
 import (
 	"fmt"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/edoski/lease/cmdmatch"
 	"github.com/edoski/lease/core"
 )
 
@@ -46,10 +46,8 @@ func LoadHeavy(file string) (Heavy, error) {
 		if len(cmds) != 1 {
 			return Heavy{}, fmt.Errorf("%s: %q is not one command", file, c)
 		}
-		for _, w := range cmds[0].words {
-			if _, err := path.Match(w, ""); err != nil {
-				return Heavy{}, fmt.Errorf("%s: %q: %v", file, c, err)
-			}
+		if err := cmdmatch.Check(cmds[0].words); err != nil {
+			return Heavy{}, fmt.Errorf("%s: %q: %v", file, c, err)
 		}
 		h.commands = append(h.commands, cmds[0].words)
 	}
@@ -225,47 +223,20 @@ func (g *guard) env(name string) {
 	}
 }
 
-// heavy: argv's program matches a command's first word, and its other words
-// follow in argv in order, with only flags and their values between them
-// (`pnpm --filter web test` is `pnpm test`; `pnpm x --to test` is not). A
-// word matches by glob, whole or by its base name.
+// heavy: argv runs one of the heavy commands (cmdmatch.Match) with no light
+// word.
 func (g *guard) heavy(argv []string) bool {
 	for _, w := range argv[1:] {
 		if slices.Contains(g.h.light, w) {
 			return false
 		}
 	}
-next:
 	for _, c := range g.h.commands {
-		if !wordMatch(c[0], argv[0]) {
-			continue
-		}
-		rest := c[1:]
-		for i := 1; i < len(argv) && len(rest) > 0; i++ {
-			w := argv[i]
-			switch {
-			case wordMatch(rest[0], w):
-				rest = rest[1:]
-			case strings.HasPrefix(w, "-"):
-			case strings.HasPrefix(argv[i-1], "-") && !strings.Contains(argv[i-1], "="):
-				// a flag's value
-			default:
-				continue next
-			}
-		}
-		if len(rest) == 0 {
+		if cmdmatch.Match(c, argv) {
 			return true
 		}
 	}
 	return false
-}
-
-func wordMatch(glob, w string) bool {
-	if ok, _ := path.Match(glob, w); ok {
-		return true
-	}
-	ok, _ := path.Match(glob, base(w))
-	return ok
 }
 
 var builtinRunner = map[string]bool{"exec": true, "command": true, "eval": true}
