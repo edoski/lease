@@ -7,8 +7,9 @@ on:
   pull_request:
     paths-ignore: ['docs/**/*.md', 'README.md', 'AGENTS.md']
 
-# A newer push to a pull request cancels the run it replaces; main's runs
-# queue instead, so each merge still gets its 10,000 seeds.
+# A newer push to a pull request cancels the run it replaces. On main a
+# running run finishes, and of the merges queued behind it only the newest
+# runs: GitHub keeps one pending run per group.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
