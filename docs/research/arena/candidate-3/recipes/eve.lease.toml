@@ -1,4 +1,4 @@
-# amoreg-eve/lease.toml: how lease runs eve's own runtimes on an agent machine.
+# eve/lease.toml: how lease runs eve's own runtimes on an agent machine.
 # eve stays its own supervisor (`pnpm -s sandbox`); lease grants ports, a state
 # home, scratch and a mark, and eve reads them through LEASE_* (the grant seam).
 lease = 1
@@ -37,4 +37,4 @@ out = { DOOR = "${json:/doorUrl}" }
 summary = "CI's pgvector Postgres 16 for the plugins suite"
 use = "pg"
 with = { major = 16, ext = ["vector"], user = "postgres", password = "test", databases = ["plugin_connections_test", "replica_test"], class = "scratch" }
-out = { PLUGIN_CONNECTION_TEST_DATABASE_URL = "${url:plugin_connections_test}", AMOREG_REPLICA_TEST_DATABASE_URL = "${url:replica_test}" }
+out = { PLUGIN_CONNECTION_TEST_DATABASE_URL = "${url:plugin_connections_test}", APP_REPLICA_TEST_DATABASE_URL = "${url:replica_test}" }

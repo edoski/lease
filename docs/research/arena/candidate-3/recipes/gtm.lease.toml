@@ -1,4 +1,4 @@
-# amoreg-gtm/lease.toml. gtm's sandbox CLI stays the runtime; lease grants the
+# gtm/lease.toml. gtm's sandbox CLI stays the runtime; lease grants the
 # root, the ports and WorkOS's fixed redirect port, one holder at a time.
 lease = 1
 

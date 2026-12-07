@@ -11,7 +11,7 @@ Goal: the ideal first-principles architecture for `lease`, a machine-level, proj
   - owners and graded release (stop, shed, delete);
   - one opt-in quiet slot, plus the machine load stamped on every result.
 - **Providers, outside the core:** Docker and VMs, and Postgres.
-- **Recipes, one per repo:** eve, gtm, the practice host, logbook environments and the amoreg-check demo.
+- **Recipes, one per repo:** eve, gtm, the practice host, logbook environments and the check demo.
 - **Out:**
   - a browser kind, warm browsers and Playwright pins;
   - the tool-cache API, views and a standalone scratch kind;
@@ -46,6 +46,6 @@ Goal: the ideal first-principles architecture for `lease`, a machine-level, proj
 - **The real constraint is the cloud fixer.** It runs eve's sandbox without `lease`, not pinned to any eve commit, and with two sandboxes at once. So eve's sandbox must keep working standalone.
 - **The end state:** eve takes its ports, its state folder and its memory budget from whoever starts it, and 637 lines of agent-only guards move from eve into `lease`.
 - **Optional production gains**, separate from `lease`:
-  - no instance 0 in Academy production, saving 0.6 to 0.9 GB and about $6 to $9 a month;
+  - no instance 0 in Academy production, saving 0.6 to 0.9 GB of memory;
   - fixed container ports.
 - **Parity harness:** a local Railway-like container, the same learner sessions replayed, the lifecycle scripted, three runs each.

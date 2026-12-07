@@ -5,7 +5,7 @@ Load: Mac 1-minute load 12.8 to 15.7, memory free 86%. VM load 0.18 to 0.23. Eve
 
 ## Which schema
 
-eve's real one, `origin/dev` at `ced317e0`, exported with `git archive` (`packages/database`, `packages/platform-shared`) and mounted read-only. The checkout was not touched.
+eve's real one, `origin/dev` as in E1, exported with `git archive` (`packages/database`, `packages/platform-shared`) and mounted read-only. The checkout was not touched.
 
 - **eve's migration journal does not replay from an empty database (measured).** Entry 0021 runs `ALTER TABLE "QuizSubmission" ADD COLUMN "metadata"`, but no migration file creates that table; only the Drizzle schema (`src/schema/quiz.ts`) defines it. The error is `relation "QuizSubmission" does not exist`. Replaying all 98 `.sql` files in filename order fails earlier, on the dev seed in `0013_add_global_admin_dev.sql` (`GlobalAdmin_userId_User_id_fk`). So `db:migrate` cannot build a fresh test database.
 - So "fresh" here means CI's recipe for disposable databases (`.github/workflows/ci.yml`, "Initialize disposable governance database"): `CREATE EXTENSION IF NOT EXISTS vector`, then `drizzle-kit push --force`, with `drizzle-kit@0.31.10 drizzle-orm@0.45.2 postgres@3.4.4` as CI pins them. `@repo/shared` is linked to the exported `platform-shared`.

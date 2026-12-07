@@ -1,6 +1,6 @@
 # Review 1 of `docs/design.md` (30 Nov 2026)
 
-Goal: break the design of `lease` before anything is built. The reviewer read the design, `AGENTS.md`, the brief's rulings, the recipes, lane A, lane D, E1 to E6, and eve's `origin/dev` (`7727c9b3b`) and gtm's `origin/main`.
+Goal: break the design of `lease` before anything is built. The reviewer read the design, `AGENTS.md`, the brief's rulings, the recipes, lane A, lane D, E1 to E6, and eve's `origin/dev` and gtm's `origin/main` on 30 Nov.
 
 **VERIFIED** means confirmed in code, in the design's own text, or by a run on Edo's Mac (macOS 27, 30 Nov). **INFERRED** means reasoned from those facts. Findings are ordered hardest first within each severity.
 
@@ -30,7 +30,7 @@ Counts: 2 blockers, 14 majors, 10 minors.
 
 Scenario: stage 1 lands. A thread settles, so its sandbox lease sheds and runs `pnpm -s sandbox stop`, which now writes no marker. The thread reopens, `get` resumes, and eve's `up` starts clean. The data that the graceful-stop hook exists to keep (§2.2, E5) is lost at every shed, and ports move at every resume (F4). The Academy runs the same path: `academy down` calls `cli stop` (`academyStack.ts:588`) and `academy up` resumes instance 0, so the next pin bump changes production behaviour.
 
-`strayInstalls.ts` is misfiled the same way. It refuses an `up` with a stray pnpm install, after the 24 Nov "Malformed source PDF identity" incident. Nothing in `lease` replaces it.
+`strayInstalls.ts` is misfiled the same way. It refuses an `up` with a stray pnpm install, after a 24 Nov incident. Nothing in `lease` replaces it.
 
 **Fix:** move `resume.ts` and `strayInstalls.ts` to the "Keeps" column. Before deleting any other file, re-derive the agent-only list from what each file does, not from its name.
 
@@ -128,7 +128,7 @@ The design says `lease` contains `academy up` "like any launcher's daemons" (§9
 
 ### 14. Stage 2 needs the same no-systemd backend that §9.2 rejects for production (major, VERIFIED in code)
 
-The fixer box is `FROM node:24-bookworm` with `tini` as PID 1 (`scripts/fixer/box/Dockerfile`), so there is no systemd user manager and no socket activation. §9.2 rejects `lease` in production because "Railway containers have no systemd, so it would need a third platform backend". Stage 2 builds exactly that, and the design does not say what starts the daemon there. The box also runs two sandboxes as two users (`fixer-tests`, `fixer-judge`), so there are two daemons with the same port band. Every user switch starts from `env -i`, which drops `LEASE_OWNER`. `sandbox.sh read` refuses any path outside `$HOME/.local/state/amoreg-eve-sandbox/`, which breaks once the state home moves to `~/.lease/<key>/home`.
+The fixer box is `FROM node:24-bookworm` with `tini` as PID 1 (`scripts/fixer/box/Dockerfile`), so there is no systemd user manager and no socket activation. §9.2 rejects `lease` in production because "Railway containers have no systemd, so it would need a third platform backend". Stage 2 builds exactly that, and the design does not say what starts the daemon there. The box also runs two sandboxes as two users (`fixer-tests`, `fixer-judge`), so there are two daemons with the same port band. Every user switch starts from `env -i`, which drops `LEASE_OWNER`. `sandbox.sh read` refuses any path outside `$HOME/.local/state/eve-sandbox/`, which breaks once the state home moves to `~/.lease/<key>/home`.
 
 **Fix:** state stage 2's real scope (a Linux backend without systemd, an explicit `lease daemon` started by `run.sh`, one daemon per user with disjoint bands, the `sandbox.sh` and `guard.ts` changes) and size it. Or keep the fixer on its own mechanism until stage 3 separates it.
 
@@ -140,7 +140,7 @@ Lane D measured that `academy up` executes `owner`, `inventory`, `resume`, `star
 
 ### 16. Stage 4's gate depends on teammates installing Edo's private tool (major, INFERRED)
 
-Stage 4's check requires that "every user of the dev sandboxes (agents, the fixer, teammates) has `lease`". `lease` is private (`edoski/lease`), and the brief's ruling says "agents only, no human surface". Teammates running `lease setup` and `lease get sandbox` by hand is a human surface. It also makes Amoreg's eve depend on a personal repo, and agents cannot verify the check.
+Stage 4's check requires that "every user of the dev sandboxes (agents, the fixer, teammates) has `lease`". `lease` is private (`edoski/lease`), and the brief's ruling says "agents only, no human surface". Teammates running `lease setup` and `lease get sandbox` by hand is a human surface. It also makes a work repo depend on a personal repo, and agents cannot verify the check.
 
 **Fix:** either keep a lease-less self-grant path in eve's dev sandbox for humans (lane D's Option 3), or get Edo's explicit ruling that eve's dev sandbox requires `lease` for everyone.
 

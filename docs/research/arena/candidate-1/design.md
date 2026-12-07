@@ -48,7 +48,7 @@ The smallest design that meets the goal, in one sentence: **one Go daemon owns a
 | Owner sources | Out-of-process phase oracles; `lease-t3` is the first | Child processes of `leased`, restarted on exit | The platform's code, release cadence and schema stay out of the core; a crashed source means `unknown`, which keeps everything |
 | Platform | ~11 OS operations, one file set per OS | In `leased` | Everything above it is the same pure code on both machines |
 
-**What the core knows:** leases, owners as opaque URIs, four phases, four resource kinds (unit, port, dir, external object), steps (service or task), probes, one quiet grant. Nothing about T3, Claude, eve, gtm, Amoreg, Postgres flags or Docker flags.
+**What the core knows:** leases, owners as opaque URIs, four phases, four resource kinds (unit, port, dir, external object), steps (service or task), probes, one quiet grant. Nothing about T3, Claude, eve, gtm, the company, Postgres flags or Docker flags.
 
 **The three ideas that make it small.**
 
@@ -292,7 +292,7 @@ lease: missing: pg needs --major; next: lease up pg --major 16|17|18
 lease: missing: tool postgres-18 is not set on this machine (~/.config/lease/machine.toml); next: tell Edo, the recipe needs PostgreSQL 18
 lease: no-recipe: ~/.t3/worktrees/eve/t3-ab12 has no lease.toml with stack "sandbox"; next: lease up sandbox --recipe origin/dev
 lease: start-failed: sandbox/up exited 1 after 3.2s; next: lease logs sandbox up
-| Error: Cannot find module '@amoreg/platform-shared'
+| Error: Cannot find module '@app/platform-shared'
 lease: not-ready: dev/web gave no answer at http://localhost:21003/api/health in 120s; next: lease logs dev web
 lease: foreign: port 21003 answers from pid 4411 (node), not from lease k3p9qz; next: lease why 21003
 lease: refused: port 5173 is held by lease m2x8ra (sandbox, "Iris verify"); next: lease up m2x8ra, or drop --web
@@ -524,7 +524,7 @@ deadline = "600s"
 
 gtm honours `XDG_STATE_HOME` (measured, `sandbox.ts` 89-92), and keeps its seed cache at `dirname(root)/seed-cache` (measured, `seed-cache.ts` 76). The recipe links that folder to the machine's existing one, so a lease's sandbox stays warm (lane A F11: 357 s cold). gtm starts PostgreSQL 18 (`POSTGRES_MAJOR = "18"`, measured) from `--pg-bin`, which the recipe fills with `${tool.postgres-18}`. On OVH, which has only 17 (measured), `lease up sandbox` refuses with `missing: tool postgres-18` instead of running the wrong major. The `workos` stack claims port 5173, the one WorkOS redirect, so a second claim names its holder.
 
-### 7.3 pronta (a non-Amoreg project in `~/dev`)
+### 7.3 pronta (a personal project in `~/dev`)
 
 pronta runs PostgreSQL 17 by hand on port 54329 with `initdb` from `PATH` and its socket in `/tmp` (measured, `scripts/db.sh`), and its e2e suite on port 3140 (measured, `e2e/support/env.ts`). It already reads `DATABASE_URL`, `TEST_DATABASE_URL`, `E2E_DATABASE_URL`, `E2E_PORT`, `STORAGE_DIR` and `APP_URL` from env (measured). So the recipe needs no code change: `lease up dev` gives a Next dev server and a database; `lease run --stack e2e -- pnpm e2e` gives one call its own port and database. Its e2e storage folder sits in `os.tmpdir()` (measured), which is the call's own `TMPDIR`, so two e2e runs no longer share it.
 

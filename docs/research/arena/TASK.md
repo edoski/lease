@@ -12,9 +12,9 @@ Goal: the long-term ideal architecture for `lease`, a machine-level, project-agn
 
 - **The core is written in Go.**
 - **No machine-wide memory-capping logic** unless it is proven necessary. Edo does not want `lease` overcomplicated. Note one fact from lane C: on Linux, processes `lease` starts leave T3's agent slice, which has a memory cap. If your design moves processes out of a capped group, say exactly what protection is lost and what the cheapest proof of need would be. Do not add cap logic by default.
-- **The Academy split is not part of the plan.** Production (Railway, the Academy, the academy-dev droplet) and the cloud fixer (Railway's on-demand machines, run by Hawk) must behave exactly as today, and eve's sandbox must keep working without `lease`.
+- **The Academy split is not part of the plan.** Production (Railway, the Academy, the academy-dev droplet) and the cloud fixer (Railway's on-demand machines, run by a triage bot) must behave exactly as today, and eve's sandbox must keep working without `lease`.
 - **Agents only.** No human surface.
-- **Project-agnostic, and below the agent tools.** The core contains no project, Amoreg, T3 or agent-provider names. T3 support is first-class, through a plug-in.
+- **Project-agnostic, and below the agent tools.** The core contains no project, company, T3 or agent-provider names. T3 support is first-class, through a plug-in.
 - **Scope is what lane A's evidence supports.** Add nothing else, and if you cut something lane A kept, argue it.
 - **Lightweight and exact.** Never slower than an agent doing it by hand. Agents get exactly the kind, version and size they ask for.
 - Facts about the OVH box that are still unknown (its filesystem, Docker access, the `/tmp` quota) are being checked now. Design so that each one is a configuration choice, not an architectural fork.
@@ -35,7 +35,7 @@ Your folder: `arena/candidate-<N>/` (N is in your kickoff). Write `design.md` th
 6. **The platform interface:** the minimal OS-specific operations, implemented once for macOS and once for Linux. Include what T3's systemd scopes on Linux force.
 7. **Worked examples:**
    - recipes for eve and gtm;
-   - a recipe for one of Edo's non-Amoreg projects in `~/dev` (pick one that needs a database or a server, and read its repo);
+   - a recipe for one of Edo's personal projects in `~/dev` (pick one that needs a database or a server, and read its repo);
    - a recipe for one public open-source stack you did not design for, such as a Rails app with Postgres and Redis, or a Django app with Celery.
    For each, count the lines and confirm zero core changes.
 8. **Mapping to evidence:** every in-scope failure class in lane A, and the mechanism that prevents it. Name anything left unprevented.

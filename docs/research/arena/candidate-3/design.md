@@ -301,7 +301,7 @@ lease: toolchain: no Postgres 16 with vector on this machine (config pg.toolchai
 lease: waiting: pg-7m2q still building its template after 110s; next: rerun the same command (it resumes the wait)
 lease: waiting: quiet is held by a run of t3:91ab (a91c) for 6m12s; next: rerun with run_in_background
 lease: failed: sandbox-q8rt: pnpm -s sandbox up exited 1 after 3.2s; next: lease logs sandbox-q8rt
-| Error: Cannot find module '@amoreg/platform-shared'
+| Error: Cannot find module '@app/platform-shared'
 lease: foreign: port 21512 (web) of dev-q2w3 answers from pid 4411 (node), not from the lease; next: lease why 21512
 lease: capacity: port band 20000-29999 has 3 free ports, dev needs 4; next: lease ls --all
 lease: daemon: no answer on /Users/edo/.local/state/lease/d.sock after 2s; next: lease doctor
@@ -337,7 +337,7 @@ A builder's whole session: about 300 tokens of `lease` output plus a skill of at
 $ lease get test-db
 LEASE=test-db-7m2q
 PLUGIN_CONNECTION_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:21433/plugin_connections_test
-AMOREG_REPLICA_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:21433/replica_test
+APP_REPLICA_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:21433/replica_test
 READY=0.7s LOAD=0.81
 $ lease run test-db -- pnpm --filter plugins test
 …
@@ -611,7 +611,7 @@ Every IN failure class in lane A, and the mechanism that prevents it.
 | gtm's sandbox CLI, one sandbox per checkout | gtm's CLI plus a seam: a granted root and ports. Any number of sandboxes per checkout, as `lease` gives each its own root. |
 | The logbook's environments, `$L proc start`, its kill guard and release hooks | The logbook calls `lease get <recipe>` and `lease exec`. Its kill guard, release hooks and environment registry are deleted. |
 | Hand-made Postgres clusters, containers, Colima profiles, state homes | Nothing is adopted silently. `lease doctor --inventory` lists them, read only. Edo says what goes. |
-| amoreg-check's demo | A recipe in amoreg-check (fixed ports 3000, 5173 and 55439 as `fixed_ports`). |
+| The check demo | A recipe in the check demo's repo (fixed ports 3000, 5173 and 55439 as `fixed_ports`). |
 
 ### 9.2 What changes in eve and gtm, and why production and the fixer stay identical
 

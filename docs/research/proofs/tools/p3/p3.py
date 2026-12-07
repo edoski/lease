@@ -8,10 +8,10 @@ def state(): return json.load(open(f'{R}/state.json'))
 def pids(st): return {s['name']: s['pid'] for s in st['services']}
 def psql(sql, port):
     env = dict(os.environ, PGPASSWORD=open(f'{R}/postgres/password').read().strip())
-    r = subprocess.run(['psql','-h','127.0.0.1','-p',str(port),'-U','sandbox','-d','amoreg_sandbox_state','-Atc',sql],capture_output=True,text=True,env=env)
+    r = subprocess.run(['psql','-h','127.0.0.1','-p',str(port),'-U','sandbox','-d','app_sandbox_state','-Atc',sql],capture_output=True,text=True,env=env)
     return r.stdout.strip() or ('ERR '+r.stderr.strip()[:80])
 def me(port, cookie_name, token):
-    req = urllib.request.Request(f'http://127.0.0.1:{port}/api/amoreg/auth/me', headers={'cookie': f'{cookie_name}={token}'})
+    req = urllib.request.Request(f'http://127.0.0.1:{port}/api/app/auth/me', headers={'cookie': f'{cookie_name}={token}'})
     try: return urllib.request.urlopen(req, timeout=5).status
     except urllib.error.HTTPError as e: return e.code
     except Exception as e: return 'ERR '+type(e).__name__
@@ -23,9 +23,9 @@ def snap(st, tokens):
     cn = cookie_name(srv)
     return {
       'pids': pids(st),
-      'threads': psql('select count(*) from amoreg_orch_v2.orchestration_v2_projection_threads', pg),
-      'chat_threads': psql('select count(*) from amoreg_state.amoreg_chat_threads', pg),
-      'auth_sessions': psql('select count(*) from amoreg_orch_v2.auth_sessions', pg),
+      'threads': psql('select count(*) from app_orch_v2.orchestration_v2_projection_threads', pg),
+      'chat_threads': psql('select count(*) from app_state.app_chat_threads', pg),
+      'auth_sessions': psql('select count(*) from app_orch_v2.auth_sessions', pg),
       'signins': {k: me(srv, cn, v['token']) for k, v in tokens.items()},
       'signing_key_inode': os.stat(f'{R}/home/userdata/secrets/server-signing-key.bin').st_ino if os.path.exists(f'{R}/home/userdata/secrets/server-signing-key.bin') else None,
       'home_inode': os.stat(f'{R}/home').st_ino if os.path.exists(f'{R}/home') else None,
