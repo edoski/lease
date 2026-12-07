@@ -1,43 +1,57 @@
-// Package place decides where a `lease run --place` runs: here, or on a peer
-// machine whose lease the CLI reaches over ssh (docs/placement.md). It is a
-// prototype behind the flag: pure, so the rule is tested without machines.
+// Package place decides where a `lease run` of a command a lease.toml
+// declares in [place] runs: here, or on a peer machine whose lease the CLI
+// reaches over ssh (docs/placement.md). It is pure: the CLI reads the
+// machines, this package weighs them.
 package place
 
 import (
 	"fmt"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 )
 
-// Machine is one machine as placement reads it: what its `lease ls --all`
-// says, and the version of each tool the job named.
-type Machine struct {
-	Name  string
-	Err   string // why it could not be read; the rest is then empty
-	Cores int
-	Load1 float64
-	Busy  float64 // the sampler's busy cores; -1 when it printed none
-	Avail float64 // GiB available
-	Floor float64 // GiB
-	Low   bool    // the memory floor holds new work back
-	Quiet Quiet
-	Tools map[string]string // tool → its version, "" when missing
+// State is one machine as its daemon reads it now (wire.OpMachine).
+type State struct {
+	Cores int     `json:"cores"`
+	Load1 float64 `json:"load1"`
+	Busy  float64 `json:"busy"`      // the sampler's busy cores over its last second; -1 when it read none
+	Avail float64 `json:"avail_gib"` // available memory, GiB
+	Floor float64 `json:"floor_gib"` // the memory floor, GiB; 0 for none
+	Low   bool    `json:"low"`       // the floor holds new work back
+	Quiet Quiet   `json:"quiet,omitempty"`
 }
 
-// Quiet is what the machine's quiet queue does to a new plain run.
+// Quiet is what the machine's quiet queue does to a new plain run (design §4.4).
 type Quiet string
 
 const (
-	QuietNone     Quiet = ""         // nothing held, nothing draining
-	QuietWaiting  Quiet = "waiting"  // queued only: a plain run waits at most one 30 s window
+	QuietNone     Quiet = ""         // nothing held, nothing queued
+	QuietWaiting  Quiet = "waiting"  // queued only: a plain run waits at most the head's 30 s window
 	QuietDraining Quiet = "draining" // the head drains the machine: a plain run waits until it ends
 	QuietHeld     Quiet = "held"     // a timing run holds the machine: a plain run waits for its hold
 )
 
-// Job is what the command, or its recipe, declares about itself.
+// Machine is one machine as placement weighs it: its state, the version
+// of each tool the job named, and the job's past runs there.
+type Machine struct {
+	State
+	Name  string
+	Err   string            // why it could not be read; the rest is then empty
+	Tools map[string]string // tool → its version, "" when missing
+	Runs  []Run             // the entry's past runs there
+}
+
+// Run is one past run of a place entry on a machine: how long it ran, and
+// the machine's 1-minute load per core when it opened.
+type Run struct {
+	Ran  float64 `json:"ran"`
+	Load float64 `json:"load"`
+}
+
+// Job is a run as its place entry declares it.
 type Job struct {
 	Stay  string            // why it must run here; "" when it may move
 	Tools map[string]string // tool → the version prefix it needs ("9", "24.")
@@ -52,24 +66,33 @@ type Decision struct {
 	Why   string
 }
 
-// Margin is how many more free cores a peer must have than here before a
-// job moves: about one core-minute of a 30 s move (docs/placement.md), and
-// it keeps two near-equal machines from trading jobs on noise.
-const Margin = 2.0
+const (
+	// Margin is how many more free cores a peer must have than here before
+	// a job moves on free cores alone: it keeps two near-equal machines from
+	// trading jobs on noise.
+	Margin = 2.0
+	// MoveCost is a move's own time in seconds: deciding, syncing a warm
+	// checkout and its dependencies, and fetching (docs/placement.md).
+	MoveCost = 5.0
+	// Gain is the share of here's predicted time a peer must save, beyond
+	// MoveCost, for a job to move on its history.
+	Gain = 0.1
+	// Seen is how many past runs near a load a prediction needs.
+	Seen = 3
+	// Near is how far, in load per core, a past run's load may be from now
+	// and still predict this run.
+	Near = 0.25
+)
 
 // Free is the machine's idle cores: its cores less the larger of its
 // 1-minute load and the sampler's busy cores.
-func (m Machine) Free() float64 {
-	used := m.Load1
-	if m.Busy > used {
-		used = m.Busy
-	}
-	return float64(m.Cores) - used
+func (m State) Free() float64 {
+	return float64(m.Cores) - math.Max(m.Load1, m.Busy)
 }
 
-// waits is why a new plain run from outside every call's tree would wait
+// Waits is why a new plain run from outside every call's tree would wait
 // on m now, or "".
-func (m Machine) waits() string {
+func (m State) Waits() string {
 	switch {
 	case m.Low:
 		return fmt.Sprintf("memory %.1f GiB below its floor %.1f GiB", m.Avail, m.Floor)
@@ -81,12 +104,36 @@ func (m Machine) waits() string {
 	return ""
 }
 
+// Predict is how long the job would run on m now: the median of its past
+// runs there whose load per core was within Near of m's now; false with
+// fewer than Seen of them.
+func (m Machine) Predict() (float64, bool) {
+	if m.Cores == 0 {
+		return 0, false
+	}
+	now := m.Load1 / float64(m.Cores)
+	var near []float64
+	for _, r := range m.Runs {
+		if math.Abs(r.Load-now) <= Near {
+			near = append(near, r.Ran)
+		}
+	}
+	if len(near) < Seen {
+		return 0, false
+	}
+	slices.Sort(near)
+	if n := len(near); n%2 == 0 {
+		return (near[n/2-1] + near[n/2]) / 2, true
+	}
+	return near[len(near)/2], true
+}
+
 // unfit is why the job cannot run on peer p, or "".
 func unfit(job Job, here, p Machine) string {
 	if p.Err != "" {
 		return p.Err
 	}
-	if w := p.waits(); w != "" {
+	if w := p.Waits(); w != "" {
 		return w
 	}
 	for _, t := range slices.Sorted(maps.Keys(job.Tools)) {
@@ -101,9 +148,11 @@ func unfit(job Job, here, p Machine) string {
 	return ""
 }
 
-// Decide places job. Here is preferred: a move costs a sync and a stream, so
-// a job moves only when here would make it wait, or leave it short of cores
-// that a fit peer has by Margin more.
+// Decide places job (docs/placement.md, the rule). Here is preferred: a
+// move costs a sync and a stream, and a calm Mac runs a suite faster than
+// OVH. A job moves when here would make it wait, when its history predicts
+// a fit peer finishes it sooner, or, with too little history, when here is
+// short of its cores and a fit peer has Margin more free.
 func Decide(job Job, here Machine, peers []Machine) Decision {
 	stay := func(why string) Decision { return Decision{Where: here.Name, Why: why} }
 	if job.Stay != "" {
@@ -125,16 +174,19 @@ func Decide(job Job, here Machine, peers []Machine) Decision {
 	if len(not) > 0 {
 		besides = "; not " + strings.Join(not, ", not ")
 	}
-	if len(fit) == 0 {
-		return stay("stays: no peer fits" + besides)
+	move := func(p Machine, why string) Decision {
+		return Decision{Where: p.Name, Moved: true, Why: why + besides}
 	}
 	if job.Want != "" {
 		for _, p := range fit {
 			if p.Name == job.Want {
-				return Decision{Where: p.Name, Moved: true, Why: fmt.Sprintf("asked for (--place %s; %s, here %s)", p.Name, p.loadText(), here.loadText())}
+				return move(p, fmt.Sprintf("asked for (--place %s; %s, here %s)", p.Name, p.loadText(), here.loadText()))
 			}
 		}
 		return stay("stays: " + job.Want + " does not fit" + besides)
+	}
+	if len(fit) == 0 {
+		return stay("stays: no peer fits" + besides)
 	}
 	best := fit[0]
 	for _, p := range fit[1:] {
@@ -142,65 +194,60 @@ func Decide(job Job, here Machine, peers []Machine) Decision {
 			best = p
 		}
 	}
-	if w := here.waits(); w != "" {
-		return Decision{Where: best.Name, Moved: true, Why: fmt.Sprintf("here would wait: %s; %s runs it now (%s)%s", w, best.Name, best.loadText(), besides)}
+	if w := here.Waits(); w != "" {
+		return move(best, fmt.Sprintf("here would wait: %s; %s runs it now (%s)", w, best.Name, best.loadText()))
 	}
-	need := job.Cores
-	if need < 1 {
-		need = 1
+	if th, ok := here.Predict(); ok {
+		fastest, tf := -1, 0.0
+		for i, p := range fit {
+			if t, ok := p.Predict(); ok && (fastest < 0 || t < tf) {
+				fastest, tf = i, t
+			}
+		}
+		if fastest >= 0 {
+			p := fit[fastest]
+			why := fmt.Sprintf("its runs predict %.0fs here at %s, %.0fs on %s at %s", th, here.loadText(), tf, p.Name, p.loadText())
+			if tf+MoveCost < th*(1-Gain) {
+				return move(p, why)
+			}
+			return stay(why + besides)
+		}
 	}
+	need := math.Max(job.Cores, 1)
 	if here.Free() >= need {
 		return stay(fmt.Sprintf("here has %.1f free cores for its %.1f (%s)%s", here.Free(), need, here.loadText(), besides))
 	}
 	if best.Free()-here.Free() >= Margin {
-		return Decision{Where: best.Name, Moved: true, Why: fmt.Sprintf("here has %.1f free cores for its %.1f (%s); %s has %.1f (%s)%s", here.Free(), need, here.loadText(), best.Name, best.Free(), best.loadText(), besides)}
+		return move(best, fmt.Sprintf("here has %.1f free cores for its %.1f (%s); %s has %.1f (%s)", here.Free(), need, here.loadText(), best.Name, best.Free(), best.loadText()))
 	}
 	return stay(fmt.Sprintf("here is short (%.1f free for %.1f) but %s is not %g cores freer (%.1f)%s", here.Free(), need, best.Name, Margin, best.Free(), besides))
 }
 
-func (m Machine) loadText() string {
+func (m State) loadText() string {
 	return fmt.Sprintf("load %.1f/%d", m.Load1, m.Cores)
 }
 
-var (
-	reCPU   = regexp.MustCompile(`(?m)^cpu: ([0-9.]+)/(\d+) cores busy`)
-	reLoad  = regexp.MustCompile(`(?m)^load: ([0-9.]+)/(\d+)`)
-	reMem   = regexp.MustCompile(`(?m)^memory: ([0-9.]+) GiB available, floor ([0-9.]+) GiB(; new work)?`)
-	reQuiet = regexp.MustCompile(`(?m)^quiet: \S+ (held|waiting)([^\n]*)`)
-	reVer   = regexp.MustCompile(`\d+(\.\d+)+`)
-)
-
-// Read is a machine as its `lease ls --all` text says. The text is the
-// prototype's source; the build reads a structured state op (docs/placement.md).
-func Read(name, ls string) Machine {
-	m := Machine{Name: name, Busy: -1, Tools: map[string]string{}}
-	l := reLoad.FindStringSubmatch(ls)
-	if l == nil {
-		m.Err = "its lease printed no load"
-		return m
+// Summary is a peer in one line, as `lease ls --all` prints it.
+func (m Machine) Summary() string {
+	if m.Err != "" {
+		return "peer " + m.Name + ": " + m.Err
 	}
-	m.Load1, _ = strconv.ParseFloat(l[1], 64)
-	m.Cores, _ = strconv.Atoi(l[2])
-	if c := reCPU.FindStringSubmatch(ls); c != nil {
-		m.Busy, _ = strconv.ParseFloat(c[1], 64)
+	s := fmt.Sprintf("peer %s: %s", m.Name, m.loadText())
+	if m.Busy >= 0 {
+		s += fmt.Sprintf(", cpu %.1f/%d cores busy", m.Busy, m.Cores)
 	}
-	if mm := reMem.FindStringSubmatch(ls); mm != nil {
-		m.Avail, _ = strconv.ParseFloat(mm[1], 64)
-		m.Floor, _ = strconv.ParseFloat(mm[2], 64)
-		m.Low = mm[3] != ""
+	if m.Floor > 0 {
+		s += fmt.Sprintf(", memory %.1f GiB available, floor %.1f GiB", m.Avail, m.Floor)
 	}
-	for _, q := range reQuiet.FindAllStringSubmatch(ls, -1) {
-		switch {
-		case q[1] == "held":
-			m.Quiet = QuietHeld
-		case strings.Contains(q[2], "draining") && m.Quiet != QuietHeld:
-			m.Quiet = QuietDraining
-		case m.Quiet == QuietNone:
-			m.Quiet = QuietWaiting
-		}
+	if w := m.Waits(); w != "" {
+		s += "; plain runs wait there: " + w
+	} else if m.Quiet == QuietWaiting {
+		s += "; a timing run waits there"
 	}
-	return m
+	return s
 }
+
+var reVer = regexp.MustCompile(`\d+(\.\d+)+`)
 
 // Version is the first dotted number in a tool's version output: "9.0.2"
 // from "ffmpeg version 9.0.2 Copyright…", "24.19.0" from "v24.19.0".
