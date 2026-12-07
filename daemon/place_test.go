@@ -56,9 +56,9 @@ func TestAPlacedRunsLineNamesItsEntryOriginAndLoad(t *testing.T) {
 	l.run()
 	l.cmd.Exit(0)
 	code := 1
-	l.cli.Exit(0)
-	l.send(wire.Request{ID: 3, Op: wire.OpEnd, Code: &code})
+	l.send(wire.Request{ID: 3, Op: wire.OpEnd, Code: &code}) // while its CLI lives: a gone CLI ends the call without a code
 	l.reply(5*time.Second, "end")
+	l.cli.Exit(0)
 	got := histLines(t, r.root, 1)[string(l.id)]
 	if got.Place != "studio-test" || got.From != "edos-macbook" || got.Load != 0.125 || got.Outcome != "ran" || got.Exit == nil || *got.Exit != 1 {
 		t.Fatalf("%+v", got)
