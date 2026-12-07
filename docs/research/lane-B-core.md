@@ -59,7 +59,7 @@ Liveness (each must eventually hold, with no clock):
 - **L2 Crash convergence.** After a crash at any point, the first reconcile pass makes the journal and the world agree. A marked object with no live lease record is destroyed only if the owner recorded in its mark has `ended`. Otherwise it is adopted.
 - **L3 No wait on the dead.** Every acquire returns ready, or a cause, within its deadline. A queue ticket or slot is tied to a live connection or a kernel lock, never to a process that has already died.
 
-These nine replace v1's I1 to I15. Each v1 invariant is either one of them, a type rule (v1 I10's socket paths, I13's "no pid in an agent owner") or a Mac or Amoreg detail that moves into a recipe or provider (inferred, checked row by row in §6).
+These nine replace v1's I1 to I15. Each v1 invariant is either one of them, a type rule (v1 I10's socket paths, I13's "no pid in an agent owner") or a Mac or work-repo detail that moves into a recipe or provider (inferred, checked row by row in §6).
 
 ## 2. The plugin boundary
 
@@ -173,7 +173,7 @@ The failure classes in REPORT §5, and what catches each:
 
 **Change:**
 
-1. **Coupling.** `Owner` hardcodes T3 threads, Claude sessions and `human "edo"`. `decide` rows 7 to 13 name T3 states. `runtime.kind` is `"eve" | "gtm" | "check-demo"`. Then there are `com.amoreg.lease`, `pins.toml`, `who: "edo"` and the reserved Amoreg ports. That breaks the brief's project-agnostic and below-T3 rules. → Use opaque owner URIs and provider phases (§3), a generic `external` step, and reserved ports and pins as config or a `pin:` provider.
+1. **Coupling.** `Owner` hardcodes T3 threads, Claude sessions and `human "edo"`. `decide` rows 7 to 13 name T3 states. `runtime.kind` is `"eve" | "gtm" | "check-demo"`. Then there are `com.example.lease`, `pins.toml`, `who: "edo"` and the work repos' reserved ports. That breaks the brief's project-agnostic and below-T3 rules. → Use opaque owner URIs and provider phases (§3), a generic `external` step, and reserved ports and pins as config or a `pin:` provider.
 2. **Mac only.** launchd, a Swift `lease-sys`, kqueue and `KERN_PROCARGS2` are the whole plumbing, and Linux is now required. → Add a host adapter. On Linux, cgroups per transient unit remove nonce scanning and make stops exact (`cgroup.kill`). They also answer the U0-f question, because leased units are never in T3's cgroup (inferred).
 3. **Runtime.** A Node CLI (28 ms cold, measured) plus a Swift helper → one Go or Rust binary (3.6 ms, measured). §12.1's reasons against option E (porting the TS logic, a shell guard that can't read SQLite, a Go hook edge) no longer hold once the core shrinks, the hook is the same binary and Linux matters.
 4. **Edge-triggered machinery.** The durable inbox, `pending` lists, `intent` re-decision and stale-event journaling → level-triggered reconcile with the epoch check of S3. Events become hints.

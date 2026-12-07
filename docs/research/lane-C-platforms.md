@@ -59,21 +59,21 @@ Two rules keep the surface honest:
 - **`clone` reports what it did.** An agent that asked for a copy-on-write clone and got a 2 GB copy on ext4 must see `CLONE=copy`. Today `--reflink=auto` hides it (measured).
 - **`capsEnforced` is false on the Mac.** The core then enforces memory by admission plus a polling killer, and it says so in `lease ls --status`. One protocol, with honest differences.
 
-## 2. The OVH box (`amoreg-ovh`)
+## 2. The OVH box (`ovh`)
 
 | Fact | Value | Label |
 |---|---|---|
-| Hardware | OVH RISE-3: Ryzen 9 5900X (12 cores, 24 threads), 32 GB RAM (`free`: 31 GiB), about 950 GB NVMe in RAID 0 with no redundancy. Amir set it up and gave it to Edo on 22 Nov. | measured |
+| Hardware | OVH RISE-3: Ryzen 9 5900X (12 cores, 24 threads), 32 GB RAM (`free`: 31 GiB), about 950 GB NVMe in RAID 0 with no redundancy. A teammate set it up and gave it to Edo on 22 Nov. | measured |
 | OS | Ubuntu 26.04.1 LTS, kernel `7.0.0-43-generic`, x86_64, timezone Europe/Rome | measured |
 | Disk | `/dev/md3` mounted on `/`, 934 G, 3.3 G used at setup. Filesystem type never printed. | measured; ext4 inferred |
 | Swap | 1 GB, full during the 23 Nov rounds | measured |
 | `/tmp` | RAM tmpfs with a per-user quota | measured |
 | Docker | Installed (`/usr/bin/docker`), native. Group membership and driver not checked. | measured / unknown |
-| T3 | `t3` 0.1.12-nightly.20261122 at `~/.local/bin/t3`. User systemd service, linger on, `t3 service protect` applied. Serves on `127.0.0.1:3773`, published only through Tailscale Serve (`amoreg-ovh.tail9e686f.ts.net`). T3 Connect off. Linked from the Mac as environment `25bbb5e7-…` with full access, expiring 22 Dec 2026. | measured |
-| Access | Edo uses T3 only. ufw allows 22/tcp and tailscale0. The box is tagged `tag:agents` with no grants, so it reaches none of Edo's devices. `/Users/edo` is a symlink to `/home/edo`, so Mac paths in briefs work. | measured |
+| T3 | `t3` 0.1.12-nightly.20261122 at `~/.local/bin/t3`. User systemd service, linger on, `t3 service protect` applied. Serves on `127.0.0.1:3773`, published only through Tailscale Serve. T3 Connect off. Linked from the Mac as an environment with full access, expiring 22 Dec 2026. | measured |
+| Access | Edo uses T3 only. The firewall allows only SSH and the tailnet. The box's tailnet tag has no grants, so it reaches none of Edo's devices. `/Users/edo` is a symlink to `/home/edo`, so Mac paths in briefs work. | measured |
 | Agents | The same four Claude accounts as the Mac. 301 threads by 29 Nov. Of the newest 100: 28 `thread:delegated-task`, 23 `mcp:launch`, 44 `thread:subagent`, 5 user threads, and 70 of the 100 are settled. Worktrees live under `/home/edo/.t3/worktrees/<repo>/…`. A Mac thread cannot `delegate_task` with worktree isolation into a linked environment, so builders there are `t3_thread_launch` threads with no parent link, which the launching thread must settle itself. | measured |
-| What runs there | The journal (learnharness) builders. Hawk (a daily systemd user **timer**, running from its own copy of eve's main at `~/.local/share/hawk/amoreg-eve`, plus its build and fix threads). The Academy council rounds r0–r5: judges, reproducer and fix builders, the eve sandbox, the practice host, the Academy site and Postgres 17 from Ubuntu's packages. The apt install started a default Postgres cluster as a system service; an agent stopped and disabled it. | measured |
-| How stacks survive there | The council moved the sandbox and site into their **own systemd user units**, because they died with the starting session. The practice host runs in `amoreg-practice-host-<pid>.scope` with `MemoryMax`, outside the council's stack scope. | measured |
+| What runs there | The journal builders. The triage bot (a daily systemd user **timer**, running from its own copy of eve's main under `~/.local/share/`, plus its build and fix threads). The Academy review rounds r0–r5: judges, reproducer and fix builders, the eve sandbox, the practice host, the Academy site and Postgres 17 from Ubuntu's packages. The apt install started a default Postgres cluster as a system service; an agent stopped and disabled it. | measured |
+| How stacks survive there | The review rounds moved the sandbox and site into their **own systemd user units**, because they died with the starting session. The practice host runs in `practice-host-<pid>.scope` with `MemoryMax`, outside the rounds' stack scope. | measured |
 
 **Resource problems so far (all measured, from OVH thread history):**
 

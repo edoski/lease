@@ -6,7 +6,7 @@ Labels: **measured** means run, read in code or in a report in this folder (`exp
 
 The one idea: **`lease` grants, it does not wrap.** A lease is a folder, some ports, a mark and a containment unit, owned by one opaque owner. A project's runtime runs inside that grant and keeps all its state in the lease's folder. So deleting a lease never needs the project's code: the core stops its unit and removes its own folder.
 
-**On agent machines, all resource management lives in `lease`; none of a project's code decides anything there.** eve's and gtm's dev sandboxes pick no ports, take no locks, keep no registry, spawn nothing themselves, gate on no slots or memory, tag no owners, sweep no strays and run no Postgres lifecycle. They are thin clients: a recipe that launches them inside a grant, and a five-method runtime API through which they take every port, process and cluster (§5.4). Coupling runs one way. The core holds no eve, gtm or Amoreg name.
+**On agent machines, all resource management lives in `lease`; none of a project's code decides anything there.** eve's and gtm's dev sandboxes pick no ports, take no locks, keep no registry, spawn nothing themselves, gate on no slots or memory, tag no owners, sweep no strays and run no Postgres lifecycle. They are thin clients: a recipe that launches them inside a grant, and a five-method runtime API through which they take every port, process and cluster (§5.4). Coupling runs one way. The core holds no eve, gtm or company name.
 
 **eve has two officially supported paths; gtm has one.** On agent machines eve's dev sandbox takes every resource from `lease`. Production, the cloud fixer and lease-less laptops run eve's own mechanism, which moves as is behind one seam in eve and stays documented and tested, with the parity and fixer gates on every change to it (§5.4, §9). Neither production nor the fixer runs `lease`. gtm's sandbox is agent-only, so its own mechanism is deleted and gtm is a pure client. Agents use eight verbs (§4); the sandboxes use the client API (§5.4).
 
@@ -796,7 +796,7 @@ Each file in `recipes/` parses with `tomllib`. Line counts are `wc -l`, then con
 | Recipe | Lines | What it shows |
 |---|---|---|
 | `eve.lease.toml` | 55 / 39 | The shape before unit E3: `sandbox` and `practice` launch eve's CLI inside a granted state home (`leaves = true`, `converges = false`, a JSON or file `output` for exports, a graceful `stop` that keeps eve's resume marker); `test-db` and `comments-db` are packaged PostgreSQL 17 clusters, the second with pgvector. Unit E3 lands it in eve without `--instance 1`, which selects eve's `lease` adapter. CI runs 16; aligning it is a later eve cleanup (Edo's ruling) |
-| `gtm.lease.toml` | 54 / 35 | gtm's own `lease.toml` (amoreg-gtm#679 at `fcb0ae0`): `sandbox` with exports from gtm's JSON, its switches as params and 1,800 s for a cold `--dev` start; `workos` claims port 5173 exclusively, since WorkOS redirects only there, and passes it to gtm's `up`; `gate-db` on CI's PostgreSQL 18, which the Mac's Homebrew has and OVH answers `unsatisfiable` for until `lease setup pg 18`, with a password and a job that writes, migrates and bootstraps its env file |
+| `gtm.lease.toml` | 54 / 35 | gtm's own `lease.toml` (gtm's lease change at `fcb0ae0`): `sandbox` with exports from gtm's JSON, its switches as params and 1,800 s for a cold `--dev` start; `workos` claims port 5173 exclusively, since WorkOS redirects only there, and passes it to gtm's `up`; `gate-db` on CI's PostgreSQL 18, which the Mac's Homebrew has and OVH answers `unsatisfiable` for until `lease setup pg 18`, with a password and a job that writes, migrates and bootstraps its env file |
 | `pronta.lease.toml` | 31 / 23 | `db` with a migrated template keyed by `drizzle/**`; `dev` on a granted port; `s3`, MinIO as a `container` with its data in the lease and the bucket made by `curl --aws-sigv4` (not run here). Zero pronta changes |
 | `rails.lease.toml` | 29 / 23 | A stack nobody designed for: a `db:prepare` template, Redis as a `proc`, puma with `-P ${dir.scratch}/server.pid` so leases in one checkout do not collide, Sidekiq |
 
@@ -854,7 +854,7 @@ The fixer never runs `lease` (Edo's ruling). Five facts read in eve's `scripts/f
 
 1. **Its network jail.** The gate and the named tests run as `fixer-tests` in a network namespace of their own with only loopback (`isolated`, `unshare --net`; `verify.ts`'s runner). `lease` runs long-lived services in its own units, outside the caller's tree and so outside that namespace: a jailed test could not reach a leased Postgres over TCP. A namespace-aware spawn is a feature no agent machine needs.
 2. **No systemd and no socket activation.** The box is `node:24-bookworm` with `tini` as PID 1. It would need a third backend (the Mac's `setsid`, stamps and closure on `/proc`) and a `lease daemon` that `run.sh` starts per user, closing fd 3 so Railway's exec returns.
-3. **Two users, empty environments.** `fixer-tests` and `fixer-judge` each run a sandbox, so two daemons with disjoint bands; every user switch is `env -i`, so `sandbox.sh` must set an owner pinned to the box (`pid:1@<start>`); `sandbox.sh read` and `guard.ts` assume the state home under `~/.local/state/amoreg-eve-sandbox/`.
+3. **Two users, empty environments.** `fixer-tests` and `fixer-judge` each run a sandbox, so two daemons with disjoint bands; every user switch is `env -i`, so `sandbox.sh` must set an owner pinned to the box (`pid:1@<start>`); `sandbox.sh read` and `guard.ts` assume the state home under eve's folder in `~/.local/state/`.
 4. **Two generations.** The box's scripts come from main's sha and drive dev's head on a request run, while an incident run uses main's sandbox, which has no `lease.toml`. `sandbox.sh` would carry both paths: a compatibility shim.
 5. **Nothing to gain.** Each box lives for one run and is destroyed; `run.sh` already kills each user's processes (`pkill -KILL -u`) and wipes the sandbox's files between passes (`fresh_sandbox`). No failure `lease` prevents is open there.
 
@@ -974,13 +974,13 @@ What else is unmeasured sits in its unit's check: fsync on OVH's NVMe (L2), temp
 | 23 | `docker-api` is ahead of its evidence | Dropped with `socktainer`; `--inspector-docker` stays outside `lease` (risk 8) |
 | 24 | Owner identity can be copied | The peer is read by `SO_PEERPIDFD` or `LOCAL_PEERTOKEN`. The rest accepted: owners are one user's cooperating agents, and a stamper miss only lengthens a lease's life |
 | 25 | Replay through a newer reducer differs | The journal is a redo log of resulting states (§3, Storage) |
-| 26 | gtm's fixed port is only a mutex | The `workos` recipe passes the port to gtm's `up` as `--workos-port`, and `up` spawns Vite on it through `lease-client/1`. I8 checks the exported `WEB` URL's listener, so 5173 must be the lease's own (inferred from amoreg-gtm#679) |
+| 26 | gtm's fixed port is only a mutex | The `workos` recipe passes the port to gtm's `up` as `--workos-port`, and `up` spawns Vite on it through `lease-client/1`. I8 checks the exported `WEB` URL's listener, so 5173 must be the lease's own (inferred from gtm's lease change) |
 
 ---
 
 ## 14. Build plan
 
-Each unit is one change that lands on its own, leaves its repo working, and ends in the check named. Nothing starts on a unit before what it needs has passed its check. Sizes are guesses in Go or TypeScript lines, tests excluded unless named. In the Amoreg repos each unit is one commit, and the `pull-request` skill decides how units group into PRs.
+Each unit is one change that lands on its own, leaves its repo working, and ends in the check named. Nothing starts on a unit before what it needs has passed its check. Sizes are guesses in Go or TypeScript lines, tests excluded unless named. In the work repos each unit is one commit, and the `pull-request` skill decides how units group into PRs.
 
 | Unit | Repo | Needs | Runs beside |
 |---|---|---|---|
@@ -994,11 +994,11 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 | L8 CLI and daemon | `edoski/lease` | L2 to L7 | E1, E2 |
 | L9 the skill, grades acting | `edoski/lease` | L8 | E3, G1 |
 | M1 memory floor and OOM priority | `edoski/lease` | L9 | nothing |
-| E1 parity harness and fixer bench | `Amoreg-AI/amoreg-eve` | nothing | every L unit |
-| E2 eve's mechanism behind its seam | `Amoreg-AI/amoreg-eve` | E1 | every L unit |
-| E3 eve's `lease` client path | `Amoreg-AI/amoreg-eve` | E2, L8 | L9, G1 |
-| G1 gtm as a pure client, mechanism deleted | `Amoreg-AI/amoreg-gtm` | L8 | L9, E3 |
-| L10 the logbook on `lease` | `Amoreg-AI/logbook` | L9, E3, G1 | nothing |
+| E1 parity harness and fixer bench | the eve repo | nothing | every L unit |
+| E2 eve's mechanism behind its seam | the eve repo | E1 | every L unit |
+| E3 eve's `lease` client path | the eve repo | E2, L8 | L9, G1 |
+| G1 gtm as a pure client, mechanism deleted | the gtm repo | L8 | L9, E3 |
+| L10 the logbook on `lease` | the logbook repo | L9, E3, G1 | nothing |
 | C1 final cleanup | the Mac; ticked in `edoski/lease` | L10 | nothing |
 
 **Parallel lanes.** E1 and E2 run beside all of `lease` from the first day, since they change no behaviour. L3 and L4 run beside each other. L6 and L7 need only L1's types, so they run beside L2 to L5. E3, G1 and L9 run beside each other once L8 passes. The critical path is L1, L2, L3 or L4, L5, L8, then the slowest of L9, E3 and G1, then L10, then C1.
@@ -1046,7 +1046,7 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 - Check, the real-OS suite on both machines: the daemon `SIGKILL`ed at every fault point, during a `lease run` and an `exec` included, with leases and calls adopted and no command killed; a CLI killed mid-`exec` leaves no process of its call; a shed port refuses at once; eve's and gtm's recipes from `recipes/`, copied into scratch checkouts, start, shed and resume, and a degraded eve lease recovers by `stop` then `up` with its data; `[spawn] drop_env` holds; zero processes with nothing leased; the ready `get` bench.
 - Known gap from L3 (1 Dec): a call's leftovers can't be killed through §6's ten operations, since `Kill` takes a lease key while `core.StopCall` needs everything carrying the call's mark. L8 adds a `Kill` by mark (or an eleventh operation) on both platforms, in the shared conformance suite. Built: `KillCall`, which also takes the call's recorded process groups.
 - Known gaps from L6 (1 Dec, `docs/container.md`): `Kind.Owner` lists through the engine's CLI, 60 to 103 ms on the Mac and 21 to 27 ms on Docker, over a ready `get`'s budget, so L8 answers I8 from a cache of its own objects' ports; the core's I8 check reads loopback ports only, so a container address after the Mac's fallback goes unchecked until `CheckListeners` carries addresses; `lease setup` installs Apple `container` and its kernel.
-- Client requirement (Edo, 30 Nov): Daedalus, the film pipeline in Amoreg-AI/amoreg-academy `studio/`, relies on `lease run --quiet` for its takes and timing runs. Check: a 4-minute quiet call that runs `academy up`, the eve sandbox, a Chrome and ffmpeg inside its tree finishes without waiting on itself (I15), while renders started as `lease run` without `--quiet` wait for it. A render started outside `lease` is outside load: it is stamped in `LOAD=`, never held off.
+- Client requirement (Edo, 30 Nov): Daedalus, the film pipeline in academy's `studio/`, relies on `lease run --quiet` for its takes and timing runs. Check: a 4-minute quiet call that runs `academy up`, the eve sandbox, a Chrome and ffmpeg inside its tree finishes without waiting on itself (I15), while renders started as `lease run` without `--quiet` wait for it. A render started outside `lease` is outside load: it is stamped in `LOAD=`, never held off.
 
 **L9. The skill, and grades acting.** Needs L8. Beside E3 and G1. Size: the 40-line skill.
 - Builds: the agent skill of §4, the kill guard and stamper enabled, and `lease-t3`'s answers switched from shadow to acting.
@@ -1058,7 +1058,7 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 - Riskiest assumption: one machine-wide reading, taken at each open and once a second, holds back new work early enough without knowing what each run will need. Killed early by: the 4 Dec freeze's shape (runs admitted into a full box), which the floor answers whatever the runs' sizes; what it cannot answer, a single run larger than the headroom, stays for the pressure plan's experiment.
 - Check: 10,000 seeds with I21, each of its three guards removed failing a seed; the daemon's in-process floor test; on the Mac, the floor reads the machine and a `1T` floor holds a new run; in CI's Linux real-OS job, a run's command, a leased server and an exec's command read `oom_score_adj` 1000, and the `1T` floor holds a new run; on OVH, `docs/linux.md`'s install checks.
 
-### `Amoreg-AI/amoreg-eve`
+### the eve repo
 
 **E1. Parity harness and fixer bench.** Needs nothing. Beside every `lease` unit. Size: 700 of scripts (guess).
 - Builds: lane D's harness (§4 there) as a rerunnable script, reusing `practice/soakDriver.ts`, `parityMasks.ts` and `parityText.ts`, and a base-against-candidate runner over `scripts/fixer/box/bench.sh` and `summarise.py`. Both run on OVH's native Docker, through a T3 thread on the box and only while the box is quiet (Edo, 30 Nov), the Academy image sized to Railway's 24 GB and 8 vCPU. The two-path rule of §5.4 goes into `docs/operations/local-sandbox.md` and eve's PR rules.
@@ -1075,7 +1075,7 @@ Each unit is one change that lands on its own, leaves its repo working, and ends
 - Riskiest assumption: eve's services run as before when `lease` spawns them with an environment built from nothing plus what eve passes. Killed early by: spawning each of eve's nine services through `lease api spawn` with the env of its spawn spec and comparing health with `self`, before the adapter exists.
 - Check, on both machines under `lease`: the sandbox starts, sheds and resumes with its threads and sign-ins; a killed service degrades the lease and the next `get` restores it with its data; `restart web` keeps its port; the adapter holds no port probing, locking, spawning or cluster code (grep); the harness and the bench equal at base and candidate, since `self` is untouched. The open leg of P4, on OVH: three cold starts with a seed miss, the slowest times two under 600 s.
 
-### `Amoreg-AI/amoreg-gtm`
+### the gtm repo
 
 **G1. gtm as a pure client, its mechanism deleted.** Needs L8. Beside L9 and E3. Size: 300 added; about 1.2k deleted, plus their tests (guess from file sizes).
 - Builds: gtm's `lease` adapter (`port`, `spawn`, `need` with the seed template), the refusal outside a lease, `lease.toml` as in `recipes/gtm.lease.toml`, and in the same commit the deletions of §5.4.

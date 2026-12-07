@@ -54,7 +54,7 @@ Everything else is **OUT**, with the reason given. It can come back when its evi
 Composites, built from the primitives above:
 
 - **Postgres** = process + port + data folder, plus kind knowledge: version and extensions by absolute path, a short socket path, `max_connections`, a template clone, fast shutdown, and cleanup of its own semaphores only. That is a **provider**.
-- **An app stack** (eve, gtm, practice host, logbook environment, the amoreg-check demo) = processes + ports + data + an optional VM, plus repo knowledge. That is a **project recipe**.
+- **An app stack** (eve, gtm, practice host, logbook environment, the check demo) = processes + ports + data + an optional VM, plus repo knowledge. That is a **project recipe**.
 - **A browser** = process tree + port (CDP) + a profile folder (section 3.1).
 - **A public link** = a process (`cloudflared`) that holds its target lease. All 10 measured link deaths were F2, so the process primitive fixes them (M).
 - **Caches** belong to their tools (section 3.3).

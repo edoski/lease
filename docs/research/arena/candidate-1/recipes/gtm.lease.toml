@@ -1,4 +1,4 @@
-# amoreg-gtm/lease.toml
+# gtm/lease.toml
 lease = 1
 
 # gtm's own sandbox CLI, unchanged. Each lease gets its own state home, so any

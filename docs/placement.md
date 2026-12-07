@@ -8,7 +8,7 @@ Labels as in `design.md`: **measured** was run, **inferred** was reasoned from w
 
 ## Measured (6–7 Dec 2026)
 
-All from the Mac to `amoreg-ovh` on a real amoreg-academy checkout: 1,629 tracked files, a 21 MiB pack and 40,718 objects. The levers are `scripts/place/measure.sh` (moving a checkout three ways) and `scripts/place/placecheck.sh` (the whole path and its failures).
+All from the Mac to OVH (ssh alias `ovh` below) on a real academy checkout: 1,629 tracked files, a 21 MiB pack and 40,718 objects. The levers are `scripts/place/measure.sh` (moving a checkout three ways) and `scripts/place/placecheck.sh` (the whole path and its failures).
 
 | What | Cost |
 |---|---|
@@ -69,7 +69,7 @@ fetch = []                                      # artefacts brought back, e.g. "
 
 ```toml
 [place]
-peers = ["amoreg-ovh"]        # ssh hosts a declared run may move to (the Mac's)
+peers = ["ovh"]        # ssh hosts a declared run may move to (the Mac's)
 lease = ".local/bin/lease"    # the lease CLI on the peers, relative to their home (the default)
 path = ["/home/edo/.local/lib/ffmpeg-9.0/bin"]   # OVH's: folders before PATH for runs placed here, and for the tool versions it reports
 ```
@@ -85,7 +85,7 @@ On the peer, under its lease root, each repository gets a bare repo (`~/.lease/p
 3. **The peer end** takes the first free work folder under a lock it holds for the run's life, so two runs of one checkout never clean each other's folder, and holds its repository's folder against removal. It checks out the commit and cleans the folder like CI (`git clean -ffdx`, keeping `node_modules`). It applies the uncommitted state, links the inputs, and runs `prepare && <cmd>` as an ordinary call of its own lease, from the caller's folder in the checkout, with `[place] path` before PATH for the command's own program too. stdout and stderr stream back separately. The exit code is the command's.
 4. **Artefacts** are copied out of the work folder before its lock is released, and fetched with rsync, after a failed run too. A copy a placing CLI never fetched goes after an hour.
 
-If any step before the command starts fails (the push, an input's rsync, an uncommitted state over 1 GiB, a peer with no answer), the command runs here and says why: `lease: place: sync to amoreg-ovh: …; running it here`.
+If any step before the command starts fails (the push, an input's rsync, an uncommitted state over 1 GiB, a peer with no answer), the command runs here and says why: `lease: place: sync to ovh: …; running it here`.
 
 Why a kept bare repo, over a bundle or rsync. A full bundle never gets warm. rsync is as fast for the tracked tree but carries no history, and history is an input (the `089ff9a6` test).
 
@@ -99,7 +99,7 @@ The peer end is a normal `lease run` call on the peer. It has the same identity 
 
 **The heartbeat.** The placing CLI writes a byte every 5 s. The peer end gives its command no stdin and watches the heartbeat. If the heartbeat ends, or stays silent for 20 s, the peer end sends HUP to the command's group, then TERM after 5 s, then exits after another 5 s, and its daemon stops whatever is left. ssh runs with `ServerAliveInterval=5` and `ServerAliveCountMax=3`.
 
-`scripts/place/placecheck.sh` runs on test installs of this checkout's lease on the Mac and on OVH, each with its own root, activation and config. It touches neither machine's own lease. Its last run, on 7 Dec at this branch's head, passed 26 of 26 legs:
+`scripts/place/placecheck.sh` runs on test installs of this checkout's lease on the Mac and on OVH, each with its own root, activation and config. It touches neither machine's own lease. Like `measure.sh`, it takes the peer as its argument, or else the first of the Mac's `[place] peers`, so no host name lives in the repo. Its last run, on 7 Dec at this branch's head, passed 26 of 26 legs:
 
 | Leg | Result |
 |---|---|
@@ -107,7 +107,7 @@ The peer end is a normal `lease run` call on the peer. It has the same identity 
 | A run from a subfolder; a command found only on the peer's `[place] path`; a declared input that is missing | runs in the same folder there; runs; runs here, saying why |
 | An undeclared command; `--quiet`; `--place here` | runs here silently; stays; stays |
 | Two runs of one checkout at once | two work folders (`.0`, `.1`), both pass |
-| `lease ls --all` while one runs | here: `placed: pid … on amoreg-ovh` and `peer amoreg-ovh: load …`; on OVH: `placed here: pid … from edos-macbook` |
+| `lease ls --all` while one runs | here: `placed: pid … on ovh` and `peer ovh: load …`; on OVH: `placed here: pid … from edos-macbook` |
 | A lease got inside a placed run | deleted when the run ends |
 | The Mac's CLI `SIGKILL`ed | gone from OVH in 0 s |
 | The Mac's ssh `SIGKILL`ed | gone in 1 s |
@@ -130,7 +130,7 @@ Test installs on both machines; the academy scratch clone at e30c58f5 with `[pla
 | Run | Decision line | Result |
 |---|---|---|
 | The rule's own choice, Mac at load 4.2 | `edos-macbook: here has 7.8 free cores for its 1.0 (load 4.2/12)` | on the Mac: 96 s, 1,326 tests, the 3 failures the base has on the Mac |
-| `--place amoreg-ovh`, Mac at load 19.7 | `amoreg-ovh: asked for (--place amoreg-ovh; load 2.5/24, here load 19.7/12)` | on OVH: started 2.2 s after the decision, ran 113 s, **the same 3 failures**: ffmpeg 9.0 from `[place] path` (with OVH's own 8.0.1 there were 5) |
+| `--place ovh`, Mac at load 19.7 | `ovh: asked for (--place ovh; load 2.5/24, here load 19.7/12)` | on OVH: started 2.2 s after the decision, ran 113 s, **the same 3 failures**: ffmpeg 9.0 from `[place] path` (with OVH's own 8.0.1 there were 5) |
 | `--place here`, Mac at load 11.2 | `edos-macbook: stays: --place here` | on the Mac: 162 s, as the Mac's load climbed to 78; the same 3 failures |
 
 Each side's history.jsonl gained the runs with `"place":"studio-test"` and their load, OVH's with `"from":"edos-macbook"`. The first run's "for its 1.0" is the test install's empty work.json; the Mac's own has the suite at 9.2 cores.

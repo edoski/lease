@@ -393,7 +393,7 @@ lease: conflict: db exists with major=16; next: lease get pg name=db17 major=17
 lease: missing: pg needs major; next: lease get pg major=16|17|18
 lease: mismatch: pg major=16 extensions=vector: native 16 has no vector here, docker is not configured; next: lease get pg major=17 extensions=vector
 lease: start-failed: sandbox-k1z9: job up exited 1 after 3.2s; next: lease logs sandbox-k1z9 up
-| Error: Cannot find module '@amoreg/platform-shared'
+| Error: Cannot find module '@app/platform-shared'
 lease: foreign: port 21412 of app-q2w3 is held by pid 4411 (node, cwd ~/dev/x), not by the lease; next: lease why 21412
 lease: waiting: sandbox-k1z9 still starting (job up, 1m40s); next: rerun the same command
 lease: waiting: quiet held by t3:thread/3c2d… ("Bench") for 4m12s; next: rerun with run_in_background
@@ -623,7 +623,7 @@ Ten operations. Everything else (ports band, journal, folders, plug-in RPC, redu
 
 Each recipe is complete as written. Line counts are of the TOML only, comments and blank lines included, counted on the blocks of this file (measured).
 
-### 7.1 eve (`amoreg-eve/lease.toml`)
+### 7.1 eve (`eve/lease.toml`)
 
 ```toml
 lease = 1
@@ -633,7 +633,7 @@ lease = 1
 summary = "eve sandbox: server, web, fakes; pg, api, seed on request"
 flags = { pg = ["--pg"], api = ["--api"], seed = ["--seed"], findings-next = ["--findings-next"], state-pg = ["--state-pg"] }
 dirs = ["home"]
-socket_tail = 67                     # <home>/amoreg-eve-sandbox/<16 hex>/postgres/socket/.s.PGSQL.65535
+socket_tail = 67                     # <home>/eve-sandbox/<16 hex>/postgres/socket/.s.PGSQL.65535
 env = { XDG_STATE_HOME = "${dir.home}" }
 export = { WEB = "${out.webUrl}", SERVER = "${out.serverUrl}" }
 
@@ -659,27 +659,27 @@ job = "host"
 cwd = "apps/server"
 run = ["pnpm", "-s", "sandbox", "practice", "up", "--max-copies", "4"]
 leaves = true
-output = { file = "${dir.home}/amoreg-eve-sandbox/practice/host.json" }
+output = { file = "${dir.home}/eve-sandbox/practice/host.json" }
 courtesy = { stop = ["pnpm", "-s", "sandbox", "practice", "down", "--force"], deadline = 60 }
 
 # The Postgres that CI's server-suite-postgres job uses, migrations included.
 [recipe.ci-db]
 summary = "CI's PostgreSQL 16 test databases for apps/server"
 needs = { pg = { use = "pg", major = "16", user = "postgres", password = "test", databases = ["replica_test", "query_test", "inbox_test"] } }
-export = { AMOREG_REPLICA_TEST_DATABASE_URL = "${need.pg.url.replica_test}", AMOREG_QUERY_TEST_DATABASE_URL = "${need.pg.url.query_test}", AMOREG_INBOX_TEST_DATABASE_URL = "${need.pg.url.inbox_test}" }
+export = { APP_REPLICA_TEST_DATABASE_URL = "${need.pg.url.replica_test}", APP_QUERY_TEST_DATABASE_URL = "${need.pg.url.query_test}", APP_INBOX_TEST_DATABASE_URL = "${need.pg.url.inbox_test}" }
 
 [[recipe.ci-db.step]]
 job = "v2-baseline"
 cwd = "apps/server"
-run = ["sh", "-c", "node src/amoreg/v2/sql/baseline.ts \"$AMOREG_REPLICA_TEST_DATABASE_URL\" && node src/amoreg/v2/sql/baseline.ts \"$AMOREG_QUERY_TEST_DATABASE_URL\""]
-inputs = ["apps/server/src/amoreg/v2/sql/**"]
+run = ["sh", "-c", "node src/app/v2/sql/baseline.ts \"$APP_REPLICA_TEST_DATABASE_URL\" && node src/app/v2/sql/baseline.ts \"$APP_QUERY_TEST_DATABASE_URL\""]
+inputs = ["apps/server/src/app/v2/sql/**"]
 ```
 
-**Lines: 47.** Use: `lease get sandbox pg api seed`, then `lease run sandbox -- pnpm playwright test e2e/findings`, and `lease exec sandbox -- pnpm -s sandbox restart api`. `lease run ci-db -- pnpm --filter server test .postgres.test.ts`. The `ci-db` steps mirror `ci.yml`'s `server-suite-postgres` job (read at `origin/dev` `60bf1df0d`). The full variable list must be checked against `ci.yml` by a CI step in eve, as v1 proposed.
+**Lines: 47.** Use: `lease get sandbox pg api seed`, then `lease run sandbox -- pnpm playwright test e2e/findings`, and `lease exec sandbox -- pnpm -s sandbox restart api`. `lease run ci-db -- pnpm --filter server test .postgres.test.ts`. The `ci-db` steps mirror `ci.yml`'s `server-suite-postgres` job (read at `origin/dev`). The full variable list must be checked against `ci.yml` by a CI step in eve, as v1 proposed.
 
 What this needs from eve: nothing to run on Linux, where the cgroup holds every process eve starts. On the Mac, two inert lines (the seam, §9) so the mark survives eve's env allowlist. Zero core changes.
 
-### 7.2 gtm (`amoreg-gtm/lease.toml`)
+### 7.2 gtm (`gtm/lease.toml`)
 
 ```toml
 lease = 1
@@ -732,7 +732,7 @@ ready = "http:web/"
 
 **Lines: 46.** `socket_tail = 40` is a guess until gtm's cluster layout is read. The `database_url` output field of `db --json` and the Vite proxy wiring of `workos` are inferred, not read, and are checked when the recipe lands. Five verifiers in one checkout each get their own sandbox root, ending gtm's one-sandbox-per-checkout serialisation (A F8), with no gtm flag added. gtm's seed cache lives beside its root (`dirname(root)/seed-cache`, measured), so a private home would cold-seed for 357 s (A F11). One gtm line, `IRIS_SEED_CACHE`, points every lease at the machine's shared cache (§9). Zero core changes.
 
-### 7.3 pronta (`~/dev/pronta/lease.toml`), Edo's non-Amoreg project
+### 7.3 pronta (`~/dev/pronta/lease.toml`), Edo's personal project
 
 pronta is a Next.js 16 app on PostgreSQL 16 with Drizzle and Playwright (read: `README.md`, `scripts/db.sh`, `e2e/support/env.ts`). Today it hardcodes port 54329 for Postgres, puts the socket in `/tmp`, hardcodes the e2e port 3140, and puts e2e storage in `os.tmpdir()/pronta-e2e-storage`, so two worktrees collide on all four (inferred from the code).
 
@@ -922,7 +922,7 @@ Against v1 (read from its §2 and §1.3): v1 has 4 owner kinds, 3 holder kinds, 
 2. Is the Mac's shared Docker VM still 6 CPUs, 16 GiB, 100 GiB? My default: yes, as the config entry.
 3. Should a settled thread's leases be deleted when its worktree is removed (my default, in `lease-t3`), or only when the thread is archived?
 4. Teammates' machines have no lease. May eve's `memory` and `startSlots` guards stay for them while the other agent-only guards go? My default: yes.
-5. The Mac's existing launchd review stack (`com.amoreg.academy-stack.0.heal`) stays outside lease. Should it move to a `--for root` lease of Edo's own thread? My default: leave it until Edo asks.
+5. The Mac's existing launchd review stack (`com.example.academy-stack.0.heal`) stays outside lease. Should it move to a `--for root` lease of Edo's own thread? My default: leave it until Edo asks.
 
 ---
 

@@ -6,7 +6,7 @@ Binding rulings from Edo (30 Nov 2026):
 
 - **Agents only.** No human surface.
 - **Below the agent tools.** The core knows machine resources and opaque owners. T3 is first-class, through an owner plug-in, never in the core.
-- **Project-agnostic.** No project, Amoreg or provider names in the core. Per-project behaviour (start, readiness, graceful stop, resume) is declared in each repo's recipe through the generic adapter interface.
+- **Project-agnostic.** No project, company or provider names in the core. Per-project behaviour (start, readiness, graceful stop, resume) is declared in each repo's recipe through the generic adapter interface.
 - **Scope from evidence.** Manage only resource kinds whose recurring failures are shown in the transcript evidence (`docs/research/lane-A-scope.md`). Extend later, never speculatively.
 - **On demand.** Start each resource only when an agent needs it and stop it when none does, shared ones included. No timers unless proven necessary; owner events decide.
 - **Lightweight, fast, exact.** Never slower than an agent doing it by hand. Agents get exactly the kind, version and size they ask for, or a refusal, never a substitute.

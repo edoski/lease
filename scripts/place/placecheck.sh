@@ -2,15 +2,16 @@
 # placecheck: placement end to end, from this Mac to a real peer, through test installs of this checkout's lease on
 # both (their own root, activation and config), so neither machine's own lease is touched (docs/placement.md).
 #
-#   lease run -- scripts/place/placecheck.sh [peer]      (default amoreg-ovh; --keep leaves the test installs)
+#   lease run -- scripts/place/placecheck.sh [peer]      (default: the first of this machine's [place] peers; --keep leaves the test installs)
 #
 # Legs: a placed run end to end (commit, uncommitted diff, untracked file, input outside git, prepare, stream, exit
 # code, fetched artefact), the decision lines, two runs of one checkout at once, a lease got inside a placed run, what
 # ls shows on both machines while one runs, a gone checkout's folders pruned, and every way one end can die: the
 # command must be gone from the peer, and no process of the run left on either machine.
 set -uo pipefail
-PEER=amoreg-ovh KEEP=0
+PEER=$(sed -n 's/^peers *= *\[ *"\([^"]*\)".*/\1/p' "${LEASE_ROOT:-$HOME/.lease}/config.toml" 2>/dev/null | head -1) KEEP=0
 for a in "$@"; do case $a in --keep) KEEP=1 ;; *) PEER=$a ;; esac; done
+[ -n "$PEER" ] || { echo "placecheck: no peer: name one, or list it in [place] peers of ~/.lease/config.toml"; exit 2; }
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 T=$HOME/.lx/place BIN=$HOME/.lx/place-bin TOKEN=plc$$
 export LEASE_ROOT=$T LEASE_OWNER=test:place/$TOKEN
