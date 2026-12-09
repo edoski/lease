@@ -84,7 +84,7 @@ jobs:
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" -E GOCACHE="$(go env GOCACHE)" -E GOMODCACHE="$(go env GOMODCACHE)" \
             "$RUNNER_TEMP/l8check" -legs idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,journal,bench,memory -quiet-for 50s -shadow-want unknown -bench-gate=false
-      - name: The platform outlives a re-exec of the user manager, as a systemd upgrade sends it (last: it re-executes this runner's manager)
+      - name: "The platform outlives a re-exec of the user manager, as a systemd upgrade sends it (last, as it re-executes this runner's manager)"
         run: |
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" \
