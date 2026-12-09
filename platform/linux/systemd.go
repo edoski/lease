@@ -18,15 +18,18 @@ import (
 // systemctl --user does: peer to peer, no bus broker in the path.
 //
 // The manager re-executes itself on SIGRTMIN+25, which a systemd upgrade
-// sends it, and a re-exec closes every connection on its private socket. A call that finds its connection closed dials again
+// sends it, and a re-exec closes every connection on its private socket. A
+// call that fails on its connection, not on the manager's answer, dials again
 // and runs once more, so the daemon outlives the re-exec instead of failing
 // every start and stop until it restarts (OVH, 9 Dec 2026: two leases stuck
-// deleting for three hours).
+// deleting for three hours). A dial that finds no manager yet fails that one
+// call, and the next call dials again.
 type manager struct {
 	addr string
 
-	mu   sync.Mutex
-	conn *dbus.Conn
+	mu     sync.Mutex
+	conn   *dbus.Conn
+	closed bool
 }
 
 func dialManager() (*manager, error) {
@@ -55,13 +58,14 @@ func (m *manager) dial() (*dbus.Conn, error) {
 	return conn, nil
 }
 
-// connection is the live connection, dialled again when the one held is
-// closed. Callers that raced on one closed connection share the redial. The
-// listening socket itself survives a re-exec, so a dial during one waits in
-// its backlog for the new manager to accept.
+// connection is the live connection, dialled again when the one held has
+// closed. Callers that raced on one closed connection share the redial.
 func (m *manager) connection() (*dbus.Conn, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return nil, dbus.ErrClosed
+	}
 	if m.conn.Connected() {
 		return m.conn, nil
 	}
@@ -73,10 +77,12 @@ func (m *manager) connection() (*dbus.Conn, error) {
 	return conn, nil
 }
 
-// call runs one method of systemd's Manager interface. A call whose
-// connection closed under it, before or during the call, runs once more on a
-// new one. Every method lease calls is safe to repeat: a scope the first try
-// made answers UnitExists and takes the pid in, a stop of a stopped unit is a
+// call runs one method of systemd's Manager interface. The manager's own
+// answer, an error included, is returned as it is. A call that failed on the
+// connection instead (closed before it, or dropped during it, on either the
+// write or the read side) closes that connection and runs once more on a new
+// one. Every method lease calls is safe to repeat: a scope the first try made
+// answers UnitExists and takes the pid in, a stop of a stopped unit is a
 // no-op, and a reset or an attach repeats as itself.
 func (m *manager) call(method string, args ...any) *dbus.Call {
 	for try := 0; ; try++ {
@@ -85,15 +91,18 @@ func (m *manager) call(method string, args ...any) *dbus.Call {
 			return &dbus.Call{Err: err}
 		}
 		c := conn.Object("org.freedesktop.systemd1", "/org/freedesktop/systemd1").Call("org.freedesktop.systemd1.Manager."+method, 0, args...)
-		if c.Err == nil || conn.Connected() || try == 1 {
+		var answer dbus.Error
+		if c.Err == nil || errors.As(c.Err, &answer) || try == 1 {
 			return c
 		}
+		conn.Close()
 	}
 }
 
 func (m *manager) close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.closed = true
 	return m.conn.Close()
 }
 
