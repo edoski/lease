@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -15,9 +16,20 @@ import (
 
 // manager talks to the user's systemd manager over its private socket, as
 // systemctl --user does: peer to peer, no bus broker in the path.
+//
+// The manager re-executes itself on SIGRTMIN+25, which a systemd upgrade
+// sends it, and a re-exec closes every connection on its private socket. A
+// call that fails on its connection, not on the manager's answer, dials again
+// and runs once more, so the daemon outlives the re-exec instead of failing
+// every start and stop until it restarts (OVH, 9 Dec 2026: two leases stuck
+// deleting for three hours). A dial that finds no manager yet fails that one
+// call, and the next call dials again.
 type manager struct {
-	conn *dbus.Conn
-	obj  dbus.BusObject
+	addr string
+
+	mu     sync.Mutex
+	conn   *dbus.Conn
+	closed bool
 }
 
 func dialManager() (*manager, error) {
@@ -25,7 +37,17 @@ func dialManager() (*manager, error) {
 	if dir == "" {
 		dir = "/run/user/" + strconv.Itoa(os.Getuid())
 	}
-	conn, err := dbus.Dial("unix:path=" + dir + "/systemd/private")
+	m := &manager{addr: "unix:path=" + dir + "/systemd/private"}
+	conn, err := m.dial()
+	if err != nil {
+		return nil, err
+	}
+	m.conn = conn
+	return m, nil
+}
+
+func (m *manager) dial() (*dbus.Conn, error) {
+	conn, err := dbus.Dial(m.addr)
 	if err != nil {
 		return nil, fmt.Errorf("systemd user manager: %w", err)
 	}
@@ -33,7 +55,55 @@ func dialManager() (*manager, error) {
 		conn.Close()
 		return nil, fmt.Errorf("systemd user manager auth: %w", err)
 	}
-	return &manager{conn: conn, obj: conn.Object("org.freedesktop.systemd1", "/org/freedesktop/systemd1")}, nil
+	return conn, nil
+}
+
+// connection is the live connection, dialled again when the one held has
+// closed. Callers that raced on one closed connection share the redial.
+func (m *manager) connection() (*dbus.Conn, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, dbus.ErrClosed
+	}
+	if m.conn.Connected() {
+		return m.conn, nil
+	}
+	conn, err := m.dial()
+	if err != nil {
+		return nil, err
+	}
+	m.conn = conn
+	return conn, nil
+}
+
+// call runs one method of systemd's Manager interface. The manager's own
+// answer, an error included, is returned as it is. A call that failed on the
+// connection instead (closed before it, or dropped during it, on either the
+// write or the read side) closes that connection and runs once more on a new
+// one. Every method lease calls is safe to repeat: a scope the first try made
+// answers UnitExists and takes the pid in, a stop of a stopped unit is a
+// no-op, and a reset or an attach repeats as itself.
+func (m *manager) call(method string, args ...any) *dbus.Call {
+	for try := 0; ; try++ {
+		conn, err := m.connection()
+		if err != nil {
+			return &dbus.Call{Err: err}
+		}
+		c := conn.Object("org.freedesktop.systemd1", "/org/freedesktop/systemd1").Call("org.freedesktop.systemd1.Manager."+method, 0, args...)
+		var answer dbus.Error
+		if c.Err == nil || errors.As(c.Err, &answer) || try == 1 {
+			return c
+		}
+		conn.Close()
+	}
+}
+
+func (m *manager) close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closed = true
+	return m.conn.Close()
 }
 
 type property struct {
@@ -63,7 +133,7 @@ func (m *manager) startScope(name, slice string, pid int) error {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		var job dbus.ObjectPath
-		err := m.obj.Call("org.freedesktop.systemd1.Manager.StartTransientUnit", 0, name, "fail", props, []auxUnit{}).Store(&job)
+		err := m.call("StartTransientUnit", name, "fail", props, []auxUnit{}).Store(&job)
 		if err == nil {
 			return nil
 		}
@@ -71,14 +141,14 @@ func (m *manager) startScope(name, slice string, pid int) error {
 		if !errors.As(err, &de) || de.Name != "org.freedesktop.systemd1.UnitExists" {
 			return fmt.Errorf("start %s: %w", name, err)
 		}
-		aerr := m.obj.Call("org.freedesktop.systemd1.Manager.AttachProcessesToUnit", 0, name, "/", []uint32{uint32(pid)}).Err
+		aerr := m.call("AttachProcessesToUnit", name, "/", []uint32{uint32(pid)}).Err
 		if aerr == nil {
 			return nil
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("attach to %s: %w", name, aerr)
 		}
-		m.obj.Call("org.freedesktop.systemd1.Manager.ResetFailedUnit", 0, name)
+		m.call("ResetFailedUnit", name)
 		time.Sleep(2 * time.Millisecond)
 	}
 }
@@ -86,7 +156,7 @@ func (m *manager) startScope(name, slice string, pid int) error {
 // stop stops a unit; one that is not loaded is already stopped.
 func (m *manager) stop(name string) error {
 	var job dbus.ObjectPath
-	err := m.obj.Call("org.freedesktop.systemd1.Manager.StopUnit", 0, name, "replace").Store(&job)
+	err := m.call("StopUnit", name, "replace").Store(&job)
 	var de dbus.Error
 	if errors.As(err, &de) && de.Name == "org.freedesktop.systemd1.NoSuchUnit" {
 		return nil

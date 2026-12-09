@@ -3,14 +3,19 @@
 package linux
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -105,8 +110,138 @@ func ssListeners(port uint16) ([]int, error) {
 // A step lives in lease-<key>-<step>.scope inside lease-<key>.slice, and a
 // delete leaves no slice behind (P5: an empty slice stays active).
 func TestScopeAndSliceStop(t *testing.T) {
-	root := core.AbsPath(t.TempDir())
-	p := newPlatform(t, root, nil)
+	spawnAndDelete(t, newPlatform(t, core.AbsPath(t.TempDir()), nil))
+}
+
+// A re-exec of the user manager closes the daemon's connection to it. The
+// next start and stop dial again, where they failed with "dbus: connection
+// closed by user" until the daemon restarted (OVH, 9 Dec 2026).
+func TestManagerOutlivesAClosedConnection(t *testing.T) {
+	p := newPlatform(t, core.AbsPath(t.TempDir()), nil)
+	p.sd.conn.Close()
+	spawnAndDelete(t, p)
+}
+
+// A connection dropped while a call is on it, as a re-exec drops one under
+// work in flight: the call runs again on a new connection.
+func TestManagerOutlivesAConnectionDroppedMidCall(t *testing.T) {
+	p := newPlatform(t, core.AbsPath(t.TempDir()), nil)
+	target := strings.TrimPrefix(p.sd.addr, "unix:path=")
+	relay, accepted := cuttingRelay(t, target)
+	p.sd.conn.Close()
+	p.sd.addr = relay
+	spawnAndDelete(t, p)
+	if n := accepted.Load(); n < 2 {
+		t.Fatalf("the relay saw %d connection(s): the first call never ran on a dropped one", n)
+	}
+}
+
+// cuttingRelay forwards each connection on a socket of its own to the
+// manager's, but cuts the first one as soon as its first message follows the
+// auth exchange (BEGIN), so that call fails mid-flight.
+func cuttingRelay(t *testing.T, target string) (string, *atomic.Int32) {
+	path := filepath.Join(t.TempDir(), "relay")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	var accepted atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("unix", target)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			go func() { io.Copy(c, up); c.Close() }()
+			if accepted.Add(1) > 1 {
+				go func() { io.Copy(up, c); up.Close() }()
+				continue
+			}
+			go func() {
+				defer c.Close()
+				defer up.Close()
+				begin := []byte("BEGIN\r\n")
+				var seen []byte
+				begun := false
+				buf := make([]byte, 4096)
+				for {
+					n, err := c.Read(buf)
+					if err != nil || begun {
+						return // the first message after BEGIN: cut it
+					}
+					seen = append(seen, buf[:n]...)
+					i := bytes.Index(seen, begin)
+					if i < 0 {
+						up.Write(buf[:n])
+						continue
+					}
+					end := i + len(begin) - (len(seen) - n) // BEGIN's end in this read
+					up.Write(buf[:end])
+					if end < n {
+						return
+					}
+					begun = true
+				}
+			}()
+		}
+	}()
+	return "unix:path=" + path, &accepted
+}
+
+// The same through a real re-exec, signalled as a systemd upgrade signals
+// it. It re-executes the user manager the test runs under, so it runs only
+// where LEASE_TEST_REEXEC is set: CI's throwaway one. Until the new manager
+// answers, a start may fail; the test measures how long, and how many.
+func TestManagerOutlivesAReexec(t *testing.T) {
+	if os.Getenv("LEASE_TEST_REEXEC") == "" {
+		t.Skip("re-executes the user manager; set LEASE_TEST_REEXEC=1 where that is harmless")
+	}
+	p := newPlatform(t, core.AbsPath(t.TempDir()), nil)
+	spawnAndDelete(t, p)
+	manager := os.Getenv("MANAGERPID")
+	if manager == "" {
+		t.Fatal("MANAGERPID unset: run the test as a service of the user manager")
+	}
+	old := p.sd.conn
+	start := time.Now()
+	if out, err := exec.Command("kill", "-s", "RTMIN+25", manager).CombinedOutput(); err != nil {
+		t.Fatalf("kill: %v %s", err, out)
+	}
+	for old.Connected() {
+		if time.Since(start) > time.Minute {
+			t.Fatal("the re-exec never closed the connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Logf("connection closed %v after the signal", time.Since(start))
+	k := core.NewKey(rand.IntN, nil)
+	self, _ := os.Executable()
+	failed := 0
+	for {
+		_, err := p.Spawn(k, "exec-1@1", platform.SpawnSpec{Exe: core.AbsPath(self), Argv: []string{"x", "conformance-helper", "sleep"}, Dir: "/"})
+		if err == nil {
+			break
+		}
+		failed++
+		if time.Since(start) > time.Minute {
+			t.Fatalf("no start a minute after the re-exec (%d failed, last: %v)", failed, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Logf("a start ran %v after the signal, after %d failed", time.Since(start), failed)
+	if err := p.Kill(k, "", "TERM", 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func spawnAndDelete(t *testing.T, p *Linux) {
+	t.Helper()
 	k := core.NewKey(rand.IntN, nil)
 	self, _ := os.Executable()
 	h, err := p.Spawn(k, "exec-123@456", platform.SpawnSpec{
