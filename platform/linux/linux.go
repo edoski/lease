@@ -93,7 +93,7 @@ func userManagerCgroup(cg string) string {
 	return ""
 }
 
-func (p *Linux) Close() error { return p.sd.conn.Close() }
+func (p *Linux) Close() error { return p.sd.close() }
 
 func (p *Linux) sliceName(k core.Key) string { return p.cfg.Prefix + "-" + string(k) + ".slice" }
 func (p *Linux) sliceDir(k core.Key) string  { return p.base + "/" + p.sliceName(k) }

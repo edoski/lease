@@ -105,8 +105,49 @@ func ssListeners(port uint16) ([]int, error) {
 // A step lives in lease-<key>-<step>.scope inside lease-<key>.slice, and a
 // delete leaves no slice behind (P5: an empty slice stays active).
 func TestScopeAndSliceStop(t *testing.T) {
-	root := core.AbsPath(t.TempDir())
-	p := newPlatform(t, root, nil)
+	spawnAndDelete(t, newPlatform(t, core.AbsPath(t.TempDir()), nil))
+}
+
+// A re-exec of the user manager closes the daemon's connection to it. The
+// next start and stop dial again, where they failed with "dbus: connection
+// closed by user" until the daemon restarted (OVH, 9 Dec 2026).
+func TestManagerOutlivesAClosedConnection(t *testing.T) {
+	p := newPlatform(t, core.AbsPath(t.TempDir()), nil)
+	p.sd.conn.Close()
+	spawnAndDelete(t, p)
+}
+
+// The same through a real re-exec, signalled as a systemd upgrade signals
+// it. It re-executes the user manager the test runs under, so it runs only
+// where LEASE_TEST_REEXEC is set: CI's throwaway one.
+func TestManagerOutlivesAReexec(t *testing.T) {
+	if os.Getenv("LEASE_TEST_REEXEC") == "" {
+		t.Skip("re-executes the user manager; set LEASE_TEST_REEXEC=1 where that is harmless")
+	}
+	p := newPlatform(t, core.AbsPath(t.TempDir()), nil)
+	spawnAndDelete(t, p)
+	manager := os.Getenv("MANAGERPID")
+	if manager == "" {
+		t.Fatal("MANAGERPID unset: run the test as a service of the user manager")
+	}
+	old := p.sd.conn
+	start := time.Now()
+	if out, err := exec.Command("kill", "-s", "RTMIN+25", manager).CombinedOutput(); err != nil {
+		t.Fatalf("kill: %v %s", err, out)
+	}
+	for old.Connected() {
+		if time.Since(start) > time.Minute {
+			t.Fatal("the re-exec never closed the connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Logf("connection closed %v after the signal", time.Since(start))
+	spawnAndDelete(t, p)
+	t.Logf("start and stop done %v after the signal", time.Since(start))
+}
+
+func spawnAndDelete(t *testing.T, p *Linux) {
+	t.Helper()
 	k := core.NewKey(rand.IntN, nil)
 	self, _ := os.Executable()
 	h, err := p.Spawn(k, "exec-123@456", platform.SpawnSpec{

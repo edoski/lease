@@ -67,6 +67,11 @@ jobs:
           # the platform moves processes between the user manager's own cgroups, so the test runs as one of its services
           systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" \
             -E LEASE_REQUIRE_SYSTEMD=1 go test ./platform/... -count=1 -v
+      - name: The platform outlives a re-exec of the user manager, as a systemd upgrade sends it (re-executes this runner's manager)
+        run: |
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          systemd-run --user --pipe --wait --quiet -p WorkingDirectory="$PWD" -E PATH="$PATH" -E HOME="$HOME" \
+            -E LEASE_REQUIRE_SYSTEMD=1 -E LEASE_TEST_REEXEC=1 go test ./platform/linux -run TestManagerOutlivesAReexec -count=1 -v
       - name: L5 check on PGDG PostgreSQL 17 with pgvector, under the user manager (docs/postgres.md)
         run: |
           sudo apt-get install -y postgresql-common
