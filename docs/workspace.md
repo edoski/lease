@@ -11,12 +11,13 @@ WORKSPACE_KEEP=/Users/me/.lease/workspaces.noindex/k3j9x/keep
 
 - **Name.** A request with no `name=` is named after the repo (`app`), so one owner's checkouts of two repos are two leases; a second checkout of the same repo needs `name=`. Rerunning the same get returns the same checkout at once.
 - **Ref.** A branch is checked out as that local branch, tracking `origin/<ref>`; a tag or commit detached; none is the repo's default branch. `origin` is the repo as asked.
-- **Speed.** Each repo has one bare mirror under `<root>/.mirrors`; a checkout fetches it, then clones from it with hardlinked objects, so a second checkout of a repo costs a fetch and a working tree.
+- **Speed.** Each repo has one bare mirror under `<root>/.mirrors`; a checkout fetches it, then clones from it with hardlinked objects, under the mirror's lock, so a second checkout of a repo costs a fetch and a working tree. The mirror's HEAD follows the repo's default branch, and its gc runs only under the lock. Mirrors are never removed: one per repo URL as written.
+- **A folder that is no lease's** at a new lease's key is left alone and the start fails.
 - **Inert.** A checkout is a folder: nothing runs, so it keeps no daemon alive. Its owner is asked at the daemon's next activation, which any `lease` call on the machine starts.
 
 ## Removal: the reaping rule
 
-At delete, lease rereads the checkout's mark (`<root>/<key>/lease.json`, its lease id, I3), fetches without pruning (bounded to a minute, so a branch pushed from elsewhere counts as pushed and a branch deleted after its merge keeps its remote-tracking ref), and removes the checkout only when none of these holds:
+At delete, lease rereads the checkout's mark (`<root>/<key>/lease.json`, its lease id, I3), fetches without pruning (bounded to a minute, so a branch pushed from elsewhere counts as pushed and a branch deleted after its merge keeps its remote-tracking ref), then runs every check with the git the caller's `PATH` found at get, never looking above the checkout for a repository, and removes the folder only when none of these holds. A check git cannot answer parks too: what lease cannot read, it keeps.
 
 | Kept for | Read as |
 |---|---|
@@ -24,7 +25,11 @@ At delete, lease rereads the checkout's mark (`<root>/<key>/lease.json`, its lea
 | a stash | `refs/stash` |
 | a rebase, merge, cherry-pick, revert or bisect in progress | the git dir |
 | commits of HEAD or any local branch on no remote branch | `git rev-list <ref> --not --remotes <first commit checked out>` |
-| a kept path that exists | each line of `WORKSPACE_KEEP` (and `keep=`), a path or glob relative to the checkout |
+| a kept path that exists | each line of `WORKSPACE_KEEP` (and `keep=`): a path or glob relative to the checkout, or absolute inside it; `**` matches any number of folders. A line lease cannot read (outside the checkout, a bad pattern) parks too |
+| anything in the lease's folder beside the checkout | a sibling clone, a moved checkout, a `git worktree add ../x` |
+| linked worktrees, files hidden from status (assume-unchanged, skip-worktree) | `git worktree list`, `git ls-files -v` |
+| a stash or commits on no remote branch inside a submodule | each initialised submodule, recursively |
+| a process whose working folder is inside | `lsof -d cwd` on macOS, `/proc/*/cwd` on Linux |
 
 Ignored output (`node_modules`, build folders, renders) goes with the checkout unless kept: an owner whose ignored files matter adds them to `WORKSPACE_KEEP` (`echo 'out/takes' >> "$WORKSPACE_KEEP"`).
 
@@ -43,9 +48,12 @@ The root is `[workspace] root` in the machine config, else `<lease root>/workspa
 Replace `git clone <repo> <dir> && cd <dir>` with:
 
 ```
-eval "$(lease get workspace repo=<repo url> ref=<base branch> | grep -E '^(WORKSPACE|WORKSPACE_KEEP)=' | sed 's/^/export /')"
-cd "$WORKSPACE"
+out="$(lease get workspace repo=<repo url> ref=<base branch>)" &&
+  eval "$(printf '%s\n' "$out" | sed -nE 's/^(WORKSPACE|WORKSPACE_KEEP)=(.*)/export \1="\2"/p')" &&
+  cd "${WORKSPACE:?lease get workspace failed}"
 ```
+
+A refusal or a `waiting` exit (3, a first clone of a large repo) stops the line before `cd`; rerun it as the line `lease` printed says.
 
 and, for output that must outlive the checkout and is not pushed (renders, takes), `echo '<path>' >> "$WORKSPACE_KEEP"`. Nothing to clean up at the end: settling the thread removes the checkout, or parks it if anything would be lost. An Agent-tool helper's lease ends with the helper: a helper making a checkout its parent will use passes `--for parent`.
 

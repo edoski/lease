@@ -37,6 +37,9 @@ const ReadyWithin core.Seconds = 1800
 type Kind struct {
 	Root string // where checkouts live, absolute; a folder named *.noindex keeps Spotlight out
 	Logf func(format string, a ...any)
+	// Users names the processes whose working folder is inside dir, which
+	// a removal parks for; this OS's by default (users_<os>.go).
+	Users func(dir string) ([]string, error)
 }
 
 // New is the kind over root.
@@ -44,7 +47,7 @@ func New(root string, logf func(format string, a ...any)) Kind {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	return Kind{Root: root, Logf: logf}
+	return Kind{Root: root, Logf: logf, Users: users}
 }
 
 // RootOf is the workspace root of a machine: [workspace] root, else
@@ -94,24 +97,44 @@ func (k Kind) Lower(_ context.Context, params map[string]any, m kind.Machine) (k
 		}
 	}
 	s := Spec{PATH: m.PATH}
-	s.Repo, _ = params["repo"].(string)
+	repo, ok := params["repo"].(string)
+	if _, given := params["repo"]; given && !ok {
+		return kind.Lowered{}, badParams("repo: want a string")
+	}
+	s.Repo = repo
 	if rf := checkRepo(s.Repo); rf != nil {
 		return kind.Lowered{}, rf
 	}
 	if v, ok := params["ref"]; ok {
-		s.Ref, _ = v.(string)
+		if s.Ref, ok = v.(string); !ok {
+			return kind.Lowered{}, badParams("ref: want a string")
+		}
 		if !refWord.MatchString(s.Ref) || strings.HasPrefix(s.Ref, "-") || strings.Contains(s.Ref, "..") {
 			return kind.Lowered{}, badParams("ref %q: want a branch, tag or commit", s.Ref)
 		}
 	}
 	if v, ok := params["keep"]; ok {
-		list, _ := v.(string)
-		for _, p := range strings.Split(list, ",") {
+		var items []string
+		switch v := v.(type) {
+		case string: // the CLI's words: a comma list
+			items = strings.Split(v, ",")
+		case []any: // a recipe's or a need's list
+			for _, x := range v {
+				str, ok := x.(string)
+				if !ok {
+					return kind.Lowered{}, badParams("keep: want a list of paths")
+				}
+				items = append(items, str)
+			}
+		default:
+			return kind.Lowered{}, badParams("keep: want a list of paths")
+		}
+		for _, p := range items {
 			if p = strings.TrimSpace(p); p == "" {
 				continue
 			}
-			if !keepable(p) {
-				return kind.Lowered{}, badParams("keep %q: want paths inside the checkout, relative to it", p)
+			if _, err := globRE(p); !keepable(p) || err != nil {
+				return kind.Lowered{}, badParams("keep %q: want paths or globs inside the checkout, relative to it", p)
 			}
 			s.Keep = append(s.Keep, p)
 		}

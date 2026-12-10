@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,6 +66,14 @@ func newKind(t *testing.T) Kind {
 	return New(filepath.Join(t.TempDir(), "workspaces.noindex"), t.Logf)
 }
 
+// other is a second clone of the remote, which pushes as another machine would.
+func other(t *testing.T, r remote) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "elsewhere")
+	sh(t, "", "clone", "--quiet", r.url, dir)
+	return dir
+}
+
 func lower(t *testing.T, k Kind, params map[string]any) []byte {
 	t.Helper()
 	l, rf := k.Lower(context.Background(), params, kind.Machine{Root: "/r", PATH: os.Getenv("PATH")})
@@ -74,12 +83,9 @@ func lower(t *testing.T, k Kind, params map[string]any) []byte {
 	return l.Plan.Steps[0].(core.Object).Spec
 }
 
-var keyN = 0
-
 func start(t *testing.T, k Kind, params map[string]any) (core.Key, core.LeaseID, string) {
 	t.Helper()
-	keyN++
-	key := core.Key("aaaa" + string(rune('a'+keyN)))
+	key := core.NewKey(rand.IntN, func(c core.Key) bool { _, err := os.Lstat(k.dir(c)); return err == nil })
 	id := core.LeaseID("proj-" + string(key))
 	up, f := k.StartObject(context.Background(), key, core.LeaseMark{ID: id, Step: Step}, lower(t, k, params))
 	if f != nil {
@@ -275,6 +281,52 @@ func TestReapRemovesOnlyWhatNoRemoteLoses(t *testing.T) {
 			os.WriteFile(keepFile, []byte("out/*.mov\n"), 0o644)
 		}, "kept: out/master.mov"},
 		{"a kept path that never appeared", map[string]any{"keep": "out/takes"}, func(*testing.T, string, string) {}, ""},
+		{"a branch pushed from another clone", nil, func(t *testing.T, ws, _ string) {
+			sh(t, ws, "checkout", "--quiet", "-b", "shared")
+			sh(t, ws, "commit", "--quiet", "--allow-empty", "-m", "s")
+			el := other(t, r)
+			sh(t, el, "fetch", "--quiet", ws, "shared:shared")
+			sh(t, el, "push", "--quiet", "origin", "shared")
+		}, ""},
+		{"a kept path written absolute", nil, func(t *testing.T, ws, keepFile string) {
+			os.MkdirAll(filepath.Join(ws, "out/takes"), 0o755)
+			os.WriteFile(filepath.Join(ws, "out/takes/a.mp4"), []byte("x"), 0o644)
+			os.WriteFile(keepFile, []byte(filepath.Join(ws, "out/takes")+"\n"), 0o644)
+		}, "kept: out/takes"},
+		{"a nested file kept by **", nil, func(t *testing.T, ws, keepFile string) {
+			os.MkdirAll(filepath.Join(ws, "out/a/b"), 0o755)
+			os.WriteFile(filepath.Join(ws, "out/a/b/m.mov"), []byte("x"), 0o644)
+			os.WriteFile(keepFile, []byte("out/**/*.mov\n"), 0o644)
+		}, "kept: out/a/b/m.mov"},
+		{"a keep line outside the checkout", nil, func(t *testing.T, ws, keepFile string) {
+			os.WriteFile(keepFile, []byte("../elsewhere\n"), 0o644)
+		}, "keep lines not understood: ../elsewhere"},
+		{"a keep line that is a bad pattern", nil, func(t *testing.T, ws, keepFile string) {
+			os.WriteFile(keepFile, []byte("out/[\n"), 0o644)
+		}, "keep lines not understood"},
+		{"a clone beside the checkout", nil, func(t *testing.T, ws, _ string) {
+			sh(t, "", "clone", "--quiet", r.url, filepath.Join(filepath.Dir(ws), "second"))
+		}, "beside the checkout: second"},
+		{"a linked worktree beside it", nil, func(t *testing.T, ws, _ string) {
+			sh(t, ws, "worktree", "add", "--quiet", "-b", "wt", filepath.Join(filepath.Dir(ws), "wt"))
+		}, "beside the checkout: wt"},
+		{"a linked worktree elsewhere", nil, func(t *testing.T, ws, _ string) {
+			sh(t, ws, "worktree", "add", "--quiet", "--detach", filepath.Join(t.TempDir(), "wt"))
+		}, "linked worktrees"},
+		{"a file hidden from status", nil, func(t *testing.T, ws, _ string) {
+			os.WriteFile(filepath.Join(ws, "README"), []byte("changed"), 0o644)
+			sh(t, ws, "update-index", "--skip-worktree", "README")
+		}, "hidden from status"},
+		{"a merge in progress", nil, func(t *testing.T, ws, _ string) {
+			gitDir := sh(t, ws, "rev-parse", "--absolute-git-dir")
+			os.WriteFile(filepath.Join(gitDir, "MERGE_HEAD"), []byte(r.feat+"\n"), 0o644)
+		}, "MERGE_HEAD in progress"},
+		{"a broken repository", nil, func(t *testing.T, ws, _ string) {
+			os.WriteFile(filepath.Join(ws, ".git", "HEAD"), []byte("garbage\n"), 0o644)
+		}, "not a git checkout any more"},
+		{"the checkout removed by its owner", nil, func(t *testing.T, ws, _ string) {
+			os.RemoveAll(ws)
+		}, ""},
 	}
 	k := newKind(t)
 	for _, c := range cases {
@@ -306,7 +358,7 @@ func TestReapRemovesOnlyWhatNoRemoteLoses(t *testing.T) {
 			case c.parked != "" && !strings.Contains(strings.Join(mine.Why, "; "), c.parked):
 				t.Fatalf("parked for %v, want %q", mine.Why, c.parked)
 			case mine != nil:
-				if _, err := os.Stat(filepath.Join(mine.Path, "proj", "README")); err != nil {
+				if _, err := os.Stat(filepath.Join(mine.Path, "proj", ".git")); err != nil {
 					t.Fatalf("the parked checkout is not whole: %v", err)
 				}
 			}
@@ -359,5 +411,77 @@ func TestTheKindIsInertAndNamed(t *testing.T) {
 	}
 	if n := reg.DefaultName(KindName, map[string]any{"repo": "https://x/y/web-app.git"}); n != "web-app" {
 		t.Fatalf("name %q", n)
+	}
+}
+
+func TestAProcessInsideParks(t *testing.T) {
+	r := newRemote(t)
+	k := newKind(t)
+	key, id, ws := start(t, k, map[string]any{"repo": r.url})
+	cmd := exec.Command("sleep", "30")
+	cmd.Dir = ws
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	if err := k.DestroyObject(context.Background(), key, core.LeaseMark{ID: id, Step: Step}); err != nil {
+		t.Fatal(err)
+	}
+	parked, _ := ParkedIn(k.Root)
+	if len(parked) != 1 || !strings.Contains(strings.Join(parked[0].Why, ";"), "in use by sleep") {
+		t.Fatalf("parked = %+v", parked)
+	}
+}
+
+func TestNoGitParks(t *testing.T) {
+	r := newRemote(t)
+	k := newKind(t)
+	key, id, _ := start(t, k, map[string]any{"repo": r.url})
+	m, _ := readMark(k.dir(key))
+	m.PATH = t.TempDir() // no git on it
+	writeMark(k.dir(key), m)
+	t.Setenv("PATH", m.PATH)
+	if err := k.DestroyObject(context.Background(), key, core.LeaseMark{ID: id, Step: Step}); err != nil {
+		t.Fatal(err)
+	}
+	if parked, _ := ParkedIn(k.Root); len(parked) != 1 {
+		t.Fatalf("removed with no git to check it: %+v", parked)
+	}
+}
+
+func TestASubmoduleCommitNoRemoteHasParks(t *testing.T) {
+	r := newRemote(t)
+	sub := newRemote(t)
+	el := other(t, r)
+	sh(t, el, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", sub.url, "lib")
+	sh(t, el, "commit", "--quiet", "-m", "sub")
+	sh(t, el, "push", "--quiet", "origin", "main")
+	k := newKind(t)
+	key, id, ws := start(t, k, map[string]any{"repo": r.url})
+	sh(t, ws, "-c", "protocol.file.allow=always", "submodule", "update", "--quiet", "--init")
+	lib := filepath.Join(ws, "lib")
+	sh(t, lib, "checkout", "--quiet", "-b", "local")
+	sh(t, lib, "commit", "--quiet", "--allow-empty", "-m", "only here")
+	sh(t, ws, "commit", "--quiet", "-am", "bump")
+	sh(t, ws, "push", "--quiet", "origin", "main")
+	if err := k.DestroyObject(context.Background(), key, core.LeaseMark{ID: id, Step: Step}); err != nil {
+		t.Fatal(err)
+	}
+	parked, _ := ParkedIn(k.Root)
+	if len(parked) != 1 || !strings.Contains(strings.Join(parked[0].Why, ";"), "submodule lib: commits on no remote branch") {
+		t.Fatalf("parked = %+v", parked)
+	}
+}
+
+func TestAStartLeavesAFolderNoLeaseMade(t *testing.T) {
+	r := newRemote(t)
+	k := newKind(t)
+	key := core.Key("eeeee")
+	os.MkdirAll(filepath.Join(k.dir(key), "x"), 0o755)
+	if _, f := k.StartObject(context.Background(), key, core.LeaseMark{ID: "p-eeeee", Step: Step}, lower(t, k, map[string]any{"repo": r.url})); f == nil {
+		t.Fatal("a start took a folder no lease made")
+	}
+	if _, err := os.Stat(filepath.Join(k.dir(key), "x")); err != nil {
+		t.Fatalf("the folder was touched: %v", err)
 	}
 }

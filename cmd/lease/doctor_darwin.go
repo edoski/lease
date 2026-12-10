@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -248,15 +249,19 @@ func namesPath(b []byte, path string) bool {
 	}
 }
 
-// spotlight warns about each folder Spotlight indexes: one whose files
-// changed in the last day show up in mdfind. Reading Spotlight's exclusion
-// list needs root; asking the index what it holds does not. owned are
+// spotlight warns about each folder Spotlight indexes as it changes: one
+// whose files changed in the last day show up in mdfind, the cost that
+// matters (indexing churn during builds). A quiet folder reads ok whether
+// or not it is excluded. Spotlight's exclusion list itself needs root. owned are
 // lease's own folders, fixed by a .noindex name; others are added by hand
 // to Search Privacy.
 func spotlight(owned, others []string) []finding {
 	var out []finding
 	check := func(p, next string) {
 		if _, err := os.Stat(p); err != nil {
+			if !slices.Contains(owned, p) {
+				out = append(out, fix("spotlight "+p, err.Error(), "fix the path in [spotlight] check"))
+			}
 			return
 		}
 		ctx, cancel := stdctx.WithTimeout(stdctx.Background(), 20*time.Second)
@@ -273,7 +278,7 @@ func spotlight(owned, others []string) []finding {
 			}
 		}
 		if len(hits) == 0 {
-			out = append(out, ok("spotlight skips "+p))
+			out = append(out, ok("spotlight: no file changed in the last day is indexed under "+p))
 			return
 		}
 		out = append(out, fix("spotlight "+p, fmt.Sprintf("indexes it: %d files changed in the last day, such as %s", len(hits), hits[0]), next))

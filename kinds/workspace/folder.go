@@ -1,14 +1,15 @@
 package workspace
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ type Mark struct {
 	Start string       `json:"start,omitempty"` // the commit first checked out, which the repo already holds
 	Ready bool         `json:"ready"`
 	Made  time.Time    `json:"made"`
+	PATH  string       `json:"path,omitempty"` // the caller's at get: removal runs the same git
 }
 
 const (
@@ -95,14 +97,18 @@ func (k Kind) StartObject(ctx context.Context, key core.Key, lm core.LeaseMark, 
 		return core.ObjectUp{}, failed(core.KindJob, nil, "%s holds the checkout of %s", dir, m.ID)
 	case err == nil && m.Ready:
 		return k.up(key, m), nil
-	case err == nil, errors.Is(err, fs.ErrNotExist):
-		if err := k.remove(dir); err != nil { // a start a crash cut short, or a folder of nothing
+	case err == nil: // this lease's start a crash cut short: nothing in it was anyone's yet
+		if err := k.remove(dir); err != nil {
 			return core.ObjectUp{}, failed(core.KindJob, nil, "clear %s: %v", dir, err)
+		}
+	case errors.Is(err, fs.ErrNotExist):
+		if _, serr := os.Lstat(dir); serr == nil {
+			return core.ObjectUp{}, failed(core.KindJob, nil, "%s is there and is no lease's (no %s); left as it is", dir, markFile)
 		}
 	default:
 		return core.ObjectUp{}, failed(core.KindJob, nil, "%v", err)
 	}
-	m = Mark{ID: lm.ID, Step: lm.Step, Repo: s.Repo, Ref: s.Ref, Base: Base(s.Repo), Made: time.Now().UTC()}
+	m = Mark{ID: lm.ID, Step: lm.Step, Repo: s.Repo, Ref: s.Ref, Base: Base(s.Repo), Made: time.Now().UTC(), PATH: s.PATH}
 	if err := k.make(dir, m, s.Keep); err != nil {
 		return core.ObjectUp{}, failed(core.KindJob, nil, "%v", err)
 	}
@@ -196,7 +202,6 @@ func (k Kind) Leftovers(_ context.Context, in world.Leftovers) (world.Leftovers,
 // reap removes the checkout of lease id, by its reread mark (I3), when
 // nothing in it would be lost; else it parks it. Either way the lease goes.
 func (k Kind) reap(ctx context.Context, key core.Key, id core.LeaseID) error {
-	k.sweep()
 	dir := k.dir(key)
 	m, err := readMark(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -223,48 +228,171 @@ func (k Kind) reap(ctx context.Context, key core.Key, id core.LeaseID) error {
 	return nil
 }
 
-// unsafe lists what removing the checkout would lose: kept paths, and what
-// git holds that no remote has. A checkout never finished holds nothing.
+// unsafe lists what removing the folder would lose: anything beside the
+// checkout, a process working in it, kept paths, and what git holds that
+// no remote has. A checkout never finished holds nothing. A check that
+// fails is itself a reason: what lease cannot read, it keeps.
 func (k Kind) unsafe(ctx context.Context, dir string, m Mark) ([]string, error) {
-	ws := filepath.Join(dir, m.Base)
 	if !m.Ready {
 		return nil, nil
 	}
-	if _, err := os.Stat(ws); errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
 	var why []string
-	if kept := keptPaths(dir, ws); len(kept) > 0 {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var beside []string
+	for _, e := range ents {
+		if n := e.Name(); n != markFile && n != keepFile && n != m.Base {
+			beside = append(beside, n)
+		}
+	}
+	if len(beside) > 0 {
+		why = append(why, "beside the checkout: "+list(beside))
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, err
+	}
+	users, err := k.Users(real)
+	if err != nil {
+		why = append(why, "cannot tell whether a process works in it: "+err.Error())
+	} else if len(users) > 0 {
+		why = append(why, "in use by "+list(users))
+	}
+	ws := filepath.Join(dir, m.Base)
+	if _, err := os.Lstat(ws); errors.Is(err, fs.ErrNotExist) {
+		return why, nil
+	}
+	kept, bad := keptPaths(dir, ws)
+	if len(kept) > 0 {
 		why = append(why, "kept: "+list(kept))
 	}
-	g := k.git("")
-	lost, err := g.unsaved(ctx, ws, m.Start)
+	if len(bad) > 0 {
+		why = append(why, "keep lines not understood: "+list(bad))
+	}
+	lost, err := k.git(m.PATH).unsaved(ctx, ws, m.Start)
 	return append(why, lost...), err
 }
 
-// keptPaths are the keep file's paths and globs that match something.
-func keptPaths(dir, ws string) []string {
-	f, err := os.Open(filepath.Join(dir, keepFile))
-	if err != nil {
-		return nil
+// keptPaths are the keep file's paths and globs that match something, and
+// the lines it cannot read, each of which parks: a path outside the
+// checkout or a bad pattern. A line may be absolute inside the checkout;
+// ** matches any number of folders.
+func keptPaths(dir, ws string) (kept, bad []string) {
+	b, err := os.ReadFile(filepath.Join(dir, keepFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
 	}
-	defer f.Close()
-	var out []string
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		p := strings.TrimSpace(sc.Text())
-		if p == "" || strings.HasPrefix(p, "#") || !keepable(p) {
+	if err != nil {
+		return nil, []string{err.Error()}
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		p := strings.TrimSpace(line)
+		if p == "" || strings.HasPrefix(p, "#") {
 			continue
 		}
-		matches, _ := filepath.Glob(filepath.Join(ws, p))
+		if filepath.IsAbs(p) {
+			rel, err := filepath.Rel(ws, filepath.Clean(p))
+			if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+				bad = append(bad, p)
+				continue
+			}
+			p = rel
+		}
+		if !keepable(p) {
+			bad = append(bad, p)
+			continue
+		}
+		matches, err := match(ws, p)
+		if err != nil {
+			bad = append(bad, p)
+			continue
+		}
 		for _, x := range matches {
-			rel, _ := filepath.Rel(ws, x)
-			if !slices.Contains(out, rel) {
-				out = append(out, rel)
+			if !slices.Contains(kept, x) {
+				kept = append(kept, x)
 			}
 		}
 	}
-	return out
+	return kept, bad
+}
+
+// match is the paths under ws, relative to it, that the glob p matches:
+// path.Match's syntax, plus ** for any number of folders.
+func match(ws, p string) ([]string, error) {
+	re, err := globRE(p)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.Contains(p, "**") {
+		ms, err := filepath.Glob(filepath.Join(ws, p))
+		var out []string
+		for _, x := range ms {
+			rel, _ := filepath.Rel(ws, x)
+			out = append(out, rel)
+		}
+		return out, err
+	}
+	var out []string
+	err = filepath.WalkDir(ws, func(q string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(ws, q)
+		if rel == ".git" {
+			return filepath.SkipDir
+		}
+		if rel != "." && re.MatchString(filepath.ToSlash(rel)) {
+			out = append(out, rel)
+			if len(out) >= 10 {
+				return filepath.SkipAll
+			}
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// globRE is a glob as a regexp over slash paths; it refuses what
+// path.Match would.
+func globRE(p string) (*regexp.Regexp, error) {
+	if _, err := path.Match(strings.ReplaceAll(p, "**", "*"), ""); err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	b.WriteString("^")
+	for i := 0; i < len(p); i++ {
+		switch c := p[i]; {
+		case strings.HasPrefix(p[i:], "**/"):
+			b.WriteString("(?:.*/)?")
+			i += 2
+		case strings.HasPrefix(p[i:], "**"):
+			b.WriteString(".*")
+			i++
+		case c == '*':
+			b.WriteString("[^/]*")
+		case c == '?':
+			b.WriteString("[^/]")
+		case c == '[':
+			j := strings.IndexByte(p[i:], ']')
+			if j < 0 {
+				return nil, path.ErrBadPattern
+			}
+			b.WriteString(p[i : i+j+1])
+			i += j
+		case c == '\\' && i+1 < len(p):
+			b.WriteString(regexp.QuoteMeta(p[i+1 : i+2]))
+			i++
+		default:
+			b.WriteString(regexp.QuoteMeta(p[i : i+1]))
+		}
+	}
+	b.WriteString("$")
+	return regexp.Compile(b.String())
 }
 
 // list is up to three items and a count of the rest.
@@ -288,6 +416,9 @@ func (k Kind) park(dir string, key core.Key, m Mark, why []string) (string, erro
 		return "", err
 	}
 	to := filepath.Join(k.Root, parkedDir, m.Base+"-"+string(key))
+	if _, err := os.Lstat(to); err == nil {
+		to += fmt.Sprintf("-%d", time.Now().UnixNano())
+	}
 	return to, os.Rename(dir, to)
 }
 
