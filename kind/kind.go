@@ -118,17 +118,29 @@ type AtReady interface {
 	Reclaim(pid int, ids []core.SysVID) error
 }
 
+// Inert is an Objects kind whose objects run nothing (a folder): an up one
+// keeps no daemon alive, and its owner is asked at the next activation.
+type Inert interface{ Inert() bool }
+
+// Namer is a kind that names its lease from its params when the request
+// names none, so one owner's requests for two different things are two
+// leases; the kind's own name otherwise.
+type Namer interface {
+	DefaultName(params map[string]any) string
+}
+
 // Registry is the compiled-in kinds by name, and their capabilities.
 type Registry struct {
 	kinds     map[string]Kind
 	templates map[string]Templates // by kind name
 	objects   map[string]Objects   // by driver name
 	atReady   map[string]AtReady   // by kind name
+	inert     map[string]bool      // by driver name
 }
 
 // New registers ks, refusing two kinds of one name or two of one driver.
 func New(ks ...Kind) (*Registry, error) {
-	r := &Registry{kinds: map[string]Kind{}, templates: map[string]Templates{}, objects: map[string]Objects{}, atReady: map[string]AtReady{}}
+	r := &Registry{kinds: map[string]Kind{}, templates: map[string]Templates{}, objects: map[string]Objects{}, atReady: map[string]AtReady{}, inert: map[string]bool{}}
 	for _, k := range ks {
 		name := k.Name()
 		if _, dup := r.kinds[name]; dup || name == "" {
@@ -143,6 +155,9 @@ func New(ks ...Kind) (*Registry, error) {
 				return nil, fmt.Errorf("driver %q of kind %s registered twice", o.DriverName(), name)
 			}
 			r.objects[o.DriverName()] = o
+			if i, ok := k.(Inert); ok && i.Inert() {
+				r.inert[o.DriverName()] = true
+			}
 		}
 		if a, ok := k.(AtReady); ok {
 			r.atReady[name] = a
@@ -170,6 +185,20 @@ func (r *Registry) EveryObjects() []Objects {
 		out = append(out, r.objects[d])
 	}
 	return out
+}
+
+// Inert: the objects of that driver run nothing.
+func (r *Registry) Inert(driver string) bool { return r.inert[driver] }
+
+// DefaultName is the name a request of that kind with params gets when it
+// names none.
+func (r *Registry) DefaultName(name string, params map[string]any) string {
+	if n, ok := r.kinds[name].(Namer); ok {
+		if d := n.DefaultName(params); d != "" {
+			return d
+		}
+	}
+	return name
 }
 
 // AtReady is the kind with an at-ready record of that name.

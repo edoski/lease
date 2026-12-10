@@ -73,6 +73,18 @@ type Config struct {
 		// the version the other machine has, kept for placed runs only.
 		Path []string `toml:"path"`
 	} `toml:"place"`
+	Workspace struct {
+		// Root is where `lease get workspace` makes checkouts, absolute.
+		// "" is <root>/workspaces.noindex (docs/workspace.md).
+		Root string `toml:"root"`
+	} `toml:"workspace"`
+	Spotlight struct {
+		// Check lists folders lease doctor warns about when macOS Spotlight
+		// indexes files changed in them in the last day, beside lease's
+		// root and the workspace root, which it always checks. A leading ~
+		// is the home folder.
+		Check []string `toml:"check"`
+	} `toml:"spotlight"`
 }
 
 // DefaultPeerLease is where lease setup links the CLI on every machine.
@@ -164,6 +176,14 @@ func parse(b []byte) (*Config, error) {
 	}
 	if c.Place.Lease == "" {
 		c.Place.Lease = DefaultPeerLease
+	}
+	if r := c.Workspace.Root; r != "" && !filepath.IsAbs(r) {
+		return nil, fmt.Errorf("[workspace] root %q is not absolute", r)
+	}
+	for _, p := range c.Spotlight.Check {
+		if !filepath.IsAbs(p) && p != "~" && !strings.HasPrefix(p, "~/") {
+			return nil, fmt.Errorf("[spotlight] check %q is not absolute", p)
+		}
 	}
 	for m, b := range c.PG.Bin {
 		if !filepath.IsAbs(b) {

@@ -69,7 +69,7 @@ func (d *Planner) For(r *wire.Request, name string, params map[string]string, ma
 			return Planned{}, core.Refuse(core.ClassRefused, "bad params: %s passes no flags", r.Target)
 		}
 		if name == "" {
-			name = r.Target
+			name = d.kinds.DefaultName(r.Target, stringParams(params))
 		}
 		pl, rf := d.lowerKind(r.Target, stringParams(params), core.AbsPath(ctx.Checkout), "", ctx.PATH, max)
 		pl.Name = name
