@@ -19,6 +19,7 @@ import (
 	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/journal"
 	"github.com/edoski/lease/kind"
+	"github.com/edoski/lease/kinds/workspace"
 	"github.com/edoski/lease/platform/fake"
 	"github.com/edoski/lease/wire"
 	"github.com/edoski/lease/world"
@@ -120,7 +121,7 @@ func (r *rig) start() {
 	}
 	r.d, err = New(Deps{
 		Root: r.root, Config: &config.Config{}, Self: "/bin/false", Platform: r.p, IDs: r.ids,
-		Kinds: []kind.Kind{r.pg, r.obj}, Journal: log, Leases: leases, Calls: calls, Torn: log.Torn(), Listener: ln, Log: r.log,
+		Kinds: []kind.Kind{r.pg, r.obj, workspace.New(filepath.Join(string(r.root), "workspaces.noindex"), nil)}, Journal: log, Leases: leases, Calls: calls, Torn: log.Torn(), Listener: ln, Log: r.log,
 		Now: func() time.Time { return time.Now().Add(time.Duration(r.skew.Load())) },
 	})
 	if err != nil {

@@ -4,13 +4,16 @@ package main
 
 import (
 	"bytes"
+	stdctx "context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/edoski/lease/core"
 )
@@ -244,4 +247,47 @@ func namesPath(b []byte, path string) bool {
 		}
 		i = end
 	}
+}
+
+// spotlight warns about each folder Spotlight indexes as it changes: one
+// whose files changed in the last day show up in mdfind, the cost that
+// matters (indexing churn during builds). A quiet folder reads ok whether
+// or not it is excluded. Spotlight's exclusion list itself needs root. owned are
+// lease's own folders, fixed by a .noindex name; others are added by hand
+// to Search Privacy.
+func spotlight(owned, others []string) []finding {
+	var out []finding
+	check := func(p, next string) {
+		if _, err := os.Stat(p); err != nil {
+			if !slices.Contains(owned, p) {
+				out = append(out, fix("spotlight "+p, err.Error(), "fix the path in [spotlight] check"))
+			}
+			return
+		}
+		ctx, cancel := stdctx.WithTimeout(stdctx.Background(), 20*time.Second)
+		defer cancel()
+		b, err := exec.CommandContext(ctx, "mdfind", "-onlyin", p, "kMDItemFSContentChangeDate >= $time.today(-1)").Output()
+		if err != nil {
+			out = append(out, fix("spotlight "+p, "mdfind: "+err.Error(), "mdutil -s /"))
+			return
+		}
+		var hits []string
+		for _, l := range strings.Split(string(b), "\n") {
+			if l != "" {
+				hits = append(hits, l)
+			}
+		}
+		if len(hits) == 0 {
+			out = append(out, ok("spotlight: no file changed in the last day is indexed under "+p))
+			return
+		}
+		out = append(out, fix("spotlight "+p, fmt.Sprintf("indexes it: %d files changed in the last day, such as %s", len(hits), hits[0]), next))
+	}
+	for _, p := range owned {
+		check(p, "move it under a folder whose name ends in .noindex, and set [workspace] root or LEASE_ROOT to it")
+	}
+	for _, p := range others {
+		check(p, "add "+p+" once in System Settings > Spotlight > Search Privacy")
+	}
+	return out
 }

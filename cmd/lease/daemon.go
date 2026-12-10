@@ -90,7 +90,7 @@ func startDaemon(ln *net.UnixListener) (*daemon.Daemon, error) {
 		fault = f.at
 	}
 	d, err := daemon.New(daemon.Deps{
-		Root: root, Config: cfg, Self: self, Platform: p, IDs: ids, Kinds: kinds(cfg, p, daemon.Logf(os.Stderr)),
+		Root: root, Config: cfg, Self: self, Platform: p, IDs: ids, Kinds: kinds(root, cfg, p, daemon.Logf(os.Stderr)),
 		Journal: j, Leases: leases, Calls: calls, Torn: log.Torn(), Listener: ln, Floor: floor, Log: os.Stderr, Fault: fault,
 	})
 	if err != nil {

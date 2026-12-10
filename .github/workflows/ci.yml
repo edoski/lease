@@ -37,6 +37,8 @@ jobs:
         run: go test ./owner/... ./t3/... ./cmd/... ./config/... ./wire/... ./kind/... ./daemon/... ./probe/... ./scripts/shadowcheck -count=1 -v
       - name: pg kind (params, keys, refusals, template store)
         run: go test ./kinds/pg/... -count=1 -v
+      - name: workspace kind (checkouts on real git, the reaping rule, leftovers)
+        run: go test ./kinds/workspace/... -count=1 -v
       - name: the container kind, and the driver suite on the runner's own Docker (the Apple leg runs on the Mac, docs/container.md)
         env:
           LEASE_DOCKER: "1"

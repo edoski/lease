@@ -124,3 +124,6 @@ func foreignContainers(leases map[core.LeaseID]bool) []finding {
 
 // launchdStrays: no launchd on Linux.
 func launchdStrays(core.AbsPath, string) []finding { return nil }
+
+// spotlight: Linux has no Spotlight.
+func spotlight(_, _ []string) []finding { return nil }

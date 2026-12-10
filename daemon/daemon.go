@@ -517,7 +517,7 @@ func (d *Daemon) idle() bool {
 		return false
 	}
 	for id, l := range st.Leases {
-		if !d.exe.Idle(id) || supervises(l) {
+		if !d.exe.Idle(id) || supervises(l, d.kinds.Inert) {
 			return false
 		}
 		switch l.State.(type) {
@@ -533,7 +533,9 @@ func (d *Daemon) idle() bool {
 	return true
 }
 
-func supervises(l *core.Lease) bool {
+// supervises: something of l runs that the daemon watches. An up object of
+// an inert driver (a folder) runs nothing.
+func supervises(l *core.Lease, inert func(driver string) bool) bool {
 	for i, run := range l.Runs {
 		switch run := run.(type) {
 		case core.ProcUp:
@@ -543,7 +545,7 @@ func supervises(l *core.Lease) bool {
 				return true // a launcher's leaves, or a job's result kept current
 			}
 		case core.ObjectUp:
-			if run.Running {
+			if run.Running && !inert(run.H.Driver) {
 				return true
 			}
 		case core.Lost:

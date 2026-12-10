@@ -79,6 +79,8 @@ func doctor(args []string) int {
 	}
 	report(pgChecks(cfg)...)
 	report(engine()...)
+	report(workspaceChecks(root, cfg)...)
+	report(spotlight(spotlightPaths(root, cfg))...)
 
 	ids, idErr := sysvIDs()
 	procs, psErr := procTable()

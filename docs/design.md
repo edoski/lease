@@ -605,6 +605,10 @@ On the Mac, memory and disk return to macOS when a container or image is removed
 
 There is no Docker Engine API kind. No repo under `~/dev` uses Testcontainers, pronta's recipe uses `container`, and nothing on an agent path speaks the Docker API (review 1, grep). A `docker-api` kind, through `socktainer` on the Mac, waits for that evidence.
 
+#### `workspace`: a git checkout, reaped with its owner (docs/workspace.md)
+
+`lease get workspace repo=… [ref=…] [keep=…]`. Evidence: on 10 Dec 2026 builders' hand-made clones held 362 GB in about 150 folders on the Mac and more on OVH, with nothing owning their lifecycle. One object step of the inert driver `workspace`: a folder, so an up one keeps no daemon alive (`kind.Inert`), named after its repo when the request names none (`kind.Namer`). Exports `WORKSPACE` and `WORKSPACE_KEEP`. Destroy rereads the folder's mark and removes the checkout only when nothing in it is on no remote and no kept path exists; otherwise it parks it whole under `<root>/parked`, which `lease doctor` names. The root ends in `.noindex`, so Spotlight skips it.
+
 ### 5.2 Recipes: `lease.toml`, contract `lease = 1`
 
 A data file at a repo's root that describes the repo's static stack inside a grant. The CLI reads it from the caller's git top level as the working tree has it, and nowhere else; resolves every `argv[0]` on the caller's `PATH`; and sends it to the daemon, which freezes it into `plan.json`. Teardown needs only the frozen plan, so a deleted or rewritten checkout cannot block it.
