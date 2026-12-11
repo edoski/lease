@@ -202,11 +202,6 @@ func Decide(job Job, here Machine, peers []Machine) Decision {
 	if w := here.Waits(); w != "" {
 		return move(best, fmt.Sprintf("here would wait: %s; %s runs it now (%s)", w, best.Name, best.loadText()))
 	}
-	if job.Cores >= Heavy {
-		if best.Free() >= job.Cores {
-			return move(best, fmt.Sprintf("heavy: its runs use %.1f cores, and %s has %s (%s; here %s)", job.Cores, best.Name, best.freeText(), best.loadText(), here.loadText()))
-		}
-	}
 	if th, ok := here.Predict(); ok {
 		fastest, tf := -1, 0.0
 		for i, p := range fit {
@@ -221,6 +216,11 @@ func Decide(job Job, here Machine, peers []Machine) Decision {
 				return move(p, why)
 			}
 			return stay(why + besides)
+		}
+	}
+	if job.Cores >= Heavy {
+		if best.Free() >= job.Cores {
+			return move(best, fmt.Sprintf("heavy: its runs use %.1f cores, and %s has %s (%s; here %s)", job.Cores, best.Name, best.freeText(), best.loadText(), here.loadText()))
 		}
 	}
 	need := math.Max(job.Cores, 1)

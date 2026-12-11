@@ -43,8 +43,8 @@ The CLI on the agent's machine decides. It is a client of both daemons: this mac
 2. **Stays, with the reason printed:** it is a timing run (`--quiet`), which is measured on its own machine; it uses leases or ports here (`lease run <lease> --`, `--ports`); `--place here`; or this machine names no peers.
 3. **Peers that cannot take it** are named and dropped: unreachable or no lease answers (a peer that did not answer is not asked again for a minute, so a down peer slows no run); memory below the floor; a quiet run holds it or it drains for one, so a plain run would wait; a tool missing or at another version (`ffmpeg 8.0.1, not 9.0 (here 9.0.2)`). `--place <peer>` takes that peer if it fits, and never otherwise.
 4. **Here would wait** (the floor holds, or a quiet run holds or drains this machine): the fit peer with the most free cores takes it.
-5. **Heavy work goes to a peer with room** (Edo, 11 Dec): a job work.json records using 2 cores or more moves to the fit peer with the most free cores when that peer has its cores free, whatever here's load. On 5 to 11 Dec `node --test` (8.7 cores) and `pnpm gate` (4.4) ran 19 hours on the Mac, at load 6 to 21 of 12, declared nowhere, while OVH sat at load 3 of 24.
-6. **History decides once there is enough.** If at least 3 of the entry's past runs on this machine and on a fit peer opened within 0.25 load per core of each machine's load now, their medians predict both run times. The job moves only when the peer's prediction plus 5 s (a move's own cost) is 10% under here's. For example, 86 s on a calm Mac beats OVH's 135 s, while a Mac where the suite took 200 s loses to it.
+5. **History decides once there is enough.** If at least 3 of the entry's past runs on this machine and on a fit peer opened within 0.25 load per core of each machine's load now, their medians predict both run times. The job moves only when the peer's prediction plus 5 s (a move's own cost) is 10% under here's. For example, 86 s on a calm Mac beats OVH's 135 s, while a Mac where the suite took 200 s loses to it.
+6. **Without that history, heavy work goes to a peer with room** (Edo, 11 Dec): a job work.json records using 2 cores or more moves to the fit peer with the most free cores when that peer has its cores free, whatever here's load. On 5 to 11 Dec `node --test` (8.7 cores) and `pnpm gate` (4.4) ran 19 hours on the Mac, at load 6 to 21 of 12, declared nowhere, while OVH sat at load 3 of 24. Measured history, once there is enough, still decides first: a calm Mac that runs a suite faster keeps it.
 7. **Otherwise free cores decide.** Free cores are cores less the larger of load and busy. The job stays if here has its expected cores free. It moves if a fit peer has at least 2 more free cores than here. Otherwise it stays. Here is preferred because a move costs a sync and a calm Mac runs this suite faster.
 
 **Direction.** The Mac places onto OVH only (only its config names a peer). Placing from OVH onto the Mac would need an ssh key on OVH that the Mac accepts, which is a new secret. OVH's `lease ls --all` still lists the runs placed on it.
@@ -75,7 +75,7 @@ lease = ".local/bin/lease"    # the lease CLI on the peers, relative to their ho
 path = ["/home/edo/.local/lib/ffmpeg-9.0/bin"]   # OVH's: folders before PATH for runs placed here, and for the tool versions it reports
 ```
 
-The Mac's own entries, for the heavy commands of its history (`node --test`, `pnpm gate`, which also matches `pnpm -s gate`, and `pnpm test`), in any checkout whose `lease.toml` does not declare them:
+The Mac's own entries, for the heavy commands of its history (`node --test`, and `pnpm gate`, which also matches `pnpm -s gate`), in any checkout whose `lease.toml` does not declare them. A placed run has the peer's environment and none of this machine's leases, so a machine entry names only commands that need neither; a repository's test suite that reads a local lease stays undeclared here, or declares itself with what it needs (`with`):
 
 ```toml
 [place.run.node-test]
@@ -85,11 +85,6 @@ prepare = "[ -z \"$(git ls-files ':/pnpm-lock.yaml')\" ] || pnpm install --froze
 
 [place.run.pnpm-gate]
 match = "pnpm gate"
-tools = { node = "24.", pnpm = "11." }
-prepare = "pnpm install --frozen-lockfile --prefer-offline --reporter=silent"
-
-[place.run.pnpm-test]
-match = "pnpm test"
 tools = { node = "24.", pnpm = "11." }
 prepare = "pnpm install --frozen-lockfile --prefer-offline --reporter=silent"
 ```

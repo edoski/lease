@@ -89,11 +89,11 @@ func TestWantedPeer(t *testing.T) {
 	}
 }
 
-// With Seen runs near the load on both machines, their history decides a
-// light job, not free cores: a job that runs 86 s on a calm Mac and 135 s
-// on OVH stays on a calm Mac even when OVH has more free cores, and a Mac
-// at load 1.5 per core, where it ran 200 s, gives it to OVH. A heavy job
-// goes to a peer with room before history is read.
+// With Seen runs near the load on both machines, their history decides,
+// heavy or not, not free cores: the measured suite runs 86 s on a calm Mac
+// and 135 s on OVH, so a calm Mac keeps it even when OVH has more free
+// cores, and a Mac at load 1.5 per core, where it ran 200 s, gives it to
+// OVH. Without that history a heavy job goes to a peer with room.
 func TestHistoryDecides(t *testing.T) {
 	runs := func(load float64, ran ...float64) []Run {
 		var rs []Run
@@ -106,15 +106,15 @@ func TestHistoryDecides(t *testing.T) {
 	mac.Runs = append(runs(0.2, 84, 86, 90), runs(1.5, 190, 200, 210)...)
 	ovh := m("ovh", State{Cores: 24, Load1: 2.4, Busy: -1})
 	ovh.Runs = runs(0.1, 135, 137, 142)
-	if d := Decide(Job{Cores: 1.5}, mac, []Machine{ovh}); d.Moved || !strings.Contains(d.Why, "predict 86s here") {
+	if d := Decide(Job{Cores: 9}, mac, []Machine{ovh}); d.Moved || !strings.Contains(d.Why, "predict 86s here") {
 		t.Fatalf("a calm Mac gave the suite away: %+v", d)
 	}
 	mac.Load1 = 18
-	if d := Decide(Job{Cores: 1.5}, mac, []Machine{ovh}); !d.Moved || !strings.Contains(d.Why, "200s here") {
+	if d := Decide(Job{Cores: 9}, mac, []Machine{ovh}); !d.Moved || !strings.Contains(d.Why, "200s here") {
 		t.Fatalf("a loaded Mac kept the suite: %+v", d)
 	}
 	if d := Decide(Job{Cores: 9}, m("mac", State{Cores: 12, Load1: 2.4, Busy: -1}), []Machine{ovh}); !d.Moved || !strings.Contains(d.Why, "heavy") {
-		t.Fatalf("a heavy job stayed beside a peer with room: %+v", d)
+		t.Fatalf("a heavy job with no history here stayed beside a peer with room: %+v", d)
 	}
 	ovh.Runs = ovh.Runs[:2] // too few on OVH: free cores decide
 	if d := Decide(Job{Cores: 1.5}, mac, []Machine{ovh}); !d.Moved || !strings.Contains(d.Why, "free cores") {
