@@ -82,6 +82,10 @@ const (
 	// Near is how far, in load per core, a past run's load may be from now
 	// and still predict this run.
 	Near = 0.25
+	// Heavy is the busy cores, by work.json, from which a job is heavy: it
+	// goes to a fit peer with room for it, freeing here for the work that
+	// must stay (Edo, 11 Dec).
+	Heavy = 2.0
 )
 
 // Free is the machine's idle cores: its cores less the larger of its
@@ -148,10 +152,11 @@ func unfit(job Job, here, p Machine) string {
 	return ""
 }
 
-// Decide places job (docs/placement.md, the rule). Here is preferred: a
-// move costs a sync and a stream, and a calm Mac runs a suite faster than
-// OVH. A job moves when here would make it wait, when its history predicts
-// a fit peer finishes it sooner, or, with too little history, when here is
+// Decide places job (docs/placement.md, the rule). A heavy job goes to a
+// fit peer that has its cores free. Otherwise here is preferred: a move
+// costs a sync and a stream, and a calm Mac runs a suite faster than OVH.
+// A job moves when here would make it wait, when its history predicts a
+// fit peer finishes it sooner, or, with too little history, when here is
 // short of its cores and a fit peer has Margin more free.
 func Decide(job Job, here Machine, peers []Machine) Decision {
 	stay := func(why string) Decision { return Decision{Where: here.Name, Why: why} }
@@ -196,6 +201,11 @@ func Decide(job Job, here Machine, peers []Machine) Decision {
 	}
 	if w := here.Waits(); w != "" {
 		return move(best, fmt.Sprintf("here would wait: %s; %s runs it now (%s)", w, best.Name, best.loadText()))
+	}
+	if job.Cores >= Heavy {
+		if best.Free() >= job.Cores {
+			return move(best, fmt.Sprintf("heavy: its runs use %.1f cores, and %s has %s (%s; here %s)", job.Cores, best.Name, best.freeText(), best.loadText(), here.loadText()))
+		}
 	}
 	if th, ok := here.Predict(); ok {
 		fastest, tf := -1, 0.0

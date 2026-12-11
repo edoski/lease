@@ -43,6 +43,8 @@ func TestLoadRefusesUnknownKeysAndRelativePaths(t *testing.T) {
 		"[pg.bin]\n17 = \"bin\"\n",
 		"[place]\npath = [\"bin\"]\n",
 		"[place]\npeers = [\"-oProxyCommand=x\"]\n",
+		"[place.run.x]\nmatch = \"\"\n",
+		"[place.run.x]\nmatch = \"node --test\"\nfetch = [\"../out\"]\n",
 	} {
 		os.WriteFile(filepath.Join(string(root), "config.toml"), []byte(bad), 0o600)
 		if _, err := Load(root); err == nil {
@@ -65,6 +67,11 @@ func TestPlaceConfig(t *testing.T) {
 	c, err := Load(root)
 	if err != nil || c.Place.Peers[0] != "ovh" || c.Place.Lease != DefaultPeerLease || c.Place.Path[0] != "/opt/ffmpeg-9/bin" {
 		t.Fatalf("%+v %v", c.Place, err)
+	}
+	os.WriteFile(filepath.Join(string(root), "config.toml"), []byte("[place]\npeers = [\"ovh\"]\n[place.run.node-test]\nmatch = \"node --test\"\ntools = { node = \"24.\" }\nprepare = \"pnpm install\"\n"), 0o600)
+	c, err = Load(root)
+	if err != nil || len(c.PlaceRuns) != 1 || c.PlaceRuns[0].Name != "node-test" || c.PlaceRuns[0].Tools["node"] != "24." || c.PlaceRuns[0].Prepare != "pnpm install" {
+		t.Fatalf("[place.run]: %+v %v", c.PlaceRuns, err)
 	}
 }
 

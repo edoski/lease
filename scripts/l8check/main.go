@@ -5,7 +5,7 @@
 // everything it made. It touches no process, cluster, container or port it
 // did not start.
 //
-//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,reserve,maxwait,owner,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
+//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,reserve,maxwait,owner,place,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
 //
 // Legs:
 //   - idle: with nothing leased, an activation exits and leaves zero processes.
@@ -30,6 +30,10 @@
 //   - owner: a get as an owner no source serves is refused, naming the
 //     form one serves; lease doctor lists a lease whose owner lease-t3
 //     has no record of.
+//   - place: this machine's [place.run] entry decides where a command
+//     work.json records as heavy runs, in a checkout whose lease.toml
+//     declares nothing; a light one it matches runs here undecided. Its
+//     peer is unreachable, so nothing leaves this machine.
 //   - journal: a journal whose tail is zeros, as ext4 leaves it after a
 //     hard reboot, starts and keeps the cut beside it; one holding a record
 //     a newer release wrote cannot start, and lease run hears why at once.
@@ -66,7 +70,7 @@ import (
 )
 
 var (
-	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,reserve,maxwait,owner,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
+	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,reserve,maxwait,owner,place,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
 	rootFlag  = flag.String("root", "", "the test root; default ~/.lx/l8c (short, for socket paths)")
 	labelFlag = flag.String("label", "", "the activation's label; default dev.lease.test.l8c (Mac), leasel8c (Linux)")
 	eveDir    = flag.String("eve", "", "a scratch checkout of eve with apps/server installed")
@@ -150,6 +154,7 @@ var legs = map[string]func(*h) error{
 	"reserve":  legReserve,
 	"maxwait":  legMaxWait,
 	"owner":    legOwner,
+	"place":    legPlace,
 	"journal":  legJournal,
 	"bench":    legBench,
 	"eve":      legEve,
@@ -1253,6 +1258,48 @@ func legOwner(t *h) error {
 		return fmt.Errorf("lease doctor does not list %s, whose owner T3 has no record of:\n%s", id, doc)
 	}
 	return nil
+}
+
+// ---------- place ----------
+
+// legPlace: a heavy command no lease.toml declares is placed by this
+// machine's own entry; a light one is not.
+func legPlace(t *h) error {
+	if err := t.zero(); err != nil { // the next activation reads the config below
+		return err
+	}
+	path := filepath.Join(t.root, "config.toml")
+	was, _ := os.ReadFile(path)
+	defer os.WriteFile(path, was, 0o600)
+	const peer = "l8c-nopeer.invalid" // .invalid never resolves (RFC 6761): nothing leaves this machine
+	if err := t.appendConfig("[place]\npeers = [\"" + peer + "\"]\n[place.run.shell]\nmatch = \"sh -c\"\n[place.run.echo]\nmatch = \"echo\"\n"); err != nil {
+		return err
+	}
+	work := filepath.Join(t.root, "work.json")
+	wasWork, _ := os.ReadFile(work)
+	defer os.WriteFile(work, wasWork, 0o600)
+	echo, _ := exec.LookPath("echo")
+	b, _ := json.Marshal(map[string]int{"/bin/sh -c": 3000, echo + " light": 500})
+	if err := os.WriteFile(work, b, 0o600); err != nil {
+		return err
+	}
+	heavy, err := t.lease("run", "--", "/bin/sh", "-c", "true")
+	line := ""
+	for _, l := range strings.Split(heavy, "\n") {
+		if strings.HasPrefix(l, "lease: place: ") {
+			line = l
+		}
+	}
+	fmt.Printf("  a command recorded at 3 cores: %s\n", line)
+	if err != nil || !strings.Contains(line, "not "+peer+": unreachable") {
+		return fmt.Errorf("a heavy command matched by [place.run]: %v, want a placement decision naming %s:\n%s", err, peer, heavy)
+	}
+	light, err := t.lease("run", "--", "echo", "light")
+	fmt.Printf("  a command recorded at 0.5 cores: %s\n", firstLine(light))
+	if err != nil || strings.Contains(light, "lease: place: ") {
+		return fmt.Errorf("a light command [place.run] matches: %v, want it run here undecided:\n%s", err, light)
+	}
+	return t.zero()
 }
 
 func lastLine(s string) string {

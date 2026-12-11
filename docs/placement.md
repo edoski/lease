@@ -39,18 +39,19 @@ The CLI on the agent's machine decides. It is a client of both daemons: this mac
 
 **Order.** The first rule that applies decides:
 
-1. **Runs here without deciding:** the command matches no `[place]` entry, or the run is inside a running call's tree, since its call already decided. When two entries match, the one with the most words in `match` wins.
+1. **Runs here without deciding:** the command matches no `[place]` entry of its checkout's `lease.toml`, nor one of this machine's `[place.run]` entries that work.json records using 2 cores or more (`place.Heavy`), or the run is inside a running call's tree, since its call already decided. When two entries match, the one with the most words in `match` wins; the checkout's entry wins over this machine's.
 2. **Stays, with the reason printed:** it is a timing run (`--quiet`), which is measured on its own machine; it uses leases or ports here (`lease run <lease> --`, `--ports`); `--place here`; or this machine names no peers.
 3. **Peers that cannot take it** are named and dropped: unreachable or no lease answers (a peer that did not answer is not asked again for a minute, so a down peer slows no run); memory below the floor; a quiet run holds it or it drains for one, so a plain run would wait; a tool missing or at another version (`ffmpeg 8.0.1, not 9.0 (here 9.0.2)`). `--place <peer>` takes that peer if it fits, and never otherwise.
 4. **Here would wait** (the floor holds, or a quiet run holds or drains this machine): the fit peer with the most free cores takes it.
-5. **History decides once there is enough.** If at least 3 of the entry's past runs on this machine and on a fit peer opened within 0.25 load per core of each machine's load now, their medians predict both run times. The job moves only when the peer's prediction plus 5 s (a move's own cost) is 10% under here's. For example, 86 s on a calm Mac beats OVH's 135 s, while a Mac where the suite took 200 s loses to it.
-6. **Otherwise free cores decide.** Free cores are cores less the larger of load and busy. The job stays if here has its expected cores free. It moves if a fit peer has at least 2 more free cores than here. Otherwise it stays. Here is preferred because a move costs a sync and a calm Mac runs this suite faster.
+5. **Heavy work goes to a peer with room** (Edo, 11 Dec): a job work.json records using 2 cores or more moves to the fit peer with the most free cores when that peer has its cores free, whatever here's load. On 5 to 11 Dec `node --test` (8.7 cores) and `pnpm gate` (4.4) ran 19 hours on the Mac, at load 6 to 21 of 12, declared nowhere, while OVH sat at load 3 of 24.
+6. **History decides once there is enough.** If at least 3 of the entry's past runs on this machine and on a fit peer opened within 0.25 load per core of each machine's load now, their medians predict both run times. The job moves only when the peer's prediction plus 5 s (a move's own cost) is 10% under here's. For example, 86 s on a calm Mac beats OVH's 135 s, while a Mac where the suite took 200 s loses to it.
+7. **Otherwise free cores decide.** Free cores are cores less the larger of load and busy. The job stays if here has its expected cores free. It moves if a fit peer has at least 2 more free cores than here. Otherwise it stays. Here is preferred because a move costs a sync and a calm Mac runs this suite faster.
 
 **Direction.** The Mac places onto OVH only (only its config names a peer). Placing from OVH onto the Mac would need an ssh key on OVH that the Mac accepts, which is a new secret. OVH's `lease ls --all` still lists the runs placed on it.
 
 ## Declaring what may move
 
-A repository declares its movable commands in its `lease.toml`. A command that matches no entry stays:
+A repository declares its movable commands in its `lease.toml`, and a machine its own for every checkout in its config's `[place.run.<name>]`, with the same keys; a machine's entry places a command only once work.json records it heavy, and a checkout's entry for the same command wins. A command that matches no entry stays:
 
 ```toml
 [place.studio-test]
@@ -72,6 +73,25 @@ fetch = []                                      # artefacts brought back, e.g. "
 peers = ["ovh"]        # ssh hosts a declared run may move to (the Mac's)
 lease = ".local/bin/lease"    # the lease CLI on the peers, relative to their home (the default)
 path = ["/home/edo/.local/lib/ffmpeg-9.0/bin"]   # OVH's: folders before PATH for runs placed here, and for the tool versions it reports
+```
+
+The Mac's own entries, for the heavy commands of its history (`node --test`, `pnpm gate`, which also matches `pnpm -s gate`, and `pnpm test`), in any checkout whose `lease.toml` does not declare them:
+
+```toml
+[place.run.node-test]
+match = "node --test"
+tools = { node = "24." }
+prepare = "[ -z \"$(git ls-files ':/pnpm-lock.yaml')\" ] || pnpm install --frozen-lockfile --prefer-offline --reporter=silent"
+
+[place.run.pnpm-gate]
+match = "pnpm gate"
+tools = { node = "24.", pnpm = "11." }
+prepare = "pnpm install --frozen-lockfile --prefer-offline --reporter=silent"
+
+[place.run.pnpm-test]
+match = "pnpm test"
+tools = { node = "24.", pnpm = "11." }
+prepare = "pnpm install --frozen-lockfile --prefer-offline --reporter=silent"
 ```
 
 `path` gives runs placed on OVH the tool versions the Mac has, without changing what OVH's own agents run. OVH's ffmpeg 9.0 is BtbN's 9.0-branch build (`n9.0.2-982`), checksum-checked, in `~/.local/lib/ffmpeg-9.0`.
