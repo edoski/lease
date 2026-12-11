@@ -40,18 +40,23 @@ const (
 // spec is what the placing CLI tells the peer end: which checkout's copy,
 // at which commit, and what to make of it. It travels as one base64 word.
 type spec struct {
-	From    string   `json:"from"`    // the placing machine's name, for lines and history
-	Origin  string   `json:"origin"`  // "<machine id>\t<checkout path>" there, kept beside the work folders
-	Repo    string   `json:"repo"`    // the repository's folder under the peer's placement folder
-	Key     string   `json:"key"`     // the checkout's key: work folders w-<key>.<n>
-	Dir     string   `json:"dir"`     // the caller's folder inside the checkout, where the command runs
-	Entry   string   `json:"entry"`   // "<repo>/<entry>", what history learns the run under
-	SHA     string   `json:"sha"`     // HEAD, pushed to the bare copy
-	With    []string `json:"with"`    // inputs outside git, rsynced into in-<key>/
-	Fetch   []string `json:"fetch"`   // artefacts, copied to Out after the run
-	Out     string   `json:"out"`     // the folder under the repository's the placing CLI fetches from
-	Prepare string   `json:"prepare"` // run first, in Dir
-	Prune   []string `json:"prune"`   // "<repo>/<key>" of the placing machine's checkouts that are gone
+	From   string `json:"from"`   // the placing machine's name, for lines and history
+	Origin string `json:"origin"` // "<machine id>\t<checkout path>" there, kept beside the work folders
+	Repo   string `json:"repo"`   // the repository's folder under the peer's placement folder
+	Key    string `json:"key"`    // the checkout's key: work folders w-<key>.<n>
+	Dir    string `json:"dir"`    // the caller's folder inside the checkout, where the command runs
+	Entry  string `json:"entry"`  // "<repo>/<entry>", what history learns the run under
+	SHA    string `json:"sha"`    // HEAD, pushed to the bare copy
+	Head   string `json:"head"`   // HEAD's branch there (refs/heads/…), "" when detached
+	// Symrefs are the symbolic refs there, such as refs/remotes/origin/HEAD,
+	// and their targets; a push carries them as plain refs.
+	Symrefs map[string]string `json:"symrefs"`
+	Config  [][2]string       `json:"config"`  // the remotes' url and fetch, and HEAD's branch's upstream
+	With    []string          `json:"with"`    // inputs outside git, rsynced into in-<key>/
+	Fetch   []string          `json:"fetch"`   // artefacts, copied to Out after the run
+	Out     string            `json:"out"`     // the folder under the repository's the placing CLI fetches from
+	Prepare string            `json:"prepare"` // run first, in Dir
+	Prune   []string          `json:"prune"`   // "<repo>/<key>" of the placing machine's checkouts that are gone
 }
 
 // probeIn and probeOut are `lease place-probe`'s: the peer's half of a

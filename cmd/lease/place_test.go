@@ -219,3 +219,86 @@ func TestThisMachinesEntriesPlaceHeavyWorkOnly(t *testing.T) {
 		t.Fatalf("the checkout's entry: %+v", e)
 	}
 }
+
+// A placed run sees the checkout's git state as a run here does: its
+// branch and upstream, local branches, tags, and remote-tracking refs,
+// origin/HEAD still naming the default branch, each checkout its own even
+// when two share the peer's repository, and a branch deleted here gone
+// there. On 11 Dec 2026 eve's gate, placed on OVH, died on `git merge-base
+// origin/main HEAD` ("Not a valid object name origin/main"), which passed
+// here.
+func TestAPlacedRunSeesTheCheckoutsRefs(t *testing.T) {
+	root := t.TempDir()
+	up, here, other := filepath.Join(root, "up"), filepath.Join(root, "here"), filepath.Join(root, "other")
+	base := filepath.Join(root, "peer", "repo")
+	for _, d := range []string{up, here, other, base} {
+		os.MkdirAll(d, 0o755)
+	}
+	commit := func(dir, msg string) {
+		os.WriteFile(filepath.Join(dir, "f"), []byte(msg), 0o644)
+		git(t, dir, "add", "f")
+		git(t, dir, "commit", "-qm", msg)
+	}
+	git(t, up, "init", "-q", "-b", "main")
+	commit(up, "one")
+	git(t, up, "tag", "v1")
+	git(t, up, "checkout", "-qb", "dev")
+	commit(up, "two")
+	git(t, other, "clone", "-q", up, ".") // origin/main at "one"
+	git(t, up, "checkout", "-q", "main")
+	commit(up, "three")
+	git(t, up, "checkout", "-q", "dev")
+	git(t, here, "clone", "-q", up, ".") // origin/main at "three"
+	git(t, here, "checkout", "-qb", `fix/v1.2"q`, "--track", "origin/dev")
+	commit(here, "four")
+	git(t, here, "branch", "extra", "origin/main")
+	git(t, base, "init", "-q", "--bare", "repo.git")
+
+	state := func(dir string) string {
+		var out []string
+		for _, args := range [][]string{
+			{"for-each-ref", "--format=%(refname) %(objectname) %(symref)", "refs/heads", "refs/remotes", "refs/tags"},
+			{"symbolic-ref", "HEAD"},
+			{"rev-parse", "HEAD", "@{upstream}"},
+			{"symbolic-ref", "--short", "refs/remotes/origin/HEAD"},
+			{"merge-base", "origin/main", "HEAD"},
+		} {
+			b, _ := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+			out = append(out, strings.TrimSpace(string(b)))
+		}
+		return strings.Join(out, "\n")
+	}
+	run := func(checkout, key string) string {
+		t.Helper()
+		sp := spec{Key: key}
+		if err := readGit(checkout, &sp); err != nil {
+			t.Fatal(err)
+		}
+		if err := push(checkout, filepath.Join(base, "repo.git"), key); err != nil {
+			t.Fatal(err)
+		}
+		work := filepath.Join(base, "w-"+key+".0")
+		if err := checkoutAt(base, work, sp); err != nil {
+			t.Fatal(err)
+		}
+		return work
+	}
+	work := run(here, "k1")
+	if got, want := state(work), state(here); got != want {
+		t.Fatalf("placed:\n%s\nhere:\n%s", got, want)
+	}
+	otherWork := run(other, "k2")
+	if got, want := state(otherWork), state(other); got != want {
+		t.Fatalf("a second checkout of the repository, placed:\n%s\nhere:\n%s", got, want)
+	}
+	git(t, here, "branch", "-D", "extra")
+	commit(here, "five")
+	work = run(here, "k1")
+	if got, want := state(work), state(here); got != want {
+		t.Fatalf("placed again:\n%s\nhere:\n%s", got, want)
+	}
+	prune(base, "k2", false)
+	if refs := git(t, base, "--git-dir=repo.git", "for-each-ref", "refs/place/"); strings.Contains(refs, "/k2/") || !strings.Contains(refs, "/k1/") {
+		t.Fatalf("a gone checkout's refs, or another's, after prune:\n%s", refs)
+	}
+}

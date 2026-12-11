@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -130,25 +131,8 @@ func placed(c *client, arg string, cmd []string) *placedRun {
 		}
 	}
 	os.WriteFile(filepath.Join(base, "w-"+sp.Key+".origin"), []byte(sp.Origin+"\n"), 0o644)
-	git := func(dir string, args ...string) error {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("git %s: %v: %s", args[0], err, firstLine(string(out)))
-		}
-		return nil
-	}
-	if _, err := os.Stat(filepath.Join(work, ".git")); err != nil {
-		os.RemoveAll(work)
-		git(base, "--git-dir=repo.git", "worktree", "prune")
-		if err := git(base, "--git-dir=repo.git", "worktree", "add", "-q", "--detach", work, sp.SHA); err != nil {
-			fail("work folder", err)
-		}
-	}
-	for _, step := range [][]string{{"checkout", "-q", "-f", "--detach", sp.SHA}, {"clean", "-q", "-ffdx", "-e", "node_modules"}} {
-		if err := git(work, step...); err != nil {
-			fail("work folder", err)
-		}
+	if err := checkoutAt(base, work, sp); err != nil {
+		fail("work folder", err)
 	}
 	if err := untar(dirty, work); err != nil {
 		fail("the uncommitted state", err)
@@ -266,7 +250,12 @@ func prune(base, key string, whole bool) {
 	}
 	os.RemoveAll(filepath.Join(base, "in-"+key))
 	os.Remove(filepath.Join(base, "w-"+key+".origin"))
-	exec.Command("git", "--git-dir="+filepath.Join(base, "repo.git"), "worktree", "prune").Run()
+	bare := filepath.Join(base, "repo.git")
+	if refs, err := exec.Command("git", "--git-dir="+bare, "for-each-ref", "--format=delete %(refname)", "refs/place/"+key+"/").Output(); err == nil && len(refs) > 0 {
+		del := exec.Command("git", "--git-dir="+bare, "update-ref", "--stdin")
+		del.Stdin = bytes.NewReader(refs)
+		del.Run()
+	}
 	if rest, _ := filepath.Glob(filepath.Join(base, "w-*")); !whole || len(rest) > 0 {
 		return
 	}
@@ -381,4 +370,114 @@ loop:
 		}
 		syscall.Kill(-pgid, next)
 	}
+}
+
+// checkoutAt makes work, a folder of the repository at base, the checkout
+// as pushed: its own repository on the bare repo's objects, with the
+// checkout's branches, tags and remote-tracking refs, its symbolic refs,
+// HEAD on its branch at the pushed commit, and its remotes' and upstream's
+// config, cleaned like CI. Its own refs keep two checkouts of one
+// repository apart.
+func checkoutAt(base, work string, sp spec) error {
+	git := func(stdin string, args ...string) (string, error) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir, cmd.Stdin = work, strings.NewReader(stdin)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			return "", fmt.Errorf("git %s: %v: %s", args[0], err, firstLine(stderr.String()))
+		}
+		return string(out), nil
+	}
+	bare := filepath.Join(base, "repo.git")
+	alternates := filepath.Join(work, ".git", "objects", "info", "alternates")
+	if _, err := os.Stat(alternates); err != nil {
+		os.RemoveAll(work)
+		if out, err := exec.Command("git", "init", "-q", work).CombinedOutput(); err != nil {
+			return fmt.Errorf("git init: %v: %s", err, firstLine(string(out)))
+		}
+		if _, err := git("", "config", "include.path", "place.config"); err != nil {
+			return err
+		}
+		if err := os.WriteFile(alternates, []byte(filepath.Join(bare, "objects")+"\n"), 0o644); err != nil {
+			return err
+		}
+	}
+	if _, err := git("", "checkout", "-q", "-f", "--detach", sp.SHA); err != nil {
+		return err
+	}
+	at := "refs/place/" + sp.Key + "/"
+	pushed, err := git("", "--git-dir="+bare, "for-each-ref", "--format=%(objectname) %(refname)", at+"heads/", at+"remotes/", at+"tags/")
+	if err != nil {
+		return err
+	}
+	ours := map[string]string{} // the checkout's refs, symbolic ones aside
+	for l := range strings.Lines(pushed) {
+		sha, ref, _ := strings.Cut(strings.TrimSpace(l), " ")
+		if name := "refs/" + strings.TrimPrefix(ref, at); sp.Symrefs[name] == "" {
+			ours[name] = sha
+		}
+	}
+	have, err := git("", "for-each-ref", "--format=%(objectname) %(refname) %(symref)", "refs/heads/", "refs/remotes/", "refs/tags/")
+	if err != nil {
+		return err
+	}
+	want, symrefs := maps.Clone(ours), maps.Clone(sp.Symrefs)
+	var drop, set strings.Builder
+	for l := range strings.Lines(have) { // only what changed is written: rewriting 1,600 refs cost eve's checkout 0.3 s a run
+		f := strings.Fields(l)
+		switch {
+		case len(f) == 3 && symrefs[f[1]] == f[2]:
+			delete(symrefs, f[1])
+		case len(f) == 2 && want[f[1]] == f[0]:
+			delete(want, f[1])
+		case len(f) >= 2:
+			fmt.Fprintf(&drop, "delete %s\n", f[1])
+		}
+	}
+	for ref, sha := range want {
+		fmt.Fprintf(&set, "update %s %s\n", ref, sha)
+	}
+	for _, tx := range []string{drop.String(), set.String()} { // apart, so a/b may replace a
+		if tx == "" {
+			continue
+		}
+		if _, err := git(tx, "update-ref", "--no-deref", "--stdin"); err != nil {
+			return err
+		}
+	}
+	for ref, target := range symrefs {
+		if _, err := git("", "symbolic-ref", ref, target); err != nil {
+			return err
+		}
+	}
+	if sp.Head != "" && ours[sp.Head] == sp.SHA { // else HEAD moved there after it was read: stay detached
+		if _, err := git("", "symbolic-ref", "HEAD", sp.Head); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(work, ".git", "place.config"), []byte(configFile(sp.Config)), 0o644); err != nil {
+		return err
+	}
+	_, err = git("", "clean", "-q", "-ffdx", "-e", "node_modules")
+	return err
+}
+
+// configFile is git config entries (section.subsection.name, value) as a
+// config file.
+func configFile(entries [][2]string) string {
+	q := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\t", `\t`)
+	var b strings.Builder
+	for _, kv := range entries {
+		section, rest, _ := strings.Cut(kv[0], ".")
+		i := strings.LastIndexByte(rest, '.')
+		if i < 0 {
+			fmt.Fprintf(&b, "[%s]\n", section)
+		} else {
+			fmt.Fprintf(&b, "[%s \"%s\"]\n", section, q.Replace(rest[:i]))
+		}
+		fmt.Fprintf(&b, "\t%s = \"%s\"\n", rest[i+1:], q.Replace(kv[1]))
+	}
+	return b.String()
 }
