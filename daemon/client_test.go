@@ -280,3 +280,34 @@ func TestTheClientEnvelopeIsLeaseClient1(t *testing.T) {
 	req = `{"id":6,"op":"api","method":"spawn","body":{"name":"api","argv":["/bin/false"]}}`
 	check(req, call(req), `{"id":6,"refusal":{"class":"conflict","cause":"api is not a proc","next":"call it with another name","lease":"`+id+`"},"lease":"`+id+`"}`)
 }
+
+// A run no owner runs (a plain ssh command, a hook) owns what it gets, its
+// targets and what its command gets, as its call, as a placed run does: the
+// core deletes a call's leases after it ends (I5). Without it the get was refused
+// "no owner", and agents made up owner names no source answers, whose
+// leases nothing ever reaped.
+func TestAnOwnerlessRunsLeasesAreItsCalls(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	h := newLines(t, buildCLI(t), lineCase{name: t.Name(), toml: devToml})
+	defer h.stop()
+	h.owner = ""
+	owners := func() []string {
+		var out []string
+		h.onLoop(func() {
+			for _, l := range h.d.exe.State().Leases {
+				out = append(out, l.Owner.String())
+			}
+		})
+		return out
+	}
+	h.cli("run", "--", "sh", "-c", `"$0" get dev >/dev/null`, h.bin)
+	h.cli("run", "dev", "name=second", "--", "true")
+	if out := h.out.String(); strings.Count(out, "exit 0\n") != 2 {
+		t.Fatalf("an ownerless run's get failed:\n%s", out)
+	}
+	if got := owners(); len(got) != 2 || !strings.HasPrefix(got[0], "call:") || !strings.HasPrefix(got[1], "call:") {
+		t.Errorf("the ownerless runs' leases are owned by %v, not by their calls", got)
+	}
+}

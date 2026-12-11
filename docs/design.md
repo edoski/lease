@@ -361,7 +361,7 @@ When a call's CLI exits, however it dies, the daemon stops everything that carri
 
 No resource is owned by the machine. The pieces that serve many leases (the Mac's container services and builder, the template store) belong to the driver or store that uses them and stop when their last user does.
 
-The CLI finds the caller's owner from machine config: `[owner] from = ["$LEASE_OWNER", "t3:thread/$T3CODE_THREAD_ID"]`, first non-empty wins. The `lease-t3` installer adds the second entry. With neither set, `lease get` refuses and names `lease run`.
+The CLI finds the caller's owner from machine config: `[owner] from = ["$LEASE_OWNER", "t3:thread/$T3CODE_THREAD_ID"]`, first non-empty wins. The `lease-t3` installer adds the second entry. With neither set, `lease get` refuses and names `lease run`. A `lease run` with neither owns its targets as its call and hands its command `LEASE_OWNER=call:<id>`, as a placed run does, so what it and its command get is the run's and is deleted after it ends (I5). Evidence: on 9 to 11 Dec agents sending commands to another machine over plain ssh, where no thread id reaches, made up owners (`builder:<name>`, `agent:<name>`, `thread:<id>`) to get past the refusal; no source answers those schemes, so 20 of their leases, browsers and sandboxes, were still up two days later.
 
 ---
 
