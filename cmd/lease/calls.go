@@ -263,10 +263,11 @@ func run(args []string) int {
 		}
 	}
 	set("TMPDIR", rep.Tmp)
-	if t, ok := platformCall(c.root, rep.Tmp); ok && pr != nil {
-		// a placed command's leases are its call's, deleted when it ends:
-		// this machine cannot ask the placing machine's owners
-		set("LEASE_OWNER", core.CallOwner(t).String())
+	if t, ok := platformCall(c.root, rep.Tmp); ok && (pr != nil || owner == "") {
+		// the leases of a placed or ownerless run, its targets' and its
+		// command's, are its call's, deleted when it ends
+		owner = core.CallOwner(t).String()
+		set("LEASE_OWNER", owner)
 	}
 	ctx := context()
 	for _, t := range targets {
