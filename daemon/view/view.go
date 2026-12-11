@@ -491,6 +491,7 @@ func (d View) whyCall(st *core.State, c *core.Call) string {
 			return b.String()
 		case st.Low:
 			fmt.Fprintf(&b, "light, waiting: %s\n", core.MemText(st.Mem))
+			return b.String()
 		case !core.InRunningTree(st, c) && !core.MemFits(st, c):
 			fmt.Fprintf(&b, "light, waiting: %s\n", core.FitText(st, c))
 			return b.String()

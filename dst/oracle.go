@@ -32,7 +32,8 @@ type oracle struct {
 	openLow   map[core.CallID]core.Instant // lowClock at each call's open
 	observed  core.Observed                // what the last restart read of the world
 	slotCalls map[core.CallID]core.Instant // calls with a named slot after the last step, and when each took it
-	unfit     map[core.CallID]bool         // calls seen waiting for their recorded peak to fit (I21)
+	unfitFrom map[core.CallID]core.Instant // since when each call has waited for its recorded peak to fit (I21)
+	unfitFor  map[core.CallID]core.Instant // the time each call waited so before that
 }
 
 type requester struct {
@@ -53,7 +54,7 @@ func newOracle(s *Sim) *oracle {
 		batches: map[uint64]core.AskOwners{}, truth: map[uint64]map[core.OwnerURI]bool{}, flights: map[core.LeaseID]flight{},
 		got: map[uint64]map[core.OwnerURI]core.Answer{}, lastAsked: map[core.OwnerURI]uint64{},
 		rerunBy: map[core.LeaseID]requester{}, stuck: map[core.CallID]bool{}, drains: map[core.CallID]bool{},
-		openLow: map[core.CallID]core.Instant{}, slotCalls: map[core.CallID]core.Instant{}, unfit: map[core.CallID]bool{},
+		openLow: map[core.CallID]core.Instant{}, slotCalls: map[core.CallID]core.Instant{}, unfitFrom: map[core.CallID]core.Instant{}, unfitFor: map[core.CallID]core.Instant{},
 	}
 }
 
@@ -817,21 +818,16 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 		if c.Slot != nil && c.Slot.Held == 0 && (o.slotFull(c) || o.slotBehind(c)) {
 			continue // it waits for its named slot, full or with a run ahead of it, which its holders and its --max bound (I23)
 		}
+		fits := o.memFits(c)
+		o.timeUnfit(id, fits, now)
 		if o.low {
 			continue // it waits on memory, which only its --max bounds (I21)
 		}
-		if !o.memFits(c) {
-			if !o.unfit[id] {
-				o.unfit[id] = true
-				s.Stats.PeakWaits++
-			}
+		if !fits {
 			continue // it waits for its recorded peak to fit, which the running work's ends bound (I21)
 		}
-		if o.unfit[id] {
-			continue // its wait on its peak is not timed; the running work it waited on bounds it
-		}
-		if waited := now - c.Opened - o.lowSince(id); waited >= core.Instant(core.QuietDrainMax+core.QuietHoldMax)*1_000_000 {
-			s.violate("I20", "light %s still waits on quiet %v after its open, past a drain and its hold, not counting its wait on memory", id, time.Duration(waited)*time.Microsecond)
+		if waited := now - c.Opened - o.lowSince(id) - o.unfitFor[id]; waited >= core.Instant(core.QuietDrainMax+core.QuietHoldMax)*1_000_000 {
+			s.violate("I20", "light %s still waits on quiet %v after its open, past a drain and its hold, not counting its waits on memory", id, time.Duration(waited)*time.Microsecond)
 			return
 		}
 		if drain || held != nil {
@@ -881,8 +877,8 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 					break // a drain keeps them back, through the hold after it (I20)
 				}
 				c := st.Calls[id]
-				if c == nil || c.Exec != "" || o.inRunningTree(c) || c.Opened >= since {
-					continue
+				if c == nil || c.Exec != "" || o.inRunningTree(c) || c.Opened >= since || !o.memFits(c) {
+					continue // one waiting on its recorded peak does not hold the head back
 				}
 				if _, light := c.Admission.(core.Light); light {
 					s.violate("I18", "quiet %s held while light %s, kept back before it reached the head, still waits", held.ID, id)
@@ -928,10 +924,7 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 			return
 		}
 	}
-	if head != nil && !o.memFits(head) {
-		o.unfit[head.ID] = true
-	}
-	if head != nil && headSince != 0 && now >= headSince.Add(core.QuietDrainAfter+core.QuietDrainMax) && asked(st, head.ID) && !o.low && !o.unfit[head.ID] {
+	if head != nil && headSince != 0 && now >= headSince.Add(core.QuietDrainAfter+core.QuietDrainMax) && asked(st, head.ID) && !o.low && o.memFits(head) {
 		s.violate("I20", "quiet %s still waits at the head %v after it got there", head.ID, time.Duration(now-headSince)*time.Microsecond)
 		return
 	}
@@ -1121,11 +1114,11 @@ func (o *oracle) pending(ran func(*core.Call) bool) core.Bytes {
 	return p
 }
 
-// fitted checks I21 by recorded use: a call from outside every running tree
-// let in this step, a light run answered or a quiet call held, had its
-// recorded peak fit beside the rest of the peaks of the calls already
-// running before the step. Calls let in earlier in the same step only add
-// to what the core counted, so this bound is the looser one.
+// fitted checks I21 by recorded use: the calls from outside every running
+// tree let in this step, light runs answered and quiet calls held, had
+// their recorded peaks fit, together, beside the rest of the peaks of the
+// calls already running before the step, unless nothing was expected of
+// any of them but the last one's.
 func (o *oracle) fitted(in core.Input, effs []core.Effect, before snap) bool {
 	s, st := o.s, o.s.st
 	if st.Mem.Floor == 0 {
@@ -1144,10 +1137,9 @@ func (o *oracle) fitted(in core.Input, effs []core.Effect, before snap) bool {
 		_, queued := before.heads[r.ID]
 		return light && before.calls[r.ID] && !waited && !queued && r.ID != asks
 	})
-	if p == 0 {
-		return true
-	}
-	over := func(c *core.Call) bool { return c.Mem > 0 && st.Mem.Avail-p-c.Mem < st.Mem.Floor }
+	// let: the calls from outside every running tree this step let in with a
+	// recorded peak, light runs answered and quiet calls newly held
+	var let []*core.Call
 	waits := before.waits
 	if op, ok := in.(core.Open); ok && !before.calls[op.Call.ID] {
 		waits = maps.Clone(waits)
@@ -1159,22 +1151,53 @@ func (o *oracle) fitted(in core.Input, effs []core.Effect, before snap) bool {
 			continue
 		}
 		for _, id := range slices.Sorted(maps.Keys(waits)) {
-			if c := st.Calls[id]; waits[id] == r.Req && c != nil && c.Exec == "" && !o.inRunningTree(c) && over(c) {
-				s.violate("I21", "call %s let in with its recorded %s past what is free: %s available, floor %s, %s more expected of the work running", id, core.GiB(c.Mem), core.GiB(st.Mem.Avail), core.GiB(st.Mem.Floor), core.GiB(p))
-				return false
+			if c := st.Calls[id]; waits[id] == r.Req && c != nil && c.Exec == "" && c.Mem > 0 && !o.inRunningTree(c) {
+				if _, light := c.Admission.(core.Light); light {
+					let = append(let, c)
+				}
 			}
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
 		c := st.Calls[id]
-		if _, held := c.Admission.(core.QuietHeld); held && over(c) {
+		if _, held := c.Admission.(core.QuietHeld); held && c.Mem > 0 && !o.inRunningTree(c) {
 			if _, was := before.held[id]; !was {
-				s.violate("I21", "quiet %s held with its recorded %s past what is free: %s available, floor %s, %s more expected of the work running", id, core.GiB(c.Mem), core.GiB(st.Mem.Avail), core.GiB(st.Mem.Floor), core.GiB(p))
-				return false
+				let = append(let, c)
 			}
 		}
 	}
+	// Whatever order the core took them in, the last it let in saw the rest
+	// of them as running: if anything was expected of them or of the work
+	// before, all of them together must fit.
+	var sum, most core.Bytes
+	for _, c := range let {
+		more := max(0, c.Mem-st.Mem.Used[c.ID])
+		sum += more
+		most = max(most, more)
+	}
+	if len(let) > 0 && p+sum-most > 0 && st.Mem.Avail-p-sum < st.Mem.Floor {
+		ids := make([]core.CallID, len(let))
+		for i, c := range let {
+			ids[i] = c.ID
+		}
+		s.violate("I21", "%v let in with recorded peaks of %s more past what is free: %s available, floor %s, %s more expected of the work running before", ids, core.GiB(sum), core.GiB(st.Mem.Avail), core.GiB(st.Mem.Floor), core.GiB(p))
+		return false
+	}
 	return true
+}
+
+// timeUnfit keeps the time call id has waited for its recorded peak to
+// fit, from what the oracle read at each step, which only an input moves.
+func (o *oracle) timeUnfit(id core.CallID, fits bool, now core.Instant) {
+	from, waiting := o.unfitFrom[id]
+	switch {
+	case !fits && !waiting:
+		o.unfitFrom[id] = now
+		o.s.Stats.PeakWaits++
+	case fits && waiting:
+		o.unfitFor[id] += now - from
+		delete(o.unfitFrom, id)
+	}
 }
 
 // lowClock is the time spent low up to now.
@@ -1357,7 +1380,7 @@ func (o *oracle) keptBack(st *core.State, head *core.Call, headSince core.Instan
 	}
 	for id := range st.CallWaits {
 		c := st.Calls[id]
-		if c == nil || c.Exec != "" || c.Opened >= headSince || o.inRunningTree(c) {
+		if c == nil || c.Exec != "" || c.Opened >= headSince || o.inRunningTree(c) || !o.memFits(c) {
 			continue
 		}
 		if _, light := c.Admission.(core.Light); light {

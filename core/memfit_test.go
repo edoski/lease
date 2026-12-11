@@ -64,3 +64,21 @@ func TestATreesOwnRunIsNotHeldByItsPeak(t *testing.T) {
 		t.Fatalf("Pending = %s, want the root's 4.0 GiB only", GiB(p))
 	}
 }
+
+// Runs freed in one pass, as a reading rises past the floor, each count
+// the ones let in before them: two of three 4 GiB runs fit in 9 GiB above
+// the floor, as they do opened one by one (I21).
+func TestRunsFreedTogetherCountEachOther(t *testing.T) {
+	a := newAdmission(t)
+	a.reading(2<<30, nil) // below the floor: all three wait
+	a.openHolding("r1@1", 4<<30)
+	a.openHolding("r2@1", 4<<30)
+	a.openHolding("r3@1", 4<<30)
+	if len(a.ans) != 0 {
+		t.Fatalf("let in %v below the floor", a.ans)
+	}
+	a.reading(12<<30, nil)
+	if !a.ans["r1@1"] || !a.ans["r2@1"] || a.ans["r3@1"] {
+		t.Fatalf("let in %v in one pass; want two whose peaks fit in 9 GiB above the floor", a.ans)
+	}
+}

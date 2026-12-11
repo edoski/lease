@@ -344,8 +344,8 @@ func (r *red) keptBack(w QuietWaiting) bool {
 		if c == nil || c.Exec != "" || c.Opened >= w.Head {
 			continue
 		}
-		if _, light := c.Admission.(Light); light && !r.inRunningTree(c) {
-			return true
+		if _, light := c.Admission.(Light); light && !r.inRunningTree(c) && MemFits(r.s, c) {
+			return true // one waiting on its recorded peak would not run first, so it holds no head back
 		}
 	}
 	return false
@@ -721,9 +721,8 @@ func MemText(m Reading) string {
 // Pending is the memory the running calls from outside every running tree
 // are still expected to take (I21): each one's recorded peak (Call.Mem)
 // less what the last reading saw its tree use. A call no reading has seen
-// yet counts whole: on 9 Dec OVH let in about 25 heavy runs at once, each
-// above the floor when it opened and none yet near its peak, and one was
-// OOM-killed.
+// yet counts whole: runs let in one after another each see the ones
+// before them, not a reading taken before those grew (design §4.4).
 func Pending(s *State) Bytes {
 	var p Bytes
 	for _, c := range s.Calls {
