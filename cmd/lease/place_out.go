@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -306,11 +307,9 @@ func runOn(c *client, peer, dir string, sp spec, checkout string, cmd []string, 
 	if !filepath.IsAbs(dir) {
 		return 0, fmt.Errorf("%s gave no placement folder", peer)
 	}
-	sha, err := output("git", "-C", checkout, "rev-parse", "HEAD")
-	if err != nil {
-		return 0, fmt.Errorf("git rev-parse HEAD: %v", err)
+	if err := readGit(checkout, &sp); err != nil {
+		return 0, err
 	}
-	sp.SHA = sha
 	dirty, err := dirtyTar(checkout)
 	if err != nil {
 		return 0, err
@@ -319,12 +318,7 @@ func runOn(c *client, peer, dir string, sp spec, checkout string, cmd []string, 
 	errs := make([]error, 1+len(sp.With))
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		push := exec.Command("git", "-C", checkout, "push", "-q", "ssh://"+peer+base+"/repo.git",
-			"+HEAD:refs/place/"+sp.Key+"/head", "+refs/remotes/*:refs/place/"+sp.Key+"/remotes/*")
-		push.Env = append(os.Environ(), "GIT_SSH_COMMAND="+sshE())
-		if out, err := push.CombinedOutput(); err != nil {
-			errs[0] = fmt.Errorf("git push: %v: %s", err, firstLine(string(out)))
-		}
+		errs[0] = push(checkout, "ssh://"+peer+base+"/repo.git", sp.Key, "GIT_SSH_COMMAND="+sshE())
 	})
 	for i, w := range sp.With {
 		wg.Go(func() {
@@ -495,4 +489,70 @@ func stream(peer, line string, dirty []byte) int {
 		}
 	}
 	return code
+}
+
+// readGit records in sp the checkout's git state a push does not carry:
+// HEAD, the branch it is on, the symbolic refs, and the config that makes
+// @{upstream} and the remotes resolve.
+func readGit(checkout string, sp *spec) error {
+	head, err := output("git", "-C", checkout, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD")
+	if err != nil {
+		return fmt.Errorf("git rev-parse HEAD: %v", err)
+	}
+	sp.SHA, sp.Head, _ = strings.Cut(head, "\n")
+	if !strings.HasPrefix(sp.Head, "refs/heads/") { // detached
+		sp.Head = ""
+	}
+	refs, err := exec.Command("git", "-C", checkout, "for-each-ref", "--format=%(refname) %(symref)", "refs/heads", "refs/remotes", "refs/tags").Output()
+	if err != nil {
+		return fmt.Errorf("git for-each-ref: %v", err)
+	}
+	sp.Symrefs = map[string]string{}
+	for l := range strings.Lines(string(refs)) {
+		if ref, target, _ := strings.Cut(strings.TrimSpace(l), " "); target != "" {
+			sp.Symrefs[ref] = target
+		}
+	}
+	cfg, _ := exec.Command("git", "-C", checkout, "config", "-z", "--get-regexp", `^(remote|branch)\.`).Output() // exit 1 when none
+	branch := "branch." + strings.TrimPrefix(sp.Head, "refs/heads/") + "."
+	for e := range strings.SplitSeq(string(cfg), "\x00") {
+		k, v, _ := strings.Cut(e, "\n")
+		remote := strings.HasPrefix(k, "remote.") && (strings.HasSuffix(k, ".url") || strings.HasSuffix(k, ".fetch"))
+		upstream := sp.Head != "" && (k == branch+"remote" || k == branch+"merge")
+		if remote && strings.HasSuffix(k, ".url") {
+			v = noSecret(v)
+		}
+		if remote || upstream {
+			sp.Config = append(sp.Config, [2]string{k, v})
+		}
+	}
+	return nil
+}
+
+// noSecret is a remote's URL without a password or an http token, which
+// would sit in the peer's argv and work folders.
+func noSecret(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	if _, pw := u.User.Password(); pw || u.Scheme == "http" || u.Scheme == "https" {
+		u.User = nil
+		return u.String()
+	}
+	return raw
+}
+
+// push sends the checkout's HEAD, branches, tags and remote-tracking refs
+// to url, the peer's bare repo, under refs/place/<key>/, dropping those it
+// no longer has.
+func push(checkout, to, key string, env ...string) error {
+	at := "refs/place/" + key + "/"
+	cmd := exec.Command("git", "-C", checkout, "push", "-q", "--atomic", "--prune", to, "+HEAD:"+at+"head",
+		"+refs/heads/*:"+at+"heads/*", "+refs/remotes/*:"+at+"remotes/*", "+refs/tags/*:"+at+"tags/*")
+	cmd.Env = append(os.Environ(), env...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git push: %v: %s", err, firstLine(string(out)))
+	}
+	return nil
 }
