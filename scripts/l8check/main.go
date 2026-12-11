@@ -19,7 +19,8 @@
 //     killed, nothing left after.
 //   - quiet: Daedalus's check: a quiet call runs a lease get, a nested
 //     lease run, Chrome and ffmpeg inside its tree without waiting on
-//     itself; a plain lease run waits until it ends, never beside it; a
+//     itself; a plain lease run waits until it ends when it keeps the
+//     machine, and starts at once beside the reserve it keeps otherwise; a
 //     process outside lease does not wait.
 //   - reserve: a quiet run whose work.json records one core keeps two of
 //     the machine's cores, and a plain run starts beside it at once; with
@@ -819,7 +820,8 @@ func legMemFit(t *h) error {
 		}
 	}
 	if avail < 10 {
-		return fmt.Errorf("the machine has %.1f GiB available: the leg needs 10 GiB\n%s", avail, ls)
+		fmt.Printf("  skipped: the machine has %.1f GiB available, and the leg needs 10 GiB\n", avail)
+		return nil
 	}
 	if err := t.zero(); err != nil { // the next activation reads the floor and memory.json below
 		return err
@@ -1104,7 +1106,21 @@ func legQuiet(t *h) error {
 		return err
 	}
 	time.Sleep(3 * time.Second)
-	// a plain lease run waits until the quiet call ends (I18)
+	held := ""
+	for deadline := time.Now().Add(10 * time.Second); held == "" && time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		ls, _ := t.lease("ls", "--all")
+		for _, l := range strings.Split(ls, "\n") {
+			if strings.Contains(l, "quiet:") && strings.Contains(l, " held ") {
+				held = strings.TrimSpace(l)
+			}
+		}
+	}
+	if held == "" {
+		return fmt.Errorf("the quiet call is not held 13s after its open")
+	}
+	// keeps the machine: its work has no record yet. A reserve: a plain run
+	// whose recorded use fits beside it starts at once (I18)
+	reserve := strings.Contains(held, "keeps ")
 	rOpen := time.Now()
 	r := exec.Command(t.bin, "run", "--max", "3600", "--", "/bin/sh", "-c", fmt.Sprintf("date +%%s > %s/render.start", dir))
 	r.Env, r.Dir = t.env, t.co
@@ -1135,10 +1151,15 @@ func legQuiet(t *h) error {
 	}
 	rs, _ := os.ReadFile(filepath.Join(dir, "render.start"))
 	rsec, _ := strconv.ParseInt(strings.TrimSpace(string(rs)), 10, 64)
-	// The quiet call is held from its open on an idle test install, so the
-	// plain run, opened after it, starts only once its whole run has ended.
+	// The quiet call is held from its open on an idle test install. Keeping
+	// the machine, the plain run opened after it starts only once its whole
+	// run has ended; beside a reserve, the plain run of a fraction of a core
+	// starts at once.
 	qEnd := t0.Add(qd).Unix()
-	if rsec < qEnd-2 || rsec > qEnd+5 {
+	switch {
+	case reserve && rsec > rOpen.Unix()+5:
+		return fmt.Errorf("the plain run started %ds after it opened beside %q: want it to start at once", rsec-rOpen.Unix(), held)
+	case !reserve && (rsec < qEnd-2 || rsec > qEnd+5):
 		return fmt.Errorf("the plain run started %ds after it opened, the quiet call ended %ds after it: want it to start as the quiet call ended", rsec-rOpen.Unix(), qEnd-rOpen.Unix())
 	}
 	// work outside this test install is other work: on a busy machine the
@@ -1165,8 +1186,8 @@ func legQuiet(t *h) error {
 	if ff != "" {
 		extra = append(extra, "ffmpeg")
 	}
-	fmt.Printf("  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run waited %ds on it; the outside render ran in %v; %s",
-		*quietDur, extra, qd.Round(time.Second), rsec-rOpen.Unix(), oTook.Round(time.Millisecond), lastLine(qout.String()))
+	fmt.Printf("  %s\n  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run waited %ds on it; the outside render ran in %v; %s",
+		held, *quietDur, extra, qd.Round(time.Second), rsec-rOpen.Unix(), oTook.Round(time.Millisecond), lastLine(qout.String()))
 	return nil
 }
 
