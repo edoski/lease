@@ -327,6 +327,47 @@ func TestReapRemovesOnlyWhatNoRemoteLoses(t *testing.T) {
 		{"the checkout removed by its owner", nil, func(t *testing.T, ws, _ string) {
 			os.RemoveAll(ws)
 		}, ""},
+		{"the checkout emptied by its owner", nil, func(t *testing.T, ws, _ string) {
+			os.RemoveAll(ws)
+			os.MkdirAll(filepath.Join(ws, "a/b"), 0o755)
+		}, ""},
+		{"logs beside the checkout", nil, func(t *testing.T, ws, _ string) {
+			os.WriteFile(filepath.Join(filepath.Dir(ws), "run.log"), []byte("ok"), 0o644)
+			os.WriteFile(filepath.Join(filepath.Dir(ws), "second.LOG"), []byte("ok"), 0o644)
+		}, ""},
+		{"an empty folder beside the checkout", nil, func(t *testing.T, ws, _ string) {
+			os.MkdirAll(filepath.Join(filepath.Dir(ws), "out/empty"), 0o755)
+		}, ""},
+		{"untracked logs inside the checkout", nil, func(t *testing.T, ws, _ string) {
+			os.MkdirAll(filepath.Join(ws, "proof"), 0o755)
+			os.WriteFile(filepath.Join(ws, "proof/run 1.log"), []byte("ok"), 0o644)
+			os.WriteFile(filepath.Join(ws, "tést.log"), []byte("ok"), 0o644)
+		}, ""},
+		{"a log beside the checkout and a note", nil, func(t *testing.T, ws, _ string) {
+			os.WriteFile(filepath.Join(filepath.Dir(ws), "run.log"), []byte("ok"), 0o644)
+			os.WriteFile(filepath.Join(filepath.Dir(ws), "notes.txt"), []byte("x"), 0o644)
+		}, "beside the checkout: notes.txt"},
+		{"a folder of logs beside the checkout", nil, func(t *testing.T, ws, _ string) {
+			os.MkdirAll(filepath.Join(filepath.Dir(ws), "logs"), 0o755)
+			os.WriteFile(filepath.Join(filepath.Dir(ws), "logs/run.log"), []byte("ok"), 0o644)
+			os.MkdirAll(filepath.Join(filepath.Dir(ws), "logs/empty"), 0o755)
+		}, ""},
+		{"a folder of logs and a take beside the checkout", nil, func(t *testing.T, ws, _ string) {
+			os.MkdirAll(filepath.Join(filepath.Dir(ws), "out"), 0o755)
+			os.WriteFile(filepath.Join(filepath.Dir(ws), "out/run.log"), []byte("ok"), 0o644)
+			os.WriteFile(filepath.Join(filepath.Dir(ws), "out/take.mp4"), []byte("x"), 0o644)
+		}, "beside the checkout: out"},
+		{"a tracked log changed", nil, func(t *testing.T, ws, _ string) {
+			os.WriteFile(filepath.Join(ws, "tracked.log"), []byte("x"), 0o644)
+			sh(t, ws, "add", "tracked.log")
+		}, "uncommitted: tracked.log"},
+		{"a kept log", nil, func(t *testing.T, ws, keepFile string) {
+			os.WriteFile(filepath.Join(ws, "proof.log"), []byte("ok"), 0o644)
+			os.WriteFile(keepFile, []byte("proof.log\n"), 0o644)
+		}, "kept: proof.log"},
+		{"a link named like a log", nil, func(t *testing.T, ws, _ string) {
+			os.Symlink("/etc/hosts", filepath.Join(ws, "hosts.log"))
+		}, "uncommitted: hosts.log"},
 	}
 	k := newKind(t)
 	for _, c := range cases {

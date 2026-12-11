@@ -191,7 +191,7 @@ func lock(ctx context.Context, path string) (func(), error) {
 var inProgress = []string{"rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"}
 
 // unsaved lists what ws holds that no remote has: uncommitted or untracked
-// files git does not ignore, files hidden from status (assume-unchanged,
+// files git does not ignore, untracked log files aside, files hidden from status (assume-unchanged,
 // skip-worktree), a stash, an operation in progress, linked worktrees, and
 // commits of HEAD or a branch, in ws or any submodule, on no remote branch.
 // start, the commit first checked out, came from the repo. It fetches
@@ -217,14 +217,17 @@ func (g gitRun) unsaved(ctx context.Context, ws, start string) ([]string, error)
 	if err != nil {
 		return nil, err
 	}
-	if lines := nonEmpty(st); len(lines) > 0 {
-		var names []string
-		for _, l := range lines {
-			if len(l) > 3 {
-				names = append(names, l[3:])
-			}
+	var names []string
+	for _, l := range nonEmpty(st) {
+		if len(l) <= 3 {
+			continue
 		}
-		why = append(why, fmt.Sprintf("%d uncommitted: %s", len(lines), list(names)))
+		if name := l[3:]; !strings.HasPrefix(l, "?? ") || !onlyLogs(filepath.Join(ws, unquote(name))) {
+			names = append(names, name)
+		}
+	}
+	if len(names) > 0 {
+		why = append(why, fmt.Sprintf("%d uncommitted: %s", len(names), list(names)))
 	}
 	ls, err := g.run(ctx, ws, "ls-files", "-v")
 	if err != nil {
@@ -337,4 +340,13 @@ func nonEmpty(s string) []string {
 		}
 	}
 	return out
+}
+
+// unquote undoes the C-style quoting git status gives a path with unusual
+// characters; a path it cannot read stays as written, which keeps it.
+func unquote(p string) string {
+	if q, err := strconv.Unquote(p); err == nil && strings.HasPrefix(p, `"`) {
+		return q
+	}
+	return p
 }
