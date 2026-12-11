@@ -334,9 +334,12 @@ func (r *red) expire(req ReqID) {
 	}
 	for c, q := range s.CallWaits {
 		if q == req {
-			rf := r.lightWaiting(s.Calls[c]) // read while the call still waits, so it is not counted as running
-			if w, quiet := s.Calls[c].Admission.(QuietWaiting); quiet {
-				rf = r.quietWaiting(s.Calls[c], w)
+			call := s.Calls[c]
+			rf := r.lightWaiting(call) // read while the call still waits, so it is not counted as running
+			if w, quiet := call.Admission.(QuietWaiting); quiet {
+				rf = r.quietWaiting(call, w)
+			} else if !slotHeld(call) && call.Exec == "" && r.lightAdmitted(call, r.held(), r.window(), r.drain()) {
+				rf = r.slotWaiting(call) // nothing else holds it back
 			}
 			delete(s.CallWaits, c)
 			r.refuseWith(req, rf)

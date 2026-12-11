@@ -154,6 +154,9 @@ func (m *Machine) stopCall(e core.StopCall) ([]string, error) {
 		}
 	}
 	g.Seen, g.Retry = readSeen(string(dirs[0]))
+	if e.CLI.Pid > 1 {
+		g.Also = []core.ProcHandle{e.CLI} // its owner settled while it lives (I23)
+	}
 	found, kerr := m.p.KillCall(e.Call, g, "TERM", Grace)
 	if kerr != nil && !g.Retry {
 		writeSeen(string(dirs[0]), platform.Handles(found))

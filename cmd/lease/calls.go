@@ -133,6 +133,7 @@ func run(args []string) int {
 	params := map[string]string{}
 	var passed []string
 	quiet, urgent, urgentSet := false, "", false
+	slot, slotSet := "", false
 	max := 0.0
 	mode, placedArg := "", ""
 	for i := 0; i < len(pre); i++ {
@@ -160,6 +161,11 @@ func run(args []string) int {
 			urgent, urgentSet = pre[i], true
 		case strings.HasPrefix(a, "--urgent="):
 			urgent, urgentSet = strings.TrimPrefix(a, "--urgent="), true
+		case a == "--slot" && i+1 < len(pre):
+			i++
+			slot, slotSet = pre[i], true
+		case strings.HasPrefix(a, "--slot="):
+			slot, slotSet = strings.TrimPrefix(a, "--slot="), true
 		case a == "--ports" && i+1 < len(pre):
 			i++
 			ports = append(ports, strings.Split(pre[i], ",")...)
@@ -193,6 +199,11 @@ func run(args []string) int {
 			refuse(rf)
 		}
 	}
+	if slotSet {
+		if rf := core.CheckSlot(slot, quiet, false); rf != nil {
+			refuse(rf)
+		}
+	}
 	c := newClient()
 	var pr *placedRun // this run is a peer's, placed here (docs/placement.md)
 	entry := ""
@@ -206,6 +217,8 @@ func run(args []string) int {
 		switch {
 		case quiet:
 			stay = "a timing run (--quiet) is measured on its own machine"
+		case slotSet:
+			stay = "it holds a slot on this machine (--slot)"
 		case len(targets) > 0 || len(ports) > 0:
 			stay = "it uses leases or ports on this machine"
 		}
@@ -220,7 +233,7 @@ func run(args []string) int {
 	owner := c.owner()
 	start := time.Now()
 	var load0 *core.LoadStamp
-	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Work: workOf(cmd), Max: max, Admitted: admitted(c.root), Place: entry, From: pr.from()}
+	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Slot: slot, Work: workOf(cmd), Max: max, Admitted: admitted(c.root), Place: entry, From: pr.from()}
 	reattach := func() error {
 		open.Reattach = true // the open was answered: the call was let in
 		rep := c.do(open, nil, nil)

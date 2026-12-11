@@ -127,3 +127,7 @@ func launchdStrays(core.AbsPath, string) []finding { return nil }
 
 // spotlight: Linux has no Spotlight.
 func spotlight(_, _ []string) []finding { return nil }
+
+// restartDaemon is the command that restarts the daemon under label; its
+// socket starts it again on the next call.
+func restartDaemon(label string) string { return "systemctl --user stop " + label + ".service" }

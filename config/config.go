@@ -85,6 +85,18 @@ type Config struct {
 		// is the home folder.
 		Check []string `toml:"check"`
 	} `toml:"spotlight"`
+	// Slots is how many runs hold each named slot at once (§4.4, I23):
+	// [slots] heavy-proof = 2. A slot it does not name holds one.
+	Slots map[string]int `toml:"slots"`
+}
+
+// SlotSize is how many runs hold the slot name at once: its [slots]
+// entry, 1 when it has none.
+func (c *Config) SlotSize(name string) int {
+	if n := c.Slots[name]; n > 0 {
+		return n
+	}
+	return 1
 }
 
 // DefaultPeerLease is where lease setup links the CLI on every machine.
@@ -183,6 +195,14 @@ func parse(b []byte) (*Config, error) {
 	for _, p := range c.Spotlight.Check {
 		if !filepath.IsAbs(p) && p != "~" && !strings.HasPrefix(p, "~/") {
 			return nil, fmt.Errorf("[spotlight] check %q is not absolute", p)
+		}
+	}
+	for name, n := range c.Slots {
+		if rf := core.CheckSlot(name, false, false); rf != nil {
+			return nil, fmt.Errorf("[slots] %q is not a slot name: 1 to %d bytes of a-z, 0-9, '-', '.' and '_', starting with a letter or a digit", name, core.MaxSlotName)
+		}
+		if n < 1 {
+			return nil, fmt.Errorf("[slots] %s = %d: a slot holds at least one run", name, n)
 		}
 	}
 	for m, b := range c.PG.Bin {

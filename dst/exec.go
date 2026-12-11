@@ -148,6 +148,9 @@ func (s *Sim) exec(it item) {
 				if lm, isLease := m.(core.LeaseMark); ok && isLease && e.Exec != "" && lm.ID == e.Exec && lm.Step == core.ExecStep(e.Call) {
 					ps = append(ps, p)
 				}
+				if e.CLI.Pid != 0 && s.w.handle(p) == e.CLI && !slices.Contains(ps, p) {
+					ps = append(ps, p) // a settled owner's CLI, by its handle (I23)
+				}
 			}
 			it.done(core.CallStopped{Call: e.Call, Err: s.w.tryKill(ps, "call")})
 		})

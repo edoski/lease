@@ -349,6 +349,14 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 	if parent != nil {
 		call.Admitted = parent.id
 	}
+	if _, light := c.ask.(core.Light); light {
+		switch s.rng.IntN(5) {
+		case 0:
+			call.Slot = &core.Slot{Name: "unit", Size: 1} // a named slot (I23), at times inside its holder's tree
+		case 1:
+			call.Slot = &core.Slot{Name: "pair", Size: 2}
+		}
+	}
 	life := s.dur(10, 8000)
 	switch _, quiet := c.ask.(core.QuietWaiting); {
 	case quiet && s.rng.IntN(4) == 0:
@@ -385,6 +393,13 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 			return
 		}
 		c.in = true
+		if call.Slot != nil && s.st != nil {
+			if sc := s.st.Calls[c.id]; sc != nil && (sc.Slot == nil || sc.Slot.Held == 0) {
+				s.violate("I23", "call %s let in without the slot %s it waits for", c.id, call.Slot.Name)
+				return
+			}
+			s.Stats.SlotRuns++
+		}
 		body := func(core.Reply) {
 			if !p.alive {
 				return

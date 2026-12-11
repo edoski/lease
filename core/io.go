@@ -426,10 +426,14 @@ type StartExec struct {
 
 // StopCall stops everything carrying the call's mark, and its exec step.
 // The call's record stays until it completes, so a restart stops it again.
+// CLI is set when the call ended for its owner's Ended read (I23), not for
+// its CLI's exit: that process, by its handle and never its group, which
+// is its caller's, stops too, so it starts no command after its call.
 type StopCall struct {
 	Call CallID
 	Exec LeaseID
 	Key  Key
+	CLI  ProcHandle
 }
 
 // Reply answers a request: with Refusal, its failure; without, its result.

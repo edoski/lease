@@ -118,6 +118,7 @@ func (d View) Ls(st *core.State, all bool, owner core.OwnerURI, cpu CPU) string 
 	}
 	if all {
 		b.WriteString(d.admission(st))
+		b.WriteString(d.slots(st))
 		if cpu.Cores > 0 {
 			fmt.Fprintf(&b, "cpu: %s/%d cores busy\n", cores(cpu.Busy), cpu.Cores)
 		}
@@ -184,6 +185,59 @@ func (d View) admission(st *core.State) string {
 			}
 			b.WriteString("\n")
 		}
+	}
+	return b.String()
+}
+
+// slots is one line per named slot a call holds or waits for (§4.4,
+// I23): "slot: <name> 1/1: <call> held 4m, <run>; 2 waiting: <call>
+// 3m, <call> 1m".
+func (d View) slots(st *core.State) string {
+	var b strings.Builder
+	for _, name := range core.Slots(st) {
+		holders, waiting := core.Holders(st, name), core.SlotWaiting(st, name)
+		size := 1
+		for _, c := range append(slices.Clone(holders), waiting...) {
+			size = c.Slot.Size // the latest open's, as the config said then
+		}
+		fmt.Fprintf(&b, "slot: %s %d/%d", name, len(holders), size)
+		for _, h := range holders {
+			fmt.Fprintf(&b, ": %s held %s, %s", h.ID, d.ago(h.Slot.Held), core.RunText(h))
+		}
+		if len(waiting) > 0 {
+			fmt.Fprintf(&b, "; %d waiting:", len(waiting))
+			for i, w := range waiting {
+				if i > 0 {
+					b.WriteString(",")
+				}
+				fmt.Fprintf(&b, " %s %s", w.ID, d.ago(w.Opened))
+			}
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// slotOf is a call's slot in its why: whether it holds it, and if it
+// waits, its place and who holds it; "" for a call with no slot.
+func (d View) slotOf(st *core.State, c *core.Call) string {
+	if c.Slot == nil {
+		return ""
+	}
+	if c.Slot.Held != 0 {
+		if v := c.Slot.Via; v != "" && st.Calls[v] != nil {
+			return fmt.Sprintf("slot %s: holds it through call %s\n", c.Slot.Name, v)
+		}
+		return fmt.Sprintf("slot %s: holds it, since %s\n", c.Slot.Name, d.ago(c.Slot.Held))
+	}
+	if _, waits := st.CallWaits[c.ID]; !waits {
+		return fmt.Sprintf("slot %s: not held; its CLI stopped waiting\n", c.Slot.Name)
+	}
+	q := core.SlotWaiting(st, c.Slot.Name)
+	var b strings.Builder
+	fmt.Fprintf(&b, "slot %s: waiting, %d ahead, at most %d at once\n", c.Slot.Name, slices.Index(q, c), c.Slot.Size)
+	for _, h := range core.Holders(st, c.Slot.Name) {
+		fmt.Fprintf(&b, "  held by %s, for %s (call %s)\n", core.RunText(h), d.ago(h.Slot.Held), h.ID)
 	}
 	return b.String()
 }
@@ -362,6 +416,7 @@ func (d View) Why(st *core.State, what string) string {
 func (d View) whyCall(st *core.State, c *core.Call) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "call %s: %s, open %s\n", c.ID, core.RunText(c), d.ago(c.Opened))
+	b.WriteString(d.slotOf(st, c))
 	now := d.now()
 	_, waits := st.CallWaits[c.ID]
 	var held *core.Call

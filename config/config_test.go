@@ -153,3 +153,20 @@ func TestMemoryFloorAndOOMScore(t *testing.T) {
 		t.Errorf("oom_score_adj = 900: %v", err)
 	}
 }
+
+// [slots] names how many runs hold a slot at once; a slot it does not name
+// holds one, and a bad name or a size under one is refused.
+func TestSlotsConfig(t *testing.T) {
+	root := core.AbsPath(t.TempDir())
+	os.WriteFile(filepath.Join(string(root), "config.toml"), []byte("[slots]\nheavy-proof = 2\n"), 0o600)
+	c, err := Load(root)
+	if err != nil || c.SlotSize("heavy-proof") != 2 || c.SlotSize("encoder") != 1 {
+		t.Fatalf("%+v %v", c.Slots, err)
+	}
+	for _, bad := range []string{"[slots]\nheavy-proof = 0\n", "[slots]\n\"Heavy Proof\" = 1\n"} {
+		os.WriteFile(filepath.Join(string(root), "config.toml"), []byte(bad), 0o600)
+		if _, err := Load(root); err == nil {
+			t.Errorf("Load accepted %q", bad)
+		}
+	}
+}

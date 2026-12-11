@@ -10,7 +10,7 @@ import (
 	"github.com/edoski/lease/core"
 )
 
-// oracle checks I1 to I22 after every step, from the core's state, the fake
+// oracle checks I1 to I23 after every step, from the core's state, the fake
 // world's truth and its own record of what happened. It reimplements the
 // rules it checks rather than calling the guards it tests.
 type oracle struct {
@@ -31,6 +31,7 @@ type oracle struct {
 	lowBefore core.Instant                 // the time spent low before lowFrom
 	openLow   map[core.CallID]core.Instant // lowClock at each call's open
 	observed  core.Observed                // what the last restart read of the world
+	slotCalls map[core.CallID]bool         // calls with a named slot after the last step
 }
 
 type requester struct {
@@ -51,7 +52,7 @@ func newOracle(s *Sim) *oracle {
 		batches: map[uint64]core.AskOwners{}, truth: map[uint64]map[core.OwnerURI]bool{}, flights: map[core.LeaseID]flight{},
 		got: map[uint64]map[core.OwnerURI]core.Answer{}, lastAsked: map[core.OwnerURI]uint64{},
 		rerunBy: map[core.LeaseID]requester{}, stuck: map[core.CallID]bool{}, drains: map[core.CallID]bool{},
-		openLow: map[core.CallID]core.Instant{},
+		openLow: map[core.CallID]core.Instant{}, slotCalls: map[core.CallID]bool{},
 	}
 }
 
@@ -182,7 +183,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 				s.violate("I4", "lease stop shed %s while it was held", l.ID)
 			}
 		}
-		if now == "shed" && o.idle(l.ID) {
+		if now == "shed" && o.idle(l.ID) && !stopsAdded(effs, l.ID) { // an added proc whose start ended after the shed is stopped by this step's effects (seed 7184)
 			for _, pid := range sortedPids(s.w.procs) {
 				// an exec's command whose call's stop failed waits for that stop's retry
 				if p := s.w.procs[pid]; p.lease == l.ID && !p.foreign && !o.stuck[execCall(p.step)] {
@@ -206,6 +207,7 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 	}
 	o.unique()
 	o.quiet()
+	o.slots(in)
 	o.floor(in, effs, before)
 	o.admission(in, effs, before)
 	if e, ok := in.(core.End); ok {
@@ -594,6 +596,9 @@ func (o *oracle) quiet() {
 		if c == nil || c.Exec != "" {
 			continue // an exec waits for its lease, not for admission
 		}
+		if c.Slot != nil && c.Slot.Held == 0 && !o.holdsThrough(c) {
+			continue // it waits for a named slot its tree does not hold (I23), not for admission
+		}
 		for a, i := st.Calls[c.Admitted], 0; a != nil && i < 64; a, i = st.Calls[a.Admitted], i+1 {
 			if core.Running(st, a) {
 				o.s.violate("I15", "call %s waits on admission inside running call %s's tree", id, a.ID)
@@ -601,6 +606,91 @@ func (o *oracle) quiet() {
 			}
 		}
 	}
+}
+
+// stopsAdded: effs stop an added proc of lease id. The checks here run
+// before a step's effects are queued, so the executor is idle while the
+// stop of a proc that came up after its lease shed is still among them.
+func stopsAdded(effs []core.Effect, id core.LeaseID) bool {
+	for _, e := range effs {
+		if st, ok := e.(core.StopAdded); ok && st.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// slots checks I23 after every step: no more calls hold a named slot than
+// the least size its holders were told, a call inside a holder's tree
+// counting once; and no call holds or waits for a slot once its owner was
+// read Ended. That a call is let in only holding its slot is checked as
+// its answer arrives (runCall).
+func (o *oracle) slots(in core.Input) {
+	st := o.s.st
+	byName := map[string][]*core.Call{} // one per tree that holds it
+	trees := map[string]bool{}
+	now := map[core.CallID]bool{}
+	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
+		c := st.Calls[id]
+		if c.Slot == nil {
+			continue
+		}
+		now[id] = true
+		tree := c.Slot.Via
+		if tree == "" {
+			tree = c.ID
+		}
+		if c.Slot.Held != 0 && !trees[c.Slot.Name+" "+string(tree)] {
+			trees[c.Slot.Name+" "+string(tree)] = true // work a holder let in is its tree's, even past its end
+			byName[c.Slot.Name] = append(byName[c.Slot.Name], c)
+		}
+		if v := c.Slot.Via; v != "" {
+			if h := st.Calls[v]; h != nil && (h.Slot == nil || h.Slot.Name != c.Slot.Name || h.Slot.Via != "") {
+				o.s.violate("I23", "call %s holds slot %s through %s, which took no slot %s for its tree", id, c.Slot.Name, v, c.Slot.Name)
+				return
+			}
+		}
+
+		if a, ok := st.Answers[c.Owner]; ok && !c.Owner.IsZero() && !strings.HasPrefix(c.Owner.String(), "call:") && a.Known && a.Phase == core.Ended {
+			o.s.violate("I23", "call %s holds or waits for slot %s, but its owner %s was read Ended in batch %d", id, c.Slot.Name, c.Owner, a.Batch)
+			return
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(byName)) {
+		hs := byName[name]
+		size := hs[0].Slot.Size
+		for _, h := range hs {
+			size = min(size, h.Slot.Size)
+		}
+		if len(hs) > size {
+			var ids []string
+			for _, h := range hs {
+				ids = append(ids, fmt.Sprintf("%s (held %d, in %s, via %s)", h.ID, h.Slot.Held, h.Admitted, h.Slot.Via))
+			}
+			o.s.violate("I23", "%d calls hold slot %s at once, of size %d: %s", len(hs), name, size, strings.Join(ids, ", "))
+			return
+		}
+	}
+	if _, answers := in.(core.Answers); answers {
+		for id := range o.slotCalls {
+			if !now[id] {
+				o.s.Stats.SlotSettled++
+			}
+		}
+	}
+	o.slotCalls = now
+}
+
+// holdsThrough: a call c was started inside, at any depth, holds the slot
+// c names.
+func (o *oracle) holdsThrough(c *core.Call) bool {
+	st := o.s.st
+	for a, i := st.Calls[c.Admitted], 0; a != nil && i < 64; a, i = st.Calls[a.Admitted], i+1 {
+		if a.Slot != nil && a.Slot.Name == c.Slot.Name && a.Slot.Held != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // admission checks I17 to I20 after every step (§4.4).
@@ -648,6 +738,9 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 		}
 		if _, light := c.Admission.(core.Light); !light {
 			continue
+		}
+		if c.Slot != nil && c.Slot.Held == 0 {
+			continue // it waits for its named slot, which its holders and its --max bound (I23)
 		}
 		if o.low {
 			continue // it waits on memory, which only its --max bounds (I21)

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/view"
 )
 
 // A container that carries lease's mark is a lease's only while the daemon
@@ -36,5 +37,31 @@ func TestDoctorListsAContainerWhoseLeaseIsGone(t *testing.T) {
 	}
 	if got := unmarked("apple", "container rm -f", objs[1:2], nil); len(got) != 1 || !strings.Contains(got[0].problem, "not checked without the daemon") {
 		t.Errorf("without the daemon: %+v", got)
+	}
+}
+
+// A slot's holder is stale when its CLI is gone, or the CLI's pid is
+// another process now, or its owner reads ended; one whose owner reads
+// unknown is flagged too, since its settling would not free the slot.
+func TestDoctorFlagsAStaleSlotHolder(t *testing.T) {
+	live := core.ProcHandle{Pid: 10, StartUs: 1}
+	handles := map[int]core.ProcHandle{10: live, 11: {Pid: 11, StartUs: 99}}
+	handleOf := func(pid int) (core.ProcHandle, bool) { h, ok := handles[pid]; return h, ok }
+	holds := []view.SlotHold{
+		{Slot: "a", Call: "10@1", CLI: live, Run: "pid 10 (prove), by t3:thread/x"},
+		{Slot: "b", Call: "12@1", CLI: core.ProcHandle{Pid: 12, StartUs: 1}, Run: "pid 12 (prove), by t3:thread/x", Waiting: 2},
+		{Slot: "c", Call: "11@1", CLI: core.ProcHandle{Pid: 11, StartUs: 1}, Run: "pid 11 (prove), by t3:thread/x"},
+		{Slot: "d", Call: "10@1", CLI: live, Run: "pid 10 (prove), by t3:thread/y", Ended: true},
+		{Slot: "e", Call: "10@1", CLI: live, Run: "pid 10 (prove), by t3:thread/z", Unknown: "no answer from its source"},
+	}
+	got := slotHolders(holds, handleOf, "restart")
+	want := []string{"ok slot a: held by call 10@1", "fix slot b: stale holder: call 12@1 (pid 12 (prove), by t3:thread/x) still holds it, but its CLI is gone, 2 waiting; next: restart", "fix slot c: stale holder", "fix slot d: stale holder: call 10@1 (pid 10 (prove), by t3:thread/y) still holds it, but its owner reads ended", "fix slot e: holder call 10@1"}
+	if len(got) != len(want) {
+		t.Fatalf("%d lines, want %d: %v", len(got), len(want), got)
+	}
+	for i, w := range want {
+		if !strings.HasPrefix(got[i].String(), w) {
+			t.Errorf("line %d = %q, want it to start %q", i, got[i], w)
+		}
 	}
 }

@@ -7,7 +7,7 @@
 | Check | Command |
 |---|---|
 | 2,000 seeds, the teardown-race and misread schedules, recipe tests; CI runs 2,000 on a pull request and, on `main`, five shards of 2,000 (`DST_FROM` 1 to 8001), 10,000 seeds | `go test ./core/... ./dst/...` (`DST_SEEDS`, `DST_FROM`; `DST_SEED=<n>` reruns one with its trace) |
-| Each guard of I1 to I22 and L1 removed fails a run on its own invariant: a seed for the core's and the executor's, the daemon's in-process tests for its own | `go run ./scripts/guards` (`-only I5`) |
+| Each guard of I1 to I23 and L1 removed fails a run on its own invariant: a seed for the core's and the executor's, the daemon's in-process tests for its own | `go run ./scripts/guards` (`-only I5`) |
 | `core` imports no I/O package | `TestCoreImportsNoIO` |
 | No project's name (`daedalus`, `academy`, `eve`, `gtm` or the company's name, whole words, any case) in a new line of the non-test Go sources or `skill/SKILL.md`; the lines that named one on 4 Dec are counted per file and the count only shrinks | `go test ./core -run TestNoProjectNames` |
 | Every switch over a sealed interface is exhaustive | `go tool go-sumtype ./core/ ./dst/` |
@@ -77,6 +77,12 @@ Destroy only through the core's identity rules: `ProcHandle.Same`, `DirMade.Same
 
 - An `Open` asking `QuietWaiting` with a zero `Owner`, from outside every running call's tree, is refused at once with `core.NoOwnerQuiet` (`refused: quiet: no owner; …`, exit 2); its call never opens. Inside a running tree it is light work, as I15 says, owner or not. Evidence: `docs/research/quiet-5-dec.md`.
 - The simulation opens one top-level run in eight with no owner, a hook outside every thread, so some ask `--quiet`; its oracle checks that no call with no owner is ever `QuietWaiting` or `QuietHeld`.
+
+## Added for named slots (I23)
+
+- `Call.Slot` is `--slot`'s `{Name, Size, Held, Via}`, journaled with omitempty: `Size` from `[slots]` when the call opened, `Held` its grant's instant (0 while it waits), `Via` the holder whose tree it holds the slot through. `grantSlots` runs in `admit` before light calls are answered: per slot, waiting calls in `Opened` order take it while fewer trees than the least holder's size hold it, and the first one admission would not let in keeps its place. A light call is answered only holding its slot. Its `--max` line is `core.slotWaiting`'s, once nothing else holds it back.
+- Owner batches ask the owners of slot calls as they ask leases' (`slotOwners`), with no lease too; `settled` ends each slot call whose owner the batch read Ended (`endCall(id, true)`): the ending record carries `StopCLI`, and its `StopCall`, retried and after a restart too, carries the CLI's handle, which `platform.Groups.Also` stops by its handle alone, never its group. A waiting call of that owner is refused `gone: slot <name>: its owner <owner> ended`.
+- The simulation opens one light run in five on a slot, `unit` of size 1 or `pair` of size 2, at times inside a holder's tree; its oracle checks I23's bound per tree, that no call answered lacks its slot, and that no slot call outlives an Ended read of its owner. I15's and I17's checks skip a call waiting on a slot its tree does not hold. Seed 20 found a settled call's CLI starting its command after its call ended, which the CLI's stop closed; seed 380 a failed stop whose retry forgot the CLI, which `StopCLI` closed; seed 633 a run nested two holders deep counted apart once the inner one ended, which `Via` naming the tree's first holder closed.
 
 ## Added for quiet's blocker lines
 

@@ -737,6 +737,15 @@ run = ["${frob}"]
 		},
 		run("run", "--quiet", "--max", "10", "--", "true"), // --max bounds the case if the drain never ends it
 	}},
+	{name: "waiting for a slot", steps: []func(*lines){
+		func(h *lines) {
+			h.deliver(core.Open{Req: 0, Now: h.d.now(), Call: core.Call{ID: "1@1", CLI: core.ProcHandle{Pid: 1}, Owner: mustOwner("test:other"), Work: "/usr/bin/pnpm prove", Slot: &core.Slot{Name: "heavy-proof", Size: 1}}, Ask: core.Light{}})
+		},
+		run("run", "--slot", "heavy-proof", "--max", "0.2", "--", "true"),
+	}},
+	{name: "--slot refused", steps: []func(*lines){
+		run("run", "--slot", "Heavy Proof", "--", "true"), run("run", "--quiet", "--slot", "heavy-proof", "--", "true"),
+	}},
 	{name: "a quiet run with no owner", steps: []func(*lines){as(""), run("run", "--quiet", "--", "true"), run("run", "--", "true")}},
 	{name: "--urgent refused", steps: []func(*lines){
 		run("run", "--urgent", "prod down", "--", "true"), run("run", "--quiet", "--urgent=", "--", "true"),

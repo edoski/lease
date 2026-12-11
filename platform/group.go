@@ -14,6 +14,10 @@ type Groups struct {
 	Leaders []core.ProcHandle
 	Retry   bool
 	Seen    []core.ProcHandle
+	// Also are single processes stopped with the call, each by its handle
+	// and never its group: the CLI of a call that ended for its owner's
+	// settling, whose group is its caller's.
+	Also []core.ProcHandle
 }
 
 // CallTargets is what KillCall stops, from one read of the processes and
@@ -30,7 +34,7 @@ func CallTargets(procs []Proc, found map[int]Member, c core.CallID, g Groups) []
 		switch {
 		case member && m.Tag == (CallTag{c}):
 			out = append(out, m)
-		case in[p.H.Pid]:
+		case in[p.H.Pid], !p.Foreign && slices.ContainsFunc(g.Also, p.H.Same): // each by its handle (I3)
 			out = append(out, Member{H: p.H, Name: p.Name, Tag: m.Tag})
 		}
 	}
