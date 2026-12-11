@@ -3,6 +3,7 @@ package view
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/journal"
@@ -58,7 +59,7 @@ func (d View) Doctor(st *core.State) (DoctorReport, error) {
 		waiting := len(core.SlotWaiting(st, name))
 		for _, c := range core.Holders(st, name) {
 			h := SlotHold{Slot: name, Call: c.ID, CLI: c.CLI, Run: core.RunText(c), Held: c.Slot.Held, Waiting: waiting}
-			if a, ok := st.Answers[c.Owner]; ok && !c.Owner.IsZero() {
+			if a, ok := st.Answers[c.Owner]; ok && !c.Owner.IsZero() && !strings.HasPrefix(c.Owner.String(), "call:") { // a call owner is its call's, which no batch reads
 				h.Ended = a.Effective() == core.Ended
 				if !a.Known {
 					h.Unknown = a.Why

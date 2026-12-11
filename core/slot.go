@@ -56,9 +56,14 @@ func slotName(n string) bool {
 }
 
 // grantSlots gives each slot to the calls waiting for it, in the order
-// they opened, while fewer than its size hold it. The first waiting call
-// admission would not let in keeps its place: no call behind it takes
-// the slot first. One inside a holder's tree takes it at once.
+// they opened, while fewer trees than its size hold it. Once one finds it
+// full, none behind it takes it, apart from work inside a holder's tree,
+// which takes it at once through that holder. A waiter admission holds
+// back keeps its place among runs from outside every running tree: they
+// share its admission, and a later one is never let in before an earlier
+// one. Only work inside a running tree, which admission never holds back
+// (I15), passes it, so a running call never waits on a run that waits for
+// it.
 func (r *red) grantSlots(held *Call, window, drain bool) {
 	s := r.s
 	waiting := map[string][]*Call{}
@@ -75,21 +80,17 @@ func (r *red) grantSlots(held *Call, window, drain bool) {
 	for _, name := range slices.Sorted(maps.Keys(waiting)) {
 		q := waiting[name]
 		slices.SortFunc(q, func(a, b *Call) int { return cmp.Or(cmp.Compare(a.Opened, b.Opened), cmp.Compare(a.ID, b.ID)) })
-		blocked := false
+		full := false
 		for _, c := range q {
 			if h := r.holdsThrough(c); h != nil {
 				r.grant(c, root(h))
 				continue
 			}
-			if blocked {
-				continue
-			}
-			if len(Holders(s, name)) >= SlotSize(s, c) { // guard:I23
-				blocked = true
+			if full || len(Holders(s, name)) >= SlotSize(s, c) { // guard:I23
+				full = true
 				continue
 			}
 			if !r.lightAdmitted(c, held, window, drain) {
-				blocked = true // it keeps its place
 				continue
 			}
 			r.grant(c, "")
@@ -109,7 +110,7 @@ func SlotSize(s *State, c *Call) int {
 }
 
 func (r *red) grant(c *Call, via CallID) {
-	c.Slot = &Slot{Name: c.Slot.Name, Size: c.Slot.Size, Held: r.s.now, Via: via}
+	c.Slot = &Slot{Name: c.Slot.Name, Size: c.Slot.Size, Held: max(r.s.now, 1), Via: via} // 0 is waiting
 	r.calls = append(r.calls, JournalCall{Call: c.Clone()})
 }
 
@@ -190,10 +191,11 @@ func Slots(s *State) []string {
 }
 
 // settled ends each call holding or waiting for a slot whose owner the
-// batch b read Ended: the slot frees, and the command and its CLI stop
-// with the call, as a settled owner's leases shed on the same read. Its
-// CLI stops too, since it lives on and may be about to start the command.
-// One whose CLI waits on its open is refused.
+// batch b read Ended. A holder's read must be fresh, from the owner's
+// durable record: its end stops its command and its CLI, which lives on
+// and may be about to start the command, and a stopped run, unlike a shed
+// lease, does not resume. A waiter has started nothing: one whose CLI
+// waits on its open is refused, and its CLI exits on the refusal.
 func (r *red) settled(b uint64) {
 	s := r.s
 	for _, id := range sortedCalls(s) {
@@ -205,9 +207,9 @@ func (r *red) settled(b uint64) {
 		if !ok || a.Batch != b {
 			continue
 		}
-		if a.Effective() == Ended { // guard:I23
+		if a.Effective() == Ended && (a.Fresh || c.Slot.Held == 0) { // guard:I23
 			req, waiting := s.CallWaits[id]
-			r.endCall(id, true)
+			r.endCall(id, c.Slot.Held != 0)
 			if waiting {
 				r.refuseWith(req, &Refusal{Class: ClassGone, Cause: fmt.Sprintf("slot %s: its owner %s ended", c.Slot.Name, c.Owner),
 					Next: "nothing: the owner that asked is done"})

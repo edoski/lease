@@ -20,6 +20,11 @@ func TestSlotRunsQueueAndACrashFreesTheSlot(t *testing.T) {
 	first := r.call(wire.Request{Slot: "heavy-proof"})
 	first.reply(5*time.Second, "the first run")
 	second := r.call(wire.Request{Slot: "heavy-proof"})
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(r.ls(), "1 waiting: "+string(second.id)); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the second run never queued:\n%s", r.ls())
+		}
+	}
 	third := r.call(wire.Request{Slot: "heavy-proof"})
 	plain := r.call(wire.Request{})
 	plain.reply(5*time.Second, "a plain run beside the slot")
@@ -51,6 +56,7 @@ func TestASettledOwnersRunFreesTheSlot(t *testing.T) {
 	r := newRigWith(t, cfg)
 	r.owner = "t:settled"
 	gone := r.call(wire.Request{Slot: "heavy-proof"})
+	gone.reply(5*time.Second, "the settled owner's run, let in before the batch reads it")
 	r.owner = "t:live"
 	next := r.call(wire.Request{Slot: "heavy-proof"})
 	for deadline := time.Now().Add(10 * time.Second); gone.cli.Alive(); time.Sleep(10 * time.Millisecond) {

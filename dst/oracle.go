@@ -31,7 +31,7 @@ type oracle struct {
 	lowBefore core.Instant                 // the time spent low before lowFrom
 	openLow   map[core.CallID]core.Instant // lowClock at each call's open
 	observed  core.Observed                // what the last restart read of the world
-	slotCalls map[core.CallID]bool         // calls with a named slot after the last step
+	slotCalls map[core.CallID]core.Instant // calls with a named slot after the last step, and when each took it
 }
 
 type requester struct {
@@ -52,7 +52,7 @@ func newOracle(s *Sim) *oracle {
 		batches: map[uint64]core.AskOwners{}, truth: map[uint64]map[core.OwnerURI]bool{}, flights: map[core.LeaseID]flight{},
 		got: map[uint64]map[core.OwnerURI]core.Answer{}, lastAsked: map[core.OwnerURI]uint64{},
 		rerunBy: map[core.LeaseID]requester{}, stuck: map[core.CallID]bool{}, drains: map[core.CallID]bool{},
-		openLow: map[core.CallID]core.Instant{}, slotCalls: map[core.CallID]bool{},
+		openLow: map[core.CallID]core.Instant{}, slotCalls: map[core.CallID]core.Instant{},
 	}
 }
 
@@ -217,7 +217,8 @@ func (o *oracle) afterReduce(in core.Input, effs []core.Effect, before snap) {
 
 // stopsLeftNothing checks a stop's completion: a proc step or added proc the
 // core now reads stopped by the lease, nothing left (ByLease), has no live
-// member (L1). Otherwise needsStop trusts it, and nothing ever stops what runs.
+// member (L1), nor does a job step its stop left reading never started.
+// Otherwise needsStop trusts it, and nothing ever stops what runs.
 // A failed start's completion likewise: a step or added proc the core reads
 // as never started has no live member. A lease the core removed has no live
 // member either, nor a call whose record it ended.
@@ -259,6 +260,13 @@ func (o *oracle) stopsLeftNothing(in core.Input, effs []core.Effect) {
 			switch l.Plan.Steps[in.Index].(type) {
 			case core.Proc:
 				check(l, name, l.Runs[in.Index])
+			case core.Job:
+				// a launcher's stop reads it never started: what it left runs no more
+				if _, ok := l.Runs[in.Index].(core.NotYet); ok {
+					if ms := s.w.members(l.ID, name); len(ms) > 0 {
+						s.violate("L1", "%s's %s reads stopped by the lease, but pid %d of it runs", l.ID, name, ms[0].pid)
+					}
+				}
 			case core.Object:
 				// a stop the engine refused leaves the object running: the
 				// core must keep it as one that runs
@@ -596,8 +604,8 @@ func (o *oracle) quiet() {
 		if c == nil || c.Exec != "" {
 			continue // an exec waits for its lease, not for admission
 		}
-		if c.Slot != nil && c.Slot.Held == 0 && !o.holdsThrough(c) {
-			continue // it waits for a named slot its tree does not hold (I23), not for admission
+		if c.Slot != nil && c.Slot.Held == 0 && !o.holdsThrough(c) && o.slotFull(c) {
+			continue // it waits for a named slot as many other trees hold as it holds (I23), not for admission
 		}
 		for a, i := st.Calls[c.Admitted], 0; a != nil && i < 64; a, i = st.Calls[a.Admitted], i+1 {
 			if core.Running(st, a) {
@@ -620,39 +628,37 @@ func stopsAdded(effs []core.Effect, id core.LeaseID) bool {
 	return false
 }
 
-// slots checks I23 after every step: no more calls hold a named slot than
-// the least size its holders were told, a call inside a holder's tree
-// counting once; and no call holds or waits for a slot once its owner was
-// read Ended. That a call is let in only holding its slot is checked as
-// its answer arrives (runCall).
+// slots checks I23 after every step: no more trees hold a named slot
+// than the least size its holders were told; a call takes a slot through
+// a holder only from inside that holder's tree, and otherwise only when
+// no run that opened before it waits for the slot, unless the taker is
+// work inside a running tree and the waiter is not; and no call holds a
+// slot once its owner was read Ended fresh, nor waits for one once its
+// owner was read Ended. That a call is let in only holding its slot is
+// checked as its answer arrives (runCall). It keys trees by the core's
+// Via, which the grant check holds to the call's own ancestry.
 func (o *oracle) slots(in core.Input) {
 	st := o.s.st
 	byName := map[string][]*core.Call{} // one per tree that holds it
 	trees := map[string]bool{}
-	now := map[core.CallID]bool{}
+	now := map[core.CallID]core.Instant{}
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
 		c := st.Calls[id]
 		if c.Slot == nil {
 			continue
 		}
-		now[id] = true
-		tree := c.Slot.Via
-		if tree == "" {
-			tree = c.ID
-		}
-		if c.Slot.Held != 0 && !trees[c.Slot.Name+" "+string(tree)] {
-			trees[c.Slot.Name+" "+string(tree)] = true // work a holder let in is its tree's, even past its end
+		now[id] = c.Slot.Held
+		if k := treeKey(c); c.Slot.Held != 0 && !trees[k] {
+			trees[k] = true // work a holder let in is its tree's, even past its end
 			byName[c.Slot.Name] = append(byName[c.Slot.Name], c)
 		}
-		if v := c.Slot.Via; v != "" {
-			if h := st.Calls[v]; h != nil && (h.Slot == nil || h.Slot.Name != c.Slot.Name || h.Slot.Via != "") {
-				o.s.violate("I23", "call %s holds slot %s through %s, which took no slot %s for its tree", id, c.Slot.Name, v, c.Slot.Name)
+		if was, seen := o.slotCalls[id]; c.Slot.Held != 0 && (!seen || was == 0) {
+			if !o.grantOK(c) {
 				return
 			}
 		}
-
-		if a, ok := st.Answers[c.Owner]; ok && !c.Owner.IsZero() && !strings.HasPrefix(c.Owner.String(), "call:") && a.Known && a.Phase == core.Ended {
-			o.s.violate("I23", "call %s holds or waits for slot %s, but its owner %s was read Ended in batch %d", id, c.Slot.Name, c.Owner, a.Batch)
+		if a, ok := st.Answers[c.Owner]; ok && !c.Owner.IsZero() && !strings.HasPrefix(c.Owner.String(), "call:") && a.Known && a.Phase == core.Ended && (a.Fresh || c.Slot.Held == 0) {
+			o.s.violate("I23", "call %s holds or waits for slot %s, but its owner %s was read Ended in batch %d (fresh %v)", id, c.Slot.Name, c.Owner, a.Batch, a.Fresh)
 			return
 		}
 	}
@@ -673,12 +679,80 @@ func (o *oracle) slots(in core.Input) {
 	}
 	if _, answers := in.(core.Answers); answers {
 		for id := range o.slotCalls {
-			if !now[id] {
+			if _, open := now[id]; !open {
 				o.s.Stats.SlotSettled++
 			}
 		}
 	}
 	o.slotCalls = now
+}
+
+func treeKey(c *core.Call) string {
+	if c.Slot.Via != "" {
+		return c.Slot.Name + " " + string(c.Slot.Via)
+	}
+	return c.Slot.Name + " " + string(c.ID)
+}
+
+// grantOK checks a slot c took in this step (I23).
+func (o *oracle) grantOK(c *core.Call) bool {
+	st := o.s.st
+	if v := c.Slot.Via; v != "" {
+		for a, i := st.Calls[c.Admitted], 0; a != nil && i < 64; a, i = st.Calls[a.Admitted], i+1 {
+			if a.ID == v {
+				return true
+			}
+		}
+		o.s.violate("I23", "call %s took slot %s through %s, which is not in its tree", c.ID, c.Slot.Name, v)
+		return false
+	}
+	for _, w := range o.slotWaiters(c.Slot.Name) {
+		if w.Opened > c.Opened || w.Opened == c.Opened && w.ID > c.ID {
+			continue
+		}
+		if o.inRunningTree(c) && !o.inRunningTree(w) {
+			continue // work inside a running tree passes a run admission holds back (I15)
+		}
+		o.s.violate("I23", "call %s took slot %s ahead of %s, which opened before it and still waits", c.ID, c.Slot.Name, w.ID)
+		return false
+	}
+	return true
+}
+
+// slotWaiters are the calls whose CLI waits for the slot name.
+func (o *oracle) slotWaiters(name string) []*core.Call {
+	st := o.s.st
+	var out []*core.Call
+	for _, id := range slices.Sorted(maps.Keys(st.CallWaits)) {
+		if w := st.Calls[id]; w != nil && w.Slot != nil && w.Slot.Name == name && w.Slot.Held == 0 {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// slotFull: as many trees hold the slot c waits for as the least size
+// any of them, or c, was told.
+func (o *oracle) slotFull(c *core.Call) bool {
+	st := o.s.st
+	size, trees := c.Slot.Size, map[string]bool{}
+	for _, h := range st.Calls {
+		if h.Slot != nil && h.Slot.Name == c.Slot.Name && h.Slot.Held != 0 {
+			trees[treeKey(h)] = true
+			size = min(size, h.Slot.Size)
+		}
+	}
+	return len(trees) >= size
+}
+
+// slotBehind: a call that opened before c waits for the slot c waits for.
+func (o *oracle) slotBehind(c *core.Call) bool {
+	for _, w := range o.slotWaiters(c.Slot.Name) {
+		if w.Opened < c.Opened || w.Opened == c.Opened && w.ID < c.ID {
+			return true
+		}
+	}
+	return false
 }
 
 // holdsThrough: a call c was started inside, at any depth, holds the slot
@@ -739,8 +813,8 @@ func (o *oracle) admission(in core.Input, effs []core.Effect, before snap) {
 		if _, light := c.Admission.(core.Light); !light {
 			continue
 		}
-		if c.Slot != nil && c.Slot.Held == 0 {
-			continue // it waits for its named slot, which its holders and its --max bound (I23)
+		if c.Slot != nil && c.Slot.Held == 0 && (o.slotFull(c) || o.slotBehind(c)) {
+			continue // it waits for its named slot, full or with a run ahead of it, which its holders and its --max bound (I23)
 		}
 		if o.low {
 			continue // it waits on memory, which only its --max bounds (I21)

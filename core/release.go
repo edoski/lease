@@ -89,6 +89,7 @@ func (r *red) ask(outside bool) (AskOwners, bool) {
 	}
 	for _, o := range slots {
 		add(o)
+		fresh = true // a holder ends only on a fresh Ended read (settled)
 	}
 	slices.SortFunc(owners, func(a, b OwnerURI) int {
 		if a.String() < b.String() {
@@ -132,6 +133,9 @@ func (r *red) answers(in Answers) {
 				r.answered(ho.URI, in)
 			}
 		}
+	}
+	for _, o := range slotOwners(s) {
+		r.answered(o, in)
 	}
 	if outside {
 		r.retryStuck()

@@ -20,7 +20,10 @@ func (r *red) open(in Open) {
 				c.Work = in.Call.Work
 			}
 			if c.Slot == nil && in.Call.Slot != nil {
-				c.Slot = &Slot{Name: in.Call.Slot.Name, Size: in.Call.Slot.Size} // it waits for the slot again
+				c.Slot = &Slot{Name: in.Call.Slot.Name, Size: max(1, in.Call.Slot.Size)} // it waits for the slot again
+				if in.Reattach {
+					c.Slot.Held = max(s.now, 1) // it was let in, so it held the slot: it counts again
+				}
 			}
 			if c.Exec == "" && in.Call.Exec != "" {
 				l := s.Leases[in.Call.Exec]

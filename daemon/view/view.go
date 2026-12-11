@@ -196,9 +196,16 @@ func (d View) slots(st *core.State) string {
 	var b strings.Builder
 	for _, name := range core.Slots(st) {
 		holders, waiting := core.Holders(st, name), core.SlotWaiting(st, name)
-		size := 1
-		for _, c := range append(slices.Clone(holders), waiting...) {
-			size = c.Slot.Size // the latest open's, as the config said then
+		size := 0
+		switch {
+		case len(waiting) > 0:
+			size = core.SlotSize(st, waiting[0]) // what the next run may take it at
+		default:
+			for i, h := range holders {
+				if i == 0 || h.Slot.Size < size {
+					size = h.Slot.Size
+				}
+			}
 		}
 		fmt.Fprintf(&b, "slot: %s %d/%d", name, len(holders), size)
 		for _, h := range holders {
@@ -235,7 +242,7 @@ func (d View) slotOf(st *core.State, c *core.Call) string {
 	}
 	q := core.SlotWaiting(st, c.Slot.Name)
 	var b strings.Builder
-	fmt.Fprintf(&b, "slot %s: waiting, %d ahead, at most %d at once\n", c.Slot.Name, slices.Index(q, c), c.Slot.Size)
+	fmt.Fprintf(&b, "slot %s: waiting, %d ahead, at most %d at once\n", c.Slot.Name, slices.Index(q, c), core.SlotSize(st, c))
 	for _, h := range core.Holders(st, c.Slot.Name) {
 		fmt.Fprintf(&b, "  held by %s, for %s (call %s)\n", core.RunText(h), d.ago(h.Slot.Held), h.ID)
 	}

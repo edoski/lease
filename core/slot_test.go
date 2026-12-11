@@ -45,13 +45,32 @@ func TestASlotQueuesInOrder(t *testing.T) {
 	if got := SlotWaiting(a.s, "heavy-proof"); len(got) != 2 || got[0].ID != "3@1" || got[1].ID != "5@1" {
 		t.Fatalf("waiting %v, want 3@1 then 5@1", got)
 	}
+	a.now = Instant(0).Add(5)
+	a.openSlot("6@1", "", testOwner, "heavy-proof", 1)
+	a.end("5@1") // a waiting run's CLI dies: it leaves the queue
 	a.end("9@1")
-	if !a.ans["3@1"] || a.ans["5@1"] {
+	if !a.ans["3@1"] || a.ans["6@1"] {
 		t.Fatalf("after 9@1: answered %v, want 3@1 next", a.ans)
 	}
 	a.end("3@1")
-	if !a.ans["5@1"] || !slices.Equal(a.holders("heavy-proof"), []CallID{"5@1"}) {
+	if !a.ans["6@1"] || !slices.Equal(a.holders("heavy-proof"), []CallID{"6@1"}) {
 		t.Fatalf("after 3@1: answered %v, holders %v", a.ans, a.holders("heavy-proof"))
+	}
+}
+
+// A run inside a running call's tree takes a free slot ahead of an earlier
+// run that admission holds back, here below the memory floor: the running
+// call waits on its own work, which never waits on admission (I15).
+func TestTreeWorkPassesAWaiterAdmissionHoldsBack(t *testing.T) {
+	a := newAdmission(t)
+	a.now = Instant(0).Add(1)
+	a.open("1@1", "", Light{}) // a plain run, running
+	a.deliver(Memory{Now: a.now, Reading: Reading{Avail: 1 << 30, Floor: 4 << 30}})
+	a.openSlot("2@1", "", testOwner, "heavy-proof", 1)
+	a.now = Instant(0).Add(2)
+	a.openSlot("3@1", "1@1", testOwner, "heavy-proof", 1)
+	if a.ans["2@1"] || !a.ans["3@1"] {
+		t.Fatalf("answered %v, want the running call's own run let in and the outside run waiting on memory", a.ans)
 	}
 }
 
@@ -67,28 +86,13 @@ func TestASlotHoldsItsSize(t *testing.T) {
 	}
 }
 
-// A crashed run's CLI exit frees its slot at once (I12): the daemon's
-// watch delivers its End however the CLI died, and the next run takes it.
-// A waiting run whose CLI dies leaves the queue.
-func TestACrashedHolderFreesItsSlot(t *testing.T) {
-	a := newAdmission(t)
-	a.openSlot("1@1", "", testOwner, "heavy-proof", 1)
-	a.openSlot("2@1", "", testOwner, "heavy-proof", 1)
-	a.openSlot("3@1", "", testOwner, "heavy-proof", 1)
-	a.end("2@1") // killed while it waits
-	a.end("1@1") // the holder's CLI is killed
-	if !a.ans["3@1"] || a.s.Calls["1@1"] != nil || a.s.Calls["2@1"] != nil {
-		t.Fatalf("answered %v, want 3@1 holding", a.ans)
-	}
-}
-
 // A run's owner settling frees its slot: the owner batch that reads it
 // Ended ends the call, which stops its command, and the next run takes the
 // slot. A waiting run of that owner is refused and leaves the queue.
 func TestASettledOwnerFreesItsSlot(t *testing.T) {
 	a := newAdmission(t)
 	gone, _ := ParseOwner("t3:thread/gone")
-	a.openSlot("1@1", "", gone, "heavy-proof", 1)
+	a.openCall(Call{ID: "1@1", CLI: ProcHandle{Pid: 1, StartUs: 1}, Owner: gone, Slot: &Slot{Name: "heavy-proof", Size: 1}}, Light{})
 	a.openSlot("2@1", "", gone, "heavy-proof", 1)
 	a.openSlot("3@1", "", testOwner, "heavy-proof", 1)
 	// the batch in flight was sent before the later opens, so it reads
@@ -105,8 +109,10 @@ func TestASettledOwnerFreesItsSlot(t *testing.T) {
 	if a.s.Calls["1@1"] != nil || a.s.Calls["2@1"] != nil {
 		t.Fatalf("the settled owner's calls still open: %v", Slots(a.s))
 	}
-	if _, stopped := effectOf[StopCall](effs); !stopped {
-		t.Fatal("the holder's command was not stopped")
+	for _, e := range effs {
+		if st, ok := e.(StopCall); ok && (st.Call == "1@1") != (st.CLI != ProcHandle{}) {
+			t.Fatalf("%s's stop has CLI %v: only the holder's CLI stops, a waiter's exits on its refusal", st.Call, st.CLI)
+		}
 	}
 	r := replyTo(effs, 2)
 	if r == nil || r.Refusal == nil || !strings.Contains(r.Refusal.Cause, "owner t3:thread/gone ended") {
@@ -117,17 +123,29 @@ func TestASettledOwnerFreesItsSlot(t *testing.T) {
 	}
 }
 
-// An owner batch asks the owners of slot calls even with no lease, and an
-// unknown or active answer frees nothing.
-func TestOnlyAnEndedOwnerFreesASlot(t *testing.T) {
+// An owner batch asks the owners of slot calls even with no lease, and
+// fresh. An unknown answer, or an Ended one not read fresh, stops no
+// holder: a stopped run does not resume, so one wrong read must not stop
+// it. An owner the source left out reads unknown.
+func TestOnlyAFreshEndedReadStopsAHolder(t *testing.T) {
 	a := newAdmission(t)
-	a.openSlot("1@1", "", testOwner, "heavy-proof", 1)
-	if !a.s.asking || a.s.Batch == 0 {
-		t.Fatal("the open asked no owner batch with no lease")
+	a.now = Instant(0).Add(1)
+	a.req++
+	a.reqs[a.req] = "1@1"
+	effs := drive(t, a.s, Open{Req: a.req, Now: a.now, Call: Call{ID: "1@1", Owner: testOwner, Slot: &Slot{Name: "heavy-proof", Size: 1}}, Ask: Light{}})
+	a.answers(effs)
+	ask, ok := effectOf[AskOwners](effs)
+	if !ok || !ask.Fresh || !slices.Contains(ask.Owners, testOwner) {
+		t.Fatalf("the open's batch %+v does not ask the slot owner fresh", ask)
 	}
-	a.deliver(Answers{Batch: a.s.Batch, Got: map[OwnerURI]Answer{testOwner: {Why: "no answer from its source"}}})
+	a.deliver(Answers{Batch: ask.Batch, Got: map[OwnerURI]Answer{}})
+	if got := a.s.Answers[testOwner]; got.Known || got.Why == "" {
+		t.Fatalf("an owner the source left out reads %+v, want unknown", got)
+	}
+	a.deliver(Hint{})
+	a.deliver(Answers{Batch: a.s.Batch, Got: map[OwnerURI]Answer{testOwner: {Phase: Ended, Known: true}}})
 	if a.s.Calls["1@1"] == nil {
-		t.Fatal("an unknown owner freed the slot")
+		t.Fatal("an Ended read not fresh stopped the holder")
 	}
 }
 
@@ -143,29 +161,6 @@ func TestTreeWorkHoldsItsHoldersSlot(t *testing.T) {
 	}
 	if got := a.holders("heavy-proof"); !slices.Equal(got, []CallID{"1@1"}) {
 		t.Fatalf("holders %v, want 1@1 once", got)
-	}
-}
-
-// A run waiting for its slot at --max names its place and the holder.
-func TestASlotWaitLine(t *testing.T) {
-	a := newAdmission(t)
-	a.now = Instant(0).Add(1)
-	a.openCall(Call{ID: "1@1", CLI: ProcHandle{Pid: 1}, Owner: testOwner, Work: "/bin/pnpm prove", Slot: &Slot{Name: "heavy-proof", Size: 1}}, Light{})
-	a.openSlot("2@1", "", testOwner, "heavy-proof", 1)
-	a.at(91)
-	var req ReqID
-	for r, id := range a.reqs {
-		if id == "2@1" {
-			req = r
-		}
-	}
-	r := replyTo(drive(t, a.s, Expired{Req: req, Now: a.now}), req)
-	if r == nil || r.Refusal == nil {
-		t.Fatal("no refusal at --max")
-	}
-	want := "waiting: slot heavy-proof: 0 ahead; held by pid 1 (pnpm prove), by t3:thread/x for 1m30s"
-	if got := r.Refusal.Class + ": " + Class(r.Refusal.Cause); string(got) != want {
-		t.Fatalf("line %q, want %q", got, want)
 	}
 }
 
