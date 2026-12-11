@@ -191,9 +191,10 @@ func lock(ctx context.Context, path string) (func(), error) {
 var inProgress = []string{"rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"}
 
 // unsaved lists what ws holds that no remote has: uncommitted or untracked
-// files git does not ignore, untracked log files aside, files hidden from status (assume-unchanged,
-// skip-worktree), a stash, an operation in progress, linked worktrees, and
-// commits of HEAD or a branch, in ws or any submodule, on no remote branch.
+// files git does not ignore, untracked log files aside, files hidden from
+// status (assume-unchanged, skip-worktree), a stash, an operation in
+// progress, linked worktrees, and commits of HEAD or a branch, in ws or any
+// submodule, on no remote branch.
 // start, the commit first checked out, came from the repo. It fetches
 // first, bounded and without pruning, so a branch pushed from elsewhere
 // counts as pushed and one deleted after its merge keeps its

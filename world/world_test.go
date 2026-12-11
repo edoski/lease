@@ -112,17 +112,18 @@ func TestReconcileStopsWhatRunsThenSheds(t *testing.T) {
 	}
 }
 
-// A folder with no record and no plan.json is a stray: reported, never
-// touched. A call whose record is lost is rebuilt from its id, so its
+// A folder with no record and no plan.json is a stray: reported, and named
+// carried when a live process or object still carries its mark, so the
+// daemon never removes it. A call whose record is lost is rebuilt from its id, so its
 // leftovers are stopped once its CLI is gone.
 func TestReconcileStraysAndMarkedCalls(t *testing.T) {
-	sc := scan{left: world.Leftovers{Leases: map[core.Key][]string{"zzzzz": nil}, Calls: []core.CallID{"4242@17", "bad"}}}
+	sc := scan{left: world.Leftovers{Leases: map[core.Key][]string{"zzzzz": nil, "yyyyy": {"web"}}, Calls: []core.CallID{"4242@17", "bad"}}}
 	r, err := world.Reconcile(nil, nil, sc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(r.Strays, []core.Key{"zzzzz"}) || len(r.Leases) != 0 {
-		t.Fatalf("strays %v, leases %d", r.Strays, len(r.Leases))
+	if !slices.Equal(r.Strays, []core.Key{"yyyyy", "zzzzz"}) || !slices.Equal(r.Carried, []core.Key{"yyyyy"}) || len(r.Leases) != 0 {
+		t.Fatalf("strays %v, carried %v, leases %d", r.Strays, r.Carried, len(r.Leases))
 	}
 	if len(r.Calls) != 1 || r.Calls[0].CLI != (core.ProcHandle{Pid: 4242, StartUs: 17}) || r.Observed.CLIs["4242@17"] {
 		t.Fatalf("calls %+v, observed %v", r.Calls, r.Observed.CLIs)

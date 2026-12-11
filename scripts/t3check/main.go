@@ -97,17 +97,20 @@ var lifecycleWant = map[string]t3.Phase{"thread.settled": t3.Ended, "thread.unse
 var work = map[string]bool{"run.created": true, "run.updated": true, "run-attempt.created": true, "run-attempt.updated": true,
 	"message.updated": true, "turn-item.updated": true, "provider-turn.updated": true}
 
-// late is an event of a thread that read ended which is no work:
-//   - in a helper's own thread (thread:subagent:…), which no owner names:
-//     a helper's owner is its parent's thread and its agent id, judged by
-//     the helper's row, which the helper row below checks;
-//   - the checkpoint of a turn that already ended, and an update of a run
-//     already ended that leaves it ended: T3 captures the checkpoint after
-//     the run completes and logs it after the settle the completion caused.
-func late(thread, typ, item string, hadRun bool, prev, status string) bool {
+// late is an event of a thread that read ended, so with no run in flight,
+// which is no work:
+//   - in a helper's own thread (thread:subagent:…) that a subagent row
+//     names, which no owner names: a helper's owner is its parent's thread
+//     and its agent id, judged by the helper's row, which the helper row
+//     below checks. A helper thread no row names stays counted here;
+//   - a checkpoint, and an update of a run already ended that leaves it
+//     ended: T3 captures a run's checkpoint after the run completes and
+//     logs it after the settle the completion caused.
+func late(helpers map[string]helperState, thread, typ, item string, hadRun bool, prev, status string) bool {
 	ended := func(s string) bool { return s != "" && t3.FoldRun("", s) == "" }
+	_, helper := helpers[thread]
 	switch {
-	case strings.HasPrefix(thread, "thread:subagent:"):
+	case strings.HasPrefix(thread, "thread:subagent:") && helper:
 		return true
 	case typ == "turn-item.updated" && item == "checkpoint":
 		return true
@@ -207,7 +210,7 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 			if before == t3.Ended {
 				rep.stopRequests++
 			}
-		} else if work[typ] && before == t3.Ended && !migrated.Bool && !late(id, typ, itemType.String, hadRun, prevRun, runStatus.String) {
+		} else if work[typ] && before == t3.Ended && !migrated.Bool && !late(byChild, id, typ, itemType.String, hadRun, prevRun, runStatus.String) {
 			rep.work[typ]++
 			if len(rep.workEx) < 5 {
 				rep.workEx = append(rep.workEx, fmt.Sprintf("seq %d %s %s", seq, typ, id))

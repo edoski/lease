@@ -229,8 +229,8 @@ func (k Kind) reap(ctx context.Context, key core.Key, id core.LeaseID) error {
 }
 
 // unsafe lists what removing the folder would lose: anything beside the
-// checkout but a log or an empty folder, a process working in it, kept
-// paths, and what git holds that no remote has. A checkout never finished holds nothing. A check that
+// checkout but logs and empty folders, a process working in it, kept paths,
+// and what git holds that no remote has. A checkout never finished holds nothing. A check that
 // fails is itself a reason: what lease cannot read, it keeps.
 func (k Kind) unsafe(ctx context.Context, dir string, m Mark) ([]string, error) {
 	if !m.Ready {
@@ -263,8 +263,8 @@ func (k Kind) unsafe(ctx context.Context, dir string, m Mark) ([]string, error) 
 		why = append(why, "in use by "+list(users))
 	}
 	ws := filepath.Join(dir, m.Base)
-	if _, err := os.Lstat(ws); errors.Is(err, fs.ErrNotExist) || world.Empty(ws) {
-		return why, nil // the checkout gone, or emptied: nothing of it to lose
+	if _, err := os.Lstat(ws); errors.Is(err, fs.ErrNotExist) || onlyLogs(ws) {
+		return why, nil // the checkout gone, or emptied of all but logs: nothing of it to lose
 	}
 	kept, bad := keptPaths(dir, ws)
 	if len(kept) > 0 {

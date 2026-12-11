@@ -34,7 +34,8 @@ type Recovery struct {
 	Observed core.Observed
 	Rebuilt  []core.LeaseID // no record: rebuilt from plan.json
 	Marked   []core.CallID  // no record: rebuilt from the mark a process carries
-	Strays   []core.Key     // no record and no plan.json: left for lease doctor
+	Strays   []core.Key     // no record and no plan.json: left for lease doctor, or removed when they hold no file
+	Carried  []core.Key     // of Strays, those a live process or running object still carries the mark of: never removed
 }
 
 // Reconcile makes journal and world agree (L2). What a live lease or call
@@ -103,6 +104,9 @@ func Reconcile(leases []core.Lease, calls []core.Call, scan Scan) (Recovery, err
 		}
 		if !ok || err != nil || l.Key != k || ids[l.ID] {
 			r.Strays = append(r.Strays, k)
+			if len(left.Leases[k]) > 0 {
+				r.Carried = append(r.Carried, k)
+			}
 			continue
 		}
 		rebuild(&l, left.Leases[k], ports)

@@ -377,7 +377,7 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 func (d *Daemon) Recovered(r world.Recovery, effs []core.Effect) {
 	var kept, removed []core.Key
 	for _, k := range r.Strays {
-		if (world.Dirs{Root: d.root}).RemoveEmpty(k) {
+		if !slices.Contains(r.Carried, k) && (world.Dirs{Root: d.root}).RemoveEmpty(k) {
 			removed = append(removed, k)
 		} else {
 			kept = append(kept, k)
