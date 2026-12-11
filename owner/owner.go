@@ -71,11 +71,17 @@ type PhaseParams struct {
 
 // PhaseAnswer is one owner's answer. Phase is "active", "ended" or
 // "unknown". Fresh: read from the platform's durable record for this request.
+// Absent, with "unknown": the record was read and holds no such owner, or
+// the owner is not of a form the source records; never set for a record the
+// source could not read. The daemon ends such an owner once its leases have
+// sat unused for UnansweredIdle (docs/design.md §5.3); added within
+// lease-owner/1, which a source that never sets it still speaks.
 type PhaseAnswer struct {
-	Owner string `json:"owner"`
-	Phase string `json:"phase"`
-	Fresh bool   `json:"fresh"`
-	Why   string `json:"why"`
+	Owner  string `json:"owner"`
+	Phase  string `json:"phase"`
+	Fresh  bool   `json:"fresh"`
+	Why    string `json:"why"`
+	Absent bool   `json:"absent,omitempty"`
 }
 
 type AncestorsParams struct {

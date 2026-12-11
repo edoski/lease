@@ -182,9 +182,12 @@ func Running(s *State, c *Call) bool {
 }
 
 // inRunningTree: some call c was started inside, at any depth, is running.
-func (r *red) inRunningTree(c *Call) bool {
-	for i, a := 0, r.s.Calls[c.Admitted]; a != nil && i <= len(r.s.Calls); i, a = i+1, r.s.Calls[a.Admitted] {
-		if Running(r.s, a) {
+func (r *red) inRunningTree(c *Call) bool { return InRunningTree(r.s, c) }
+
+// InRunningTree: some call c was started inside, at any depth, is running.
+func InRunningTree(s *State, c *Call) bool {
+	for i, a := 0, s.Calls[c.Admitted]; a != nil && i <= len(s.Calls); i, a = i+1, s.Calls[a.Admitted] {
+		if Running(s, a) {
 			return true
 		}
 	}

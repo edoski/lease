@@ -82,7 +82,8 @@ type Daemon struct {
 	samp      sampler                        // every call's CPU, recorded (sampler.go)
 	wakeAt    core.Instant                   // the admission deadline wakeTimer is armed for
 	wakeTimer *time.Timer
-	work      *workBook                 // <root>/work.json, read at first need
+	work      *workBook[core.Milli]     // <root>/work.json, read at first need
+	mem       *workBook[core.Bytes]     // <root>/memory.json, read at first need
 	hist      map[core.CallID]*histCall // each open call's history line, written at its end (history.go)
 	histf     histFile
 	exiting   bool
@@ -141,7 +142,7 @@ func build(deps Deps) *Daemon {
 		members:   map[core.Key][]core.ProcHandle{}, stopping: map[core.CallID]bool{},
 		hist:   map[core.CallID]*histCall{},
 		inputs: plan.NewInputs(),
-		samp:   sampler{uses: map[core.CallID][]core.Milli{}, works: map[core.CallID]string{}},
+		samp:   sampler{uses: map[core.CallID][]core.Milli{}, works: map[core.CallID]string{}, peaks: map[core.CallID]core.Bytes{}},
 	}
 	if d.clock == nil {
 		d.clock = time.Now

@@ -10,12 +10,14 @@ import (
 // liveness failure.
 const maxEvents = 400000
 
-// The machine's memory in a run (I21): 32 GiB, a 4 GiB floor, and the
-// number of times memWalk moves what is available.
+// The machine in a run: 32 GiB, a 4 GiB floor, and the number of times
+// memWalk moves what is available (I21); 12 cores, which a quiet hold's
+// reserve shares with the work beside it (I18).
 const (
 	memTotal   core.Bytes = 32 << 30
 	memFloor   core.Bytes = 4 << 30
 	memChanges            = 40
+	memCores              = 12
 )
 
 // memWalk moves the machine's available memory: below the floor one change
@@ -41,9 +43,17 @@ func (s *Sim) memWalk(left int) {
 	}
 }
 
-// reading is the daemon's reading of the machine's memory now.
+// reading is the daemon's reading of the machine's memory now, with what
+// each running call with a recorded peak holds: up to a little past it, as
+// a run's use moves around its peak.
 func (s *Sim) reading() core.Memory {
-	return core.Memory{Now: s.now, Reading: core.Reading{Avail: s.w.mem, Floor: memFloor}}
+	used := map[core.CallID]core.Bytes{}
+	for _, id := range slices.Sorted(maps.Keys(s.st.Calls)) {
+		if c := s.st.Calls[id]; c.Mem > 0 && core.Running(s.st, c) {
+			used[id] = core.Bytes(s.rng.Int64N(int64(c.Mem + c.Mem/4)))
+		}
+	}
+	return core.Memory{Now: s.now, Reading: core.Reading{Avail: s.w.mem, Floor: memFloor, Cores: memCores, Used: used}}
 }
 
 // Run executes one seeded schedule: random agents and faults, then every

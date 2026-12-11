@@ -58,7 +58,8 @@ func CopyState(s *core.State) *core.State {
 	return out
 }
 
-func (d View) ago(t core.Instant) string {
+// Ago is how long ago t was, as ls prints an age: "-" for none.
+func (d View) Ago(t core.Instant) string {
 	if t == 0 {
 		return "-"
 	}
@@ -107,7 +108,7 @@ func (d View) Ls(st *core.State, all bool, owner core.OwnerURI, cpu CPU) string 
 				head = head[:39] + "…"
 			}
 		}
-		fmt.Fprintf(&b, "%-24s %-16s %-9s %-5s %-40s %s\n", l.ID, l.Name, core.StateName(l.State), d.ago(l.LastUse), head, l.Owner)
+		fmt.Fprintf(&b, "%-24s %-16s %-9s %-5s %-40s %s\n", l.ID, l.Name, core.StateName(l.State), d.Ago(l.LastUse), head, l.Owner)
 		if rf := core.Stuck(l); rf != nil {
 			fmt.Fprintf(&b, "    %s\n", rf.Error())
 		}
@@ -209,7 +210,7 @@ func (d View) slots(st *core.State) string {
 		}
 		fmt.Fprintf(&b, "slot: %s %d/%d", name, len(holders), size)
 		for _, h := range holders {
-			fmt.Fprintf(&b, ": %s held %s, %s", h.ID, d.ago(h.Slot.Held), core.RunText(h))
+			fmt.Fprintf(&b, ": %s held %s, %s", h.ID, d.Ago(h.Slot.Held), core.RunText(h))
 		}
 		if len(waiting) > 0 {
 			fmt.Fprintf(&b, "; %d waiting:", len(waiting))
@@ -217,7 +218,7 @@ func (d View) slots(st *core.State) string {
 				if i > 0 {
 					b.WriteString(",")
 				}
-				fmt.Fprintf(&b, " %s %s", w.ID, d.ago(w.Opened))
+				fmt.Fprintf(&b, " %s %s", w.ID, d.Ago(w.Opened))
 			}
 		}
 		b.WriteString("\n")
@@ -235,7 +236,7 @@ func (d View) slotOf(st *core.State, c *core.Call) string {
 		if v := c.Slot.Via; v != "" && st.Calls[v] != nil {
 			return fmt.Sprintf("slot %s: holds it through call %s\n", c.Slot.Name, v)
 		}
-		return fmt.Sprintf("slot %s: holds it, since %s\n", c.Slot.Name, d.ago(c.Slot.Held))
+		return fmt.Sprintf("slot %s: holds it, since %s\n", c.Slot.Name, d.Ago(c.Slot.Held))
 	}
 	if _, waits := st.CallWaits[c.ID]; !waits {
 		return fmt.Sprintf("slot %s: not held; its CLI stopped waiting\n", c.Slot.Name)
@@ -244,7 +245,7 @@ func (d View) slotOf(st *core.State, c *core.Call) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "slot %s: waiting, %d ahead, at most %d at once\n", c.Slot.Name, slices.Index(q, c), core.SlotSize(st, c))
 	for _, h := range core.Holders(st, c.Slot.Name) {
-		fmt.Fprintf(&b, "  held by %s, for %s (call %s)\n", core.RunText(h), d.ago(h.Slot.Held), h.ID)
+		fmt.Fprintf(&b, "  held by %s, for %s (call %s)\n", core.RunText(h), d.Ago(h.Slot.Held), h.ID)
 	}
 	return b.String()
 }
@@ -260,15 +261,24 @@ func (d View) quiet(st *core.State, c *core.Call) string {
 		}
 		return ", urgent: " + why
 	}
+	keeps := func(alone bool) string { // a hold that keeps the whole machine says nothing more, unless --alone asked for it
+		switch {
+		case core.Spare(st, c) > 0:
+			return fmt.Sprintf(", keeps %d of %d cores", core.Reserve(st, c)/1000, st.Mem.Cores)
+		case alone:
+			return ", alone"
+		}
+		return ""
+	}
 	switch a := c.Admission.(type) {
 	case core.QuietHeld:
-		s := "held " + d.ago(a.Since) + urgent(a.Urgent)
+		s := "held " + d.Ago(a.Since) + keeps(a.Alone) + urgent(a.Urgent)
 		if a.Drained {
 			s += ", drained"
 		}
 		return s
 	case core.QuietWaiting:
-		s := fmt.Sprintf("waiting %s%s, %d ahead", d.since(c.Opened), urgent(a.Urgent), slices.Index(st.Queue, c.ID))
+		s := fmt.Sprintf("waiting %s%s%s, %d ahead", d.since(c.Opened), keeps(a.Alone), urgent(a.Urgent), slices.Index(st.Queue, c.ID))
 		if a.Head != 0 {
 			start := a.Head.Add(core.QuietDrainAfter)
 			if d.now() < start {
@@ -291,7 +301,7 @@ func (d View) outside(st *core.State, head *core.Call) string {
 	s := fmt.Sprintf("%d running outside it", n)
 	var parts []string
 	for _, c := range calls {
-		parts = append(parts, fmt.Sprintf("%s, open %s", core.RunText(c), d.ago(c.Opened)))
+		parts = append(parts, fmt.Sprintf("%s, open %s", core.RunText(c), d.Ago(c.Opened)))
 	}
 	for _, l := range leases {
 		parts = append(parts, fmt.Sprintf("%s starting, %s", l.ID, core.Who(l.Owner)))
@@ -422,7 +432,7 @@ func (d View) Why(st *core.State, what string) string {
 // starting lease from outside the head's tree, and the deadlines (§4.4).
 func (d View) whyCall(st *core.State, c *core.Call) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "call %s: %s, open %s\n", c.ID, core.RunText(c), d.ago(c.Opened))
+	fmt.Fprintf(&b, "call %s: %s, open %s\n", c.ID, core.RunText(c), d.Ago(c.Opened))
 	b.WriteString(d.slotOf(st, c))
 	now := d.now()
 	_, waits := st.CallWaits[c.ID]
@@ -448,12 +458,12 @@ func (d View) whyCall(st *core.State, c *core.Call) string {
 		}
 		if held != nil {
 			h := held.Admission.(core.QuietHeld)
-			fmt.Fprintf(&b, "waits on the hold of %s: %s, held %s, which lapses in %s\n", held.ID, core.RunText(held), d.ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
+			fmt.Fprintf(&b, "waits on the hold of %s: %s, held %s, which lapses in %s\n", held.ID, core.RunText(held), d.Ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
 		}
 		if head != nil && head.ID != c.ID {
 			there := ""
 			if at := head.Admission.(core.QuietWaiting).Head; at != 0 {
-				there = ", there " + d.ago(at)
+				there = ", there " + d.Ago(at)
 			}
 			fmt.Fprintf(&b, "waits behind %s at the head: %s%s\n", head.ID, core.RunText(head), there)
 			return b.String()
@@ -462,7 +472,7 @@ func (d View) whyCall(st *core.State, c *core.Call) string {
 			start := a.Head.Add(core.QuietDrainAfter)
 			end := start.Add(core.QuietDrainMax)
 			if drain {
-				fmt.Fprintf(&b, "drain: on since %s (%s ago): new plain runs from outside its tree wait; refused at %s (in %s) if what runs below still runs\n", d.clock(start), d.ago(start), d.clock(end), d.until(end))
+				fmt.Fprintf(&b, "drain: on since %s (%s ago): new plain runs from outside its tree wait; refused at %s (in %s) if what runs below still runs\n", d.clock(start), d.Ago(start), d.clock(end), d.until(end))
 			} else {
 				fmt.Fprintf(&b, "drain: starts at %s (in %s), at %s at the head; refused at %s if the machine has not drained by then\n", d.clock(start), d.until(start), d.dur(core.QuietDrainAfter), d.clock(end))
 			}
@@ -482,6 +492,9 @@ func (d View) whyCall(st *core.State, c *core.Call) string {
 		case st.Low:
 			fmt.Fprintf(&b, "light, waiting: %s\n", core.MemText(st.Mem))
 			return b.String()
+		case !core.InRunningTree(st, c) && !core.MemFits(st, c):
+			fmt.Fprintf(&b, "light, waiting: %s\n", core.FitText(st, c))
+			return b.String()
 		case drain && head != nil:
 			fmt.Fprintf(&b, "light, waiting: the machine drains for quiet %s: %s\n", head.ID, core.RunText(head))
 			c = head
@@ -491,7 +504,10 @@ func (d View) whyCall(st *core.State, c *core.Call) string {
 			if h.Drained {
 				machine = "the drained machine"
 			}
-			fmt.Fprintf(&b, "light, waiting until it ends: quiet %s holds %s: %s, held %s, which lapses in %s\n", held.ID, machine, core.RunText(held), d.ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
+			if sp := core.Spare(st, held); sp > 0 {
+				machine = fmt.Sprintf("%d of %s's %d cores, and work beside it expects %.1f of the %.1f it leaves", core.Reserve(st, held)/1000, machine, st.Mem.Cores, float64(core.Beside(st, held))/1000, float64(sp)/1000)
+			}
+			fmt.Fprintf(&b, "light, waiting until it ends: quiet %s holds %s: %s, held %s, which lapses in %s\n", held.ID, machine, core.RunText(held), d.Ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
 			return b.String()
 		case len(st.Queue) > 0:
 			w, _ := st.Calls[st.Queue[0]].Admission.(core.QuietWaiting)
@@ -505,7 +521,7 @@ func (d View) whyCall(st *core.State, c *core.Call) string {
 	calls, leases := core.Outside(st, c)
 	fmt.Fprintf(&b, "outside its tree: %d running, %d starting\n", len(calls), len(leases))
 	for _, o := range calls {
-		fmt.Fprintf(&b, "  %s, open %s (call %s)\n", core.RunText(o), d.ago(o.Opened), o.ID)
+		fmt.Fprintf(&b, "  %s, open %s (call %s)\n", core.RunText(o), d.Ago(o.Opened), o.ID)
 	}
 	for _, l := range leases {
 		fmt.Fprintf(&b, "  %s (%s) %s, starting\n", l.ID, l.Name, core.Who(l.Owner))
@@ -559,7 +575,7 @@ func (d View) whyLease(st *core.State, l *core.Lease) string {
 			fmt.Fprintf(&b, "deleting, stuck: %s\n", rf.Error())
 		}
 	}
-	fmt.Fprintf(&b, "holders: %s; want: %s; idle %s\n", orNone(holders), gradeText(core.Want(st, l)), d.ago(l.LastUse))
+	fmt.Fprintf(&b, "holders: %s; want: %s; idle %s\n", orNone(holders), gradeText(core.Want(st, l)), d.Ago(l.LastUse))
 	if l.Plan.Source.Checkout != "" {
 		fmt.Fprintf(&b, "source: %s at %s\n", l.Plan.Source.Path, Short(l.Plan.Source.Head))
 	}

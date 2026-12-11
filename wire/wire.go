@@ -51,6 +51,7 @@ type Request struct {
 	// open
 	Ports    []string `json:"ports,omitempty"`    // --ports NAME,…
 	Quiet    bool     `json:"quiet,omitempty"`    // --quiet
+	Alone    bool     `json:"alone,omitempty"`    // --alone: a quiet run that keeps the whole machine
 	Urgent   string   `json:"urgent,omitempty"`   // --urgent: why a quiet run goes ahead of every quiet run that is not urgent
 	Slot     string   `json:"slot,omitempty"`     // run: --slot, the named slot its command runs in
 	Work     string   `json:"work,omitempty"`     // run: the command's program and first argument, the key its CPU use is recorded by

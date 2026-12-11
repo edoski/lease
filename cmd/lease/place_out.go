@@ -33,19 +33,26 @@ import (
 )
 
 // placeRun runs cmd on a peer when its [place] entry and the machines say
-// so. ran=false: it runs here, as every undeclared command does, and entry
-// is what its history line is learned under.
+// so: the checkout's lease.toml's entry, or else this machine's own
+// [place.run] one, which places only work.json records as heavy.
+// ran=false: it runs here, as every undeclared command does, and entry is
+// what its history line is learned under.
 func placeRun(c *client, mode string, cmd []string, stay string, max float64) (code int, ran bool, entry string) {
 	start := time.Now()
 	ctx := context()
-	if ctx.Checkout == "" || ctx.Bytes == nil {
+	if ctx.Checkout == "" {
 		return 0, false, ""
 	}
-	f, err := core.ParseRecipes(ctx.Bytes)
-	if err != nil {
-		return 0, false, ""
+	var declared []core.PlaceEntry
+	if ctx.Bytes != nil {
+		f, err := core.ParseRecipes(ctx.Bytes)
+		if err != nil {
+			return 0, false, ""
+		}
+		declared = f.Place
 	}
-	e := entryFor(f.Place, cmd)
+	cores := workCores(c, cmd)
+	e := entryOf(declared, c.cfg.PlaceRuns, cmd, cores)
 	if e == nil {
 		return 0, false, ""
 	}
@@ -62,7 +69,7 @@ func placeRun(c *client, mode string, cmd []string, stay string, max float64) (c
 	case mode != "" && !slices.Contains(peers, mode):
 		stay = mode + " is not in this machine's [place] peers"
 	}
-	job := place.Job{Stay: stay, Tools: e.Tools, Cores: workCores(c, cmd)}
+	job := place.Job{Stay: stay, Tools: e.Tools, Cores: cores}
 	if mode != "" && mode != "here" {
 		job.Want = mode
 	}
@@ -92,12 +99,25 @@ func placeRun(c *client, mode string, cmd []string, stay string, max float64) (c
 		Prepare: e.Prepare, Out: "out-" + randHex(), Prune: gone(outs[i].Origins, id)}
 	unreg := register(c.root, placedRec{Role: "out", Peer: d.Where, Cmd: strings.Join(cmd, " "), Owner: c.owner(), Why: d.Why})
 	defer unreg()
-	code, err = runOn(c, d.Where, outs[i].Dir, sp, ctx.Checkout, cmd, max, start)
+	code, err := runOn(c, d.Where, outs[i].Dir, sp, ctx.Checkout, cmd, max, start)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "lease: place: %v; running it here\n", err)
 		return 0, false, entry
 	}
 	return code, true, entry
+}
+
+// entryOf is cmd's place entry: the checkout's, or else this machine's
+// own, which places only work work.json records using place.Heavy cores or
+// more.
+func entryOf(declared, own []core.PlaceEntry, cmd []string, cores float64) *core.PlaceEntry {
+	if e := entryFor(declared, cmd); e != nil {
+		return e
+	}
+	if e := entryFor(own, cmd); e != nil && cores >= place.Heavy {
+		return e
+	}
+	return nil
 }
 
 // entryFor is the entry whose command argv runs, the most specific first:

@@ -67,6 +67,7 @@ type Proc struct {
 	Spec platform.SpawnSpec // as spawned: Env holds its TMPDIR mark
 	Pgid int                // its process group: its own pid, or Group's leader's
 	cpu  meter              // its CPU time, at the rate Burn set
+	mem  core.Bytes         // the memory it holds, as Hold set
 	f    *Platform
 	exit *core.ExitInfo
 	subs []chan core.ExitInfo
@@ -444,6 +445,13 @@ func (p *Proc) Burn(m core.Milli) {
 	p.cpu.set(time.Now(), m)
 }
 
+// Hold makes the process hold b bytes of memory from now on.
+func (p *Proc) Hold(b core.Bytes) {
+	p.f.mu.Lock()
+	defer p.f.mu.Unlock()
+	p.mem = b
+}
+
 // CPU is the machine's busy and idle time so far, in milliseconds.
 func (f *Platform) CPU() (platform.CPUTimes, error) {
 	f.mu.Lock()
@@ -472,19 +480,22 @@ func (f *Platform) SetMemory(m platform.Mem) {
 	f.mem = m
 }
 
-// CallCPU sums the CPU time of each call's live marked processes.
-func (f *Platform) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error) {
+// CallUse sums the CPU time and the memory of each call's live marked
+// processes.
+func (f *Platform) CallUse(calls []core.CallID) (map[core.CallID]platform.Use, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	now := time.Now()
-	out := make(map[core.CallID]time.Duration, len(calls))
+	out := make(map[core.CallID]platform.Use, len(calls))
 	for _, c := range calls {
-		out[c] = 0
+		out[c] = platform.Use{}
 	}
 	for _, p := range f.live() {
 		if t, ok := p.mark(f); ok {
 			if ct, ok := t.(platform.CallTag); ok && slices.Contains(calls, ct.Call) {
-				out[ct.Call] += p.cpu.read(now)
+				o := out[ct.Call]
+				o.CPU, o.Mem = o.CPU+p.cpu.read(now), o.Mem+p.mem
+				out[ct.Call] = o
 			}
 		}
 	}

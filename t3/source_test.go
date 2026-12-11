@@ -20,10 +20,11 @@ func phaseParams(owners ...string) owner.PhaseParams {
 func TestSourceAnswersFresh(t *testing.T) {
 	f := newFixture(t)
 	f.thread("s", "S", "settled", false, "")
-	got := NewSource(f.path).Phase(phaseParams("t3:thread/s", "t3:thread/gone"))
+	got := NewSource(f.path).Phase(phaseParams("t3:thread/s", "t3:thread/gone", "t3:r13-w2a-c1"))
 	want := []owner.PhaseAnswer{
 		{Owner: "t3:thread/s", Phase: "ended", Fresh: true, Why: `settled thread "S"`},
-		{Owner: "t3:thread/gone", Phase: "unknown", Why: "no such thread in T3's record"},
+		{Owner: "t3:thread/gone", Phase: "unknown", Why: "no such thread in T3's record", Absent: true},
+		{Owner: "t3:r13-w2a-c1", Phase: "unknown", Why: "not a t3:thread/ owner", Absent: true}, // a form OVH's history holds
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)

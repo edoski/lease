@@ -16,8 +16,10 @@ import (
 	"github.com/edoski/lease/wire"
 )
 
-// DefaultMax is a get's --max (§4.1).
-const DefaultMax = 100 * time.Second
+// DefaultMax is a wait's --max when it names none (§4.1): 30 minutes, past
+// which a wait is long enough that the agent should hear why. A run quiet
+// keeps back waits on to the end of that hold or drain (core.QuietEnds).
+const DefaultMax = 30 * time.Minute
 
 // handle serves one request on the loop.
 func (d *Daemon) handle(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds []int) {
@@ -65,13 +67,24 @@ func (d *Daemon) newReq(c *wire.Conn, r *wire.Request) (core.ReqID, *pending) {
 }
 
 // arm bounds a request by its --max: past it the core answers "waiting".
+// A request with no --max of its own that quiet still keeps back waits on
+// until quiet's bound for it, and is answered then if it still waits.
 func (d *Daemon) arm(id core.ReqID, p *pending, max float64) {
-	p.timer = time.AfterFunc(maxOf(max), func() {
+	d.armFor(id, p, maxOf(max), max <= 0)
+}
+
+func (d *Daemon) armFor(id core.ReqID, p *pending, wait time.Duration, byDefault bool) {
+	p.timer = time.AfterFunc(wait, func() {
 		d.post(func() {
-			if d.pend[id] == p {
-				p.maxed = true
-				d.deliver(core.Expired{Req: id, Now: d.now()})
+			if d.pend[id] != p {
+				return
 			}
+			if end := core.QuietEnds(d.exe.State(), id); byDefault && end > d.now() {
+				d.armFor(id, p, time.Duration(end-d.now())*time.Microsecond+time.Second, false) // past the bound its own timer acts at
+				return
+			}
+			p.maxed = true
+			d.deliver(core.Expired{Req: id, Now: d.now()})
 		})
 	})
 }
@@ -161,6 +174,17 @@ func (d *Daemon) get(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 	d.getFor(c, r, owner, owner, call)
 }
 
+// unanswerable refuses a lease for an owner no source can answer: nothing
+// would ever read it ended, so its lease would outlive its agent until
+// UnansweredIdle (§5.3). next names the owner form a source serves.
+func unanswerable(owner core.OwnerURI, why, served string) *core.Refusal {
+	next := "set LEASE_OWNER to an owner a source in [owner] sources serves"
+	if served != "" {
+		next = "LEASE_OWNER=" + served + ", or unset LEASE_OWNER, then rerun"
+	}
+	return &core.Refusal{Class: core.ClassRefused, Cause: fmt.Sprintf("owner %s: %s, so nothing would end its lease with it", owner, why), Next: next}
+}
+
 // getFor makes or holds the lease for owner, asked by caller.
 func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerURI, call core.CallID) {
 	params := map[string]string{}
@@ -179,6 +203,10 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 		owner, caller = core.CallOwner(call), core.CallOwner(call) // a run's own lease lives for the call
 	}
 	d.offLoop(func() func() {
+		if why := d.owners.unanswered(owner.Scheme()); why != "" {
+			rf := unanswerable(owner, why, d.owners.served())
+			return func() { d.refuse(c, r, rf) }
+		}
 		pl, rf := d.plan.For(r, name, params, maxOf(r.Max))
 		return func() {
 			if rf != nil {
@@ -296,6 +324,8 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	call := core.Call{ID: id, CLI: peer, Owner: owner, Admitted: core.CallID(r.Admitted)}
 	if len(r.Work) <= maxWork {
 		call.Work = r.Work
+		call.CPU = d.works().use[r.Work] // what it used when it last ran: a quiet hold admits by it (I18)
+		call.Mem = d.mems().use[r.Work]  // and the memory it peaked at: every new run admits by it (I21)
 	}
 	var ask core.Ask = core.Light{}
 	if r.Urgent != "" {
@@ -305,8 +335,13 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 			return
 		}
 	}
+	if rf := core.CheckAlone(r.Alone, r.Quiet); rf != nil {
+		closeFds(fds)
+		d.refuse(c, r, rf)
+		return
+	}
 	if r.Quiet {
-		ask = core.QuietWaiting{Urgent: r.Urgent}
+		ask = core.QuietWaiting{Urgent: r.Urgent, Alone: r.Alone}
 	}
 	if r.Slot != "" {
 		if rf := core.CheckSlot(r.Slot, r.Quiet, r.Exec != ""); rf != nil {
@@ -700,8 +735,17 @@ func (d *Daemon) doctor(c *wire.Conn, r *wire.Request) {
 		return
 	}
 	pids := r.Pids
+	st := d.exe.State()
+	byOwner := map[string][]view.Unanswered{}
+	for _, l := range st.Leases {
+		if l.Owner.Scheme() != "call" {
+			byOwner[l.Owner.String()] = append(byOwner[l.Owner.String()], view.Unanswered{Lease: l.ID, Name: l.Name, Owner: l.Owner.String(), Unused: d.view.Ago(l.LastUse)})
+		}
+	}
+	rep.Reaps = len(d.cfg.Owner.Acting) > 0
 	d.offLoop(func() func() {
 		d.view.Members(&rep, pids)
+		rep.Unanswered = d.owners.unansweredLeases(byOwner)
 		b, _ := json.Marshal(rep)
 		c.Write(wire.Reply{ID: r.ID, Body: b})
 		return func() {}

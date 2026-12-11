@@ -586,6 +586,8 @@ type Call struct {
 	Work      string  `json:",omitempty"` // a run's command head, its program and first argument, as its CLI sent it; quiet's lines name a run by it
 	Slot      *Slot   `json:",omitempty"` // --slot: the named slot its command runs in (I23); nil for none
 	StopCLI   bool    `json:",omitempty"` // an ended call's record: it ended for its owner's Ended read while its CLI lived, so its stop, retried too, stops the CLI (I23)
+	CPU       Milli   `json:",omitempty"` // what its work used when it last ran: work.json's p90 for its key at its open (§4.4); 0 unknown
+	Mem       Bytes   `json:",omitempty"` // the memory its work's tree peaked at when it last ran: memory.json's for its key at its open (I21); 0 unknown
 }
 
 // Slot is a run's named slot (§4.4, I23): a unit of the machine that at
@@ -605,7 +607,8 @@ type Slot struct {
 }
 
 // Milli is CPU in thousandths of a core: 1000 is one core kept busy. The
-// daemon records each call's use in it (§4.4); nothing in the core reads it.
+// daemon records each call's use in it (§4.4), and a quiet hold admits
+// other work by it (I18).
 type Milli int
 
 // Bytes is an amount of memory.
@@ -618,6 +621,11 @@ type Bytes int64
 type Reading struct {
 	Avail Bytes
 	Floor Bytes
+	Cores int // the machine's logical cores: what a quiet call's reserve leaves to other work (I18); 0 unknown
+	// Used is the memory each running call's tree used at the sampler's
+	// last reading, by the call at its root (I21); a call it has not read
+	// is missing. Never changed in place: each reading is a new map.
+	Used map[CallID]Bytes
 }
 
 // Resume is where a wait on memory ends once a reading fell below the
@@ -655,8 +663,9 @@ const (
 
 // Admission is a call's class and where it stands in admission (§4.4).
 // Light work never waits on the machine; it waits on quiet work for one
-// hold, a drain and its hold, or the queue's head's window. Quiet work
-// runs alone, for at most QuietHoldMax.
+// hold, a drain and its hold, or the queue's head's window, and only when
+// it does not fit beside the quiet call's reserve. Quiet work holds its
+// reserve, or the whole machine with --alone, for at most QuietHoldMax.
 type Admission interface{ admission() }
 
 // Light: no --quiet, or a call inside a running call's tree, whose
@@ -668,23 +677,28 @@ type Light struct {
 }
 
 // QuietWaiting and QuietHeld: --quiet, queued, then holding the one
-// exclusive grant. Urgent is --urgent's reason: an urgent call queues
-// ahead of every waiting quiet that is not (I19). Head is when the call
-// last reached the queue's head with nothing holding quiet, 0 until then:
-// it starts the head's window (LightWaitMax), its drain (QuietDrainAfter
-// later) and the drain's end (QuietDrainMax after that). Disturbed is
-// only decoded: a release before I18's whole-hold wait counted the light
-// calls it let in beside a hold there, and the journal refuses a field it
-// does not know. Drained: the hold began in a drain (I20).
+// grant. Urgent is --urgent's reason: an urgent call queues ahead of every
+// waiting quiet that is not (I19). Alone is --alone: the call holds the
+// whole machine; without it a hold keeps
+// its reserve (Reserve) and lets in other work that fits beside it (I18).
+// Head is when the call last reached the queue's head with nothing holding
+// quiet, 0 until then: it starts the head's window (LightWaitMax), its
+// drain (QuietDrainAfter later) and the drain's end (QuietDrainMax after
+// that). Disturbed is only decoded: a release before I18's whole-hold wait
+// counted the light calls it let in beside a hold there, and the journal
+// refuses a field it does not know. Drained: the hold began in a drain
+// (I20).
 type QuietWaiting struct {
 	Urgent string  `json:",omitempty"`
 	Head   Instant `json:",omitempty"`
+	Alone  bool    `json:",omitempty"`
 }
 type QuietHeld struct {
 	Since     Instant
 	Urgent    string `json:",omitempty"`
 	Disturbed int    `json:",omitempty"`
 	Drained   bool   `json:",omitempty"`
+	Alone     bool   `json:",omitempty"`
 }
 
 func (Light) admission()        {}

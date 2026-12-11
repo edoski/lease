@@ -197,3 +197,25 @@ func TestTheMostSpecificEntryWins(t *testing.T) {
 		t.Fatalf("%+v", e)
 	}
 }
+
+// This machine's [place.run] entries place a command only once work.json
+// records it heavy, and a checkout's own entry for it wins. On 5 to 11 Dec
+// `node --test` (8.7 cores) and `pnpm gate` (4.4) ran 19 hours on the Mac,
+// declared nowhere, while OVH sat at load 3 of 24.
+func TestThisMachinesEntriesPlaceHeavyWorkOnly(t *testing.T) {
+	own := []core.PlaceEntry{{Name: "node-test", Match: []string{"node", "--test"}}}
+	declared := []core.PlaceEntry{{Name: "suite", Match: []string{"node", "--test", "studio"}}}
+	cmd := []string{"node", "--test", "a.test.mjs"}
+	if e := entryOf(nil, own, cmd, 8.7); e == nil || e.Name != "node-test" {
+		t.Fatalf("a heavy command: %+v", e)
+	}
+	if e := entryOf(nil, own, cmd, 1.2); e != nil {
+		t.Fatalf("a light command placed: %+v", e)
+	}
+	if e := entryOf(nil, own, cmd, 0); e != nil {
+		t.Fatalf("a command work.json has not seen placed: %+v", e)
+	}
+	if e := entryOf(declared, own, []string{"node", "--test", "studio"}, 0); e == nil || e.Name != "suite" {
+		t.Fatalf("the checkout's entry: %+v", e)
+	}
+}

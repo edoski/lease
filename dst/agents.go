@@ -349,6 +349,12 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 	if parent != nil {
 		call.Admitted = parent.id
 	}
+	if s.rng.IntN(4) > 0 {
+		call.CPU = core.Milli(100 + s.rng.IntN(7000)) // work.json knows it: a quiet hold admits beside its reserve by it (I18)
+	}
+	if s.rng.IntN(2) == 0 {
+		call.Mem = core.Bytes(256<<20 + s.rng.Int64N(8<<30-256<<20)) // memory.json knows its peak: it waits until that fits (I21)
+	}
 	if _, light := c.ask.(core.Light); light {
 		switch s.rng.IntN(5) {
 		case 0:
@@ -424,13 +430,15 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 }
 
 // pickAsk is a run's class: mostly light, sometimes quiet, a third of
-// those urgent.
+// those urgent, about half --alone.
 func (s *Sim) pickAsk() core.Ask {
 	switch s.rng.IntN(18) {
-	case 0, 1:
+	case 0:
 		return core.QuietWaiting{}
+	case 1:
+		return core.QuietWaiting{Alone: true}
 	case 2:
-		return core.QuietWaiting{Urgent: "prod down"}
+		return core.QuietWaiting{Urgent: "prod down", Alone: s.rng.IntN(2) == 0}
 	}
 	return core.Light{}
 }

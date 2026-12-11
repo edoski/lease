@@ -86,10 +86,12 @@ type StepDecl struct {
 type tomlFile struct {
 	Lease  *int                  `toml:"lease"`
 	Recipe map[string]tomlRecipe `toml:"recipe"`
-	Place  map[string]tomlPlace  `toml:"place"`
+	Place  map[string]PlaceDecl  `toml:"place"`
 }
 
-type tomlPlace struct {
+// PlaceDecl is a [place.<name>] as written: in a lease.toml, or in machine
+// config's [place.run.<name>] (docs/placement.md).
+type PlaceDecl struct {
 	Match   string            `toml:"match"`
 	Tools   map[string]string `toml:"tools"`
 	Prepare string            `toml:"prepare"`
@@ -164,17 +166,28 @@ func ParseRecipes(b []byte) (*RecipeFile, error) {
 		}
 		out.Recipes[name] = r
 	}
-	for _, name := range slices.Sorted(maps.Keys(f.Place)) {
-		e, err := parsePlace(name, f.Place[name])
+	place, err := ParsePlaces(f.Place)
+	if err != nil {
+		return nil, err
+	}
+	out.Place = place
+	return out, nil
+}
+
+// ParsePlaces checks and reads place entries, by name.
+func ParsePlaces(m map[string]PlaceDecl) ([]PlaceEntry, error) {
+	var out []PlaceEntry
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		e, err := parsePlace(name, m[name])
 		if err != nil {
 			return nil, fmt.Errorf("place %s: %w", name, err)
 		}
-		out.Place = append(out.Place, e)
+		out = append(out, e)
 	}
 	return out, nil
 }
 
-func parsePlace(name string, tp tomlPlace) (PlaceEntry, error) {
+func parsePlace(name string, tp PlaceDecl) (PlaceEntry, error) {
 	e := PlaceEntry{Name: name, Match: strings.Fields(tp.Match), Tools: tp.Tools, Prepare: tp.Prepare, With: tp.With, Fetch: tp.Fetch}
 	if !validName(name) {
 		return e, fmt.Errorf("bad name %q", name)

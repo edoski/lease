@@ -80,7 +80,7 @@ func (r *red) grantSlots(held *Call, window, drain bool) {
 	for _, name := range slices.Sorted(maps.Keys(waiting)) {
 		q := waiting[name]
 		slices.SortFunc(q, func(a, b *Call) int { return cmp.Or(cmp.Compare(a.Opened, b.Opened), cmp.Compare(a.ID, b.ID)) })
-		full := false
+		full, behind := false, false
 		for _, c := range q {
 			if h := r.holdsThrough(c); h != nil {
 				r.grant(c, root(h))
@@ -90,7 +90,11 @@ func (r *red) grantSlots(held *Call, window, drain bool) {
 				full = true
 				continue
 			}
+			if behind && !r.inRunningTree(c) { // guard:I23
+				continue // a run from outside every tree that opened before it waits: it keeps its place
+			}
 			if !r.lightAdmitted(c, held, window, drain) {
+				behind = behind || !r.inRunningTree(c) // a reserve that has no room for it holds back the runs behind it too
 				continue
 			}
 			r.grant(c, "")

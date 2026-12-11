@@ -72,8 +72,8 @@ func TestSeeds(t *testing.T) {
 		t.Fatalf("%v\nrerun: DST_SEED=%d go test ./dst -run TestSeeds", first, failed.Load())
 	}
 	t.Logf("%d seeds green from %d", n, from)
-	t.Logf("exercised: %d daemon crashes (%d inside the executor: mid-write, before an fsync or an effect), %d machine crashes, %d torn bytes dropped at replay, %d leases rebuilt from plan.json, %d calls rebuilt from marks, %d fsyncs, %d failed kills, %d object stops the engine refused, %d urgent quiet holds, %d light runs a hold kept back let in as it ended, %d holds lapsed, %d drains, %d drained holds, %d heads refused undrained, %d steps below the memory floor, %d of them with a call waiting on it, %d quiet runs with no owner refused, %d runs let in holding a named slot, %d slot runs ended by their owner's Ended read",
-		stats.Crashes, stats.CrashPoints, stats.MachineCrashes, stats.TornBytes, stats.Rebuilt, stats.CallsFromMarks, stats.Fsyncs, stats.KillsFailed, stats.EngineFailed, stats.UrgentHolds, stats.KeptBack, stats.Lapses, stats.Drains, stats.DrainedHolds, stats.Undrained, stats.LowSteps, stats.MemoryWaits, stats.NoOwnerQuiet, stats.SlotRuns, stats.SlotSettled)
+	t.Logf("exercised: %d daemon crashes (%d inside the executor: mid-write, before an fsync or an effect), %d machine crashes, %d torn bytes dropped at replay, %d leases rebuilt from plan.json, %d calls rebuilt from marks, %d fsyncs, %d failed kills, %d object stops the engine refused, %d urgent quiet holds, %d light runs a hold kept back let in as it ended, %d holds lapsed, %d drains, %d drained holds, %d heads refused undrained, %d steps below the memory floor, %d of them with a call waiting on it, %d calls waiting for their recorded peak to fit, %d quiet runs with no owner refused, %d runs let in holding a named slot, %d slot runs ended by their owner's Ended read",
+		stats.Crashes, stats.CrashPoints, stats.MachineCrashes, stats.TornBytes, stats.Rebuilt, stats.CallsFromMarks, stats.Fsyncs, stats.KillsFailed, stats.EngineFailed, stats.UrgentHolds, stats.KeptBack, stats.Lapses, stats.Drains, stats.DrainedHolds, stats.Undrained, stats.LowSteps, stats.MemoryWaits, stats.PeakWaits, stats.NoOwnerQuiet, stats.SlotRuns, stats.SlotSettled)
 	if n < 1000 {
 		return
 	}
@@ -92,8 +92,9 @@ func TestSeeds(t *testing.T) {
 		"urgent quiet holds":              stats.UrgentHolds, "light runs a hold kept back let in as it ended": stats.KeptBack, "holds lapsed": stats.Lapses,
 		"drains": stats.Drains, "drained holds": stats.DrainedHolds, "heads refused undrained": stats.Undrained,
 		"steps below the memory floor": stats.LowSteps, "calls waiting on memory": stats.MemoryWaits,
-		"quiet runs with no owner refused": stats.NoOwnerQuiet,
-		"runs let in holding a named slot": stats.SlotRuns, "slot runs ended by their owner's Ended read": stats.SlotSettled,
+		"calls waiting for their recorded peak to fit": stats.PeakWaits,
+		"quiet runs with no owner refused":             stats.NoOwnerQuiet,
+		"runs let in holding a named slot":             stats.SlotRuns, "slot runs ended by their owner's Ended read": stats.SlotSettled,
 	} {
 		if got == 0 {
 			t.Errorf("%d seeds exercised no %s", n, name)

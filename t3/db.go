@@ -71,9 +71,10 @@ func (r *Reader) Close() error { return r.db.Close() }
 
 // Result is one owner's answer.
 type Result struct {
-	Owner string
-	Phase Phase
-	Why   string
+	Owner  string
+	Phase  Phase
+	Why    string
+	Absent bool // the record was read and holds no such thread, or the owner is not a t3:thread/ form
 }
 
 // Phases answers a batch of owners in one read transaction.
@@ -85,7 +86,7 @@ func (r *Reader) Phases(ctx context.Context, owners []string) []Result {
 		out[i] = Result{Owner: s, Phase: Unknown}
 		o, err := ParseOwner(s)
 		if err != nil {
-			out[i].Why = err.Error()
+			out[i].Why, out[i].Absent = err.Error(), true
 			continue
 		}
 		parsed[i] = o
@@ -107,6 +108,7 @@ func (r *Reader) Phases(ctx context.Context, owners []string) []Result {
 			continue
 		}
 		out[i].Phase, out[i].Why = Classify(o, recs[o.Thread], helpers[[2]string{o.Thread, o.Agent}])
+		out[i].Absent = !recs[o.Thread].Found
 	}
 	return out
 }

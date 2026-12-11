@@ -72,7 +72,14 @@ type Config struct {
 		// and for the tool versions it reports to their callers: a tool at
 		// the version the other machine has, kept for placed runs only.
 		Path []string `toml:"path"`
+		// Run is this machine's own place entries, [place.run.<name>], as a
+		// lease.toml's [place.<name>]: for a command of a checkout whose
+		// lease.toml declares none, and only once work.json records it
+		// using place.Heavy cores or more (docs/placement.md).
+		Run map[string]core.PlaceDecl `toml:"run"`
 	} `toml:"place"`
+	// PlaceRuns is Place.Run, checked, as Load reads it.
+	PlaceRuns []core.PlaceEntry `toml:"-"`
 	Workspace struct {
 		// Root is where `lease get workspace` makes checkouts, absolute.
 		// "" is <root>/workspaces.noindex (docs/workspace.md).
@@ -189,6 +196,11 @@ func parse(b []byte) (*Config, error) {
 	if c.Place.Lease == "" {
 		c.Place.Lease = DefaultPeerLease
 	}
+	runs, err := core.ParsePlaces(c.Place.Run)
+	if err != nil {
+		return nil, fmt.Errorf("[place.run]: %v", err)
+	}
+	c.PlaceRuns = runs
 	if r := c.Workspace.Root; r != "" && !filepath.IsAbs(r) {
 		return nil, fmt.Errorf("[workspace] root %q is not absolute", r)
 	}

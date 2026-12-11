@@ -3,16 +3,20 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/edoski/lease/config"
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/daemon/machine"
@@ -132,7 +136,7 @@ func run(args []string) int {
 	var targets, ports []string
 	params := map[string]string{}
 	var passed []string
-	quiet, urgent, urgentSet := false, "", false
+	quiet, alone, urgent, urgentSet := false, false, "", false
 	slot, slotSet := "", false
 	max := 0.0
 	mode, placedArg := "", ""
@@ -156,6 +160,8 @@ func run(args []string) int {
 		switch {
 		case a == "--quiet":
 			quiet = true
+		case a == "--alone":
+			alone = true
 		case a == "--urgent" && i+1 < len(pre):
 			i++
 			urgent, urgentSet = pre[i], true
@@ -193,6 +199,9 @@ func run(args []string) int {
 		default:
 			refused("bad params: unexpected word "+a, "")
 		}
+	}
+	if rf := core.CheckAlone(alone, quiet); rf != nil {
+		refuse(rf)
 	}
 	if urgentSet {
 		if rf := core.CheckUrgent(urgent, quiet); rf != nil {
@@ -233,7 +242,7 @@ func run(args []string) int {
 	owner := c.owner()
 	start := time.Now()
 	var load0 *core.LoadStamp
-	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Slot: slot, Work: workOf(cmd), Max: max, Admitted: admitted(c.root), Place: entry, From: pr.from()}
+	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Alone: alone, Urgent: urgent, Slot: slot, Work: workOf(cmd), Max: max, Admitted: admitted(c.root), Place: entry, From: pr.from()}
 	reattach := func() error {
 		open.Reattach = true // the open was answered: the call was let in
 		rep := c.do(open, nil, nil)
@@ -242,7 +251,9 @@ func run(args []string) int {
 		}
 		return nil
 	}
+	heard := waitNote(c.root, max)
 	rep := c.do(open, nil, nil)
+	heard()
 	if rep.Refusal != nil {
 		return failed(rep)
 	}
@@ -303,6 +314,66 @@ func loadAvg(l *core.LoadStamp) string {
 		return ""
 	}
 	return l.Avg()
+}
+
+// noteAfter is how long an open waits before its CLI says why: a caller
+// whose own timeout ends it before its --max has heard what it waited on.
+const noteAfter = 10 * time.Second
+
+// waitNote prints once, after noteAfter, what the open still waits on, as
+// lease why on this CLI's pid tells it, on a connection of its own; the
+// returned func stops it, and returns once a note being printed is out.
+func waitNote(root core.AbsPath, max float64) func() {
+	var mu sync.Mutex
+	done := false
+	t := time.AfterFunc(noteAfter, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
+			return
+		}
+		why := whyOf(root, os.Getpid())
+		if why == "" {
+			return
+		}
+		bound := "30m0s, or to the end of the quiet run that keeps it back"
+		if max > 0 {
+			bound = (time.Duration(max) * time.Second).String()
+		}
+		ls := strings.Split(strings.TrimSpace(why), "\n")
+		if len(ls) > 1 {
+			ls = ls[1:] // the first names this call: the rest is what it waits on
+		}
+		for _, l := range ls {
+			fmt.Fprintf(os.Stderr, "lease: waiting %s: %s\n", dur(noteAfter), strings.TrimSpace(l))
+		}
+		fmt.Fprintf(os.Stderr, "lease: it waits up to %s (--max); a caller that times out sooner: rerun with run_in_background\n", bound)
+	})
+	return func() {
+		mu.Lock()
+		done = true
+		mu.Unlock()
+		t.Stop()
+	}
+}
+
+// whyOf is lease why's text for pid, "" when the daemon does not answer.
+func whyOf(root core.AbsPath, pid int) string {
+	conn, err := net.DialTimeout("unix", config.Socket(root), 2*time.Second)
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	w := wire.NewConn(conn.(*net.UnixConn))
+	if err := w.Write(&wire.Request{ID: 1, Op: wire.OpWhy, What: strconv.Itoa(pid)}); err != nil {
+		return ""
+	}
+	var rep wire.Reply
+	if err := w.Read(&rep); err != nil || rep.Refusal != nil {
+		return ""
+	}
+	return rep.Text
 }
 
 // workOf is the key a run's CPU use is recorded by (§4.4): the command's

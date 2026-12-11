@@ -5,7 +5,7 @@
 // everything it made. It touches no process, cluster, container or port it
 // did not start.
 //
-//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
+//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,reserve,maxwait,owner,place,memfit,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
 //
 // Legs:
 //   - idle: with nothing leased, an activation exits and leaves zero processes.
@@ -19,8 +19,25 @@
 //     killed, nothing left after.
 //   - quiet: Daedalus's check: a quiet call runs a lease get, a nested
 //     lease run, Chrome and ffmpeg inside its tree without waiting on
-//     itself; a plain lease run waits until it ends, never beside it; a
+//     itself; a plain lease run waits until it ends when it keeps the
+//     machine, and starts at once beside the reserve it keeps otherwise; a
 //     process outside lease does not wait.
+//   - reserve: a quiet run whose work.json records one core keeps two of
+//     the machine's cores, and a plain run starts beside it at once; with
+//     --alone it keeps the whole machine, and the plain run waits it out.
+//   - maxwait: a plain run with no --max behind a quiet hold longer than
+//     the old 100 s default waits the hold out and runs, and says at 10 s
+//     what it waits on.
+//   - owner: a get as an owner no source serves is refused, naming the
+//     form one serves; lease doctor lists a lease whose owner lease-t3
+//     has no record of.
+//   - place: this machine's [place.run] entry decides where a command
+//     work.json records as heavy runs, in a checkout whose lease.toml
+//     declares nothing; a light one it matches runs here undecided. Its
+//     peer is unreachable, so nothing leaves this machine.
+//   - memfit: two runs whose memory.json records 4 GiB each, under a floor
+//     6 GiB below what is available: the second waits until the first
+//     ends, and says it waits on the memory the first is expected to take.
 //   - journal: a journal whose tail is zeros, as ext4 leaves it after a
 //     hard reboot, starts and keeps the cut beside it; one holding a record
 //     a newer release wrote cannot start, and lease run hears why at once.
@@ -57,7 +74,7 @@ import (
 )
 
 var (
-	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
+	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,reserve,maxwait,owner,place,memfit,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
 	rootFlag  = flag.String("root", "", "the test root; default ~/.lx/l8c (short, for socket paths)")
 	labelFlag = flag.String("label", "", "the activation's label; default dev.lease.test.l8c (Mac), leasel8c (Linux)")
 	eveDir    = flag.String("eve", "", "a scratch checkout of eve with apps/server installed")
@@ -138,12 +155,17 @@ var legs = map[string]func(*h) error{
 	"e3":       legE3,
 	"faults":   legFaults,
 	"quiet":    legQuiet,
+	"reserve":  legReserve,
+	"maxwait":  legMaxWait,
+	"owner":    legOwner,
+	"place":    legPlace,
 	"journal":  legJournal,
 	"bench":    legBench,
 	"eve":      legEve,
 	"shadow":   legShadow,
 	"gtm":      legGtm,
 	"memory":   legMemory,
+	"memfit":   legMemFit,
 }
 
 func (t *h) fail(leg, why string) { t.failed = append(t.failed, leg+": "+why) }
@@ -200,7 +222,7 @@ func (t *h) install() error {
 	}
 	ctl := filepath.Join(t.root, "fault")
 	os.WriteFile(ctl, nil, 0o600)
-	t.env = append(os.Environ(), "LEASE_ROOT="+t.root, "LEASE_OWNER=test:l8c/"+t.token, "LEASE_FAULT_CTL="+ctl)
+	t.env = append(os.Environ(), "LEASE_ROOT="+t.root, "LEASE_OWNER="+t.owner(), "LEASE_FAULT_CTL="+ctl)
 	t.env = slices.DeleteFunc(t.env, func(kv string) bool { return strings.HasPrefix(kv, "T3CODE_THREAD_ID=") })
 	if out, err := t.lease("setup", "--label", t.label); err != nil {
 		return fmt.Errorf("lease setup: %v: %s", err, out)
@@ -295,6 +317,14 @@ func (t *h) teardown() {
 	os.RemoveAll(t.root)
 }
 
+// t3Prefix is the owner form lease-t3 serves: setup adds it as a source,
+// so a get as an owner of a scheme no source serves is refused (§5.3).
+const t3Prefix = "t3:thread/"
+
+// owner is the suite's owner: a thread T3 has no record of, which lease-t3
+// answers in shadow mode and the daemon never ends.
+func (t *h) owner() string { return t3Prefix + t.token }
+
 // ---------- running lease ----------
 
 // lease runs one CLI call in the scratch checkout and returns its stdout
@@ -352,7 +382,7 @@ func (t *h) clean() error {
 			return nil
 		}
 		for _, l := range s.Leases {
-			if l.State != "deleting" && strings.HasPrefix(l.Owner, "test:l8c/") {
+			if l.State != "deleting" && strings.HasPrefix(l.Owner, t3Prefix+"l8c") {
 				t.lease("rm", l.ID)
 			}
 		}
@@ -774,6 +804,80 @@ func legMemory(t *h) error {
 	return t.zero() // the config goes back before the next activation reads it
 }
 
+// legMemFit: a run is let in by the memory its command recorded, not by one
+// floor check. Both runs fit above the floor alone and not together, and
+// the machine stays above the floor throughout, so the floor alone never
+// holds either: before memory.json the second ran beside the first.
+func legMemFit(t *h) error {
+	ls, err := t.lease("ls", "--all")
+	if err != nil {
+		return fmt.Errorf("ls --all: %v: %s", err, ls)
+	}
+	var avail float64
+	for _, l := range strings.Split(ls, "\n") {
+		if strings.HasPrefix(l, "memory: ") {
+			fmt.Sscanf(l, "memory: %f GiB available", &avail)
+		}
+	}
+	if avail < 10 {
+		fmt.Printf("  skipped: the machine has %.1f GiB available, and the leg needs 10 GiB\n", avail)
+		return nil
+	}
+	if err := t.zero(); err != nil { // the next activation reads the floor and memory.json below
+		return err
+	}
+	cfg := filepath.Join(t.root, "config.toml")
+	was, _ := os.ReadFile(cfg)
+	defer os.WriteFile(cfg, was, 0o600)
+	if err := t.appendConfig(fmt.Sprintf("[memory]\nfloor = \"%dM\"\n", int((avail-6)*1024))); err != nil {
+		return err
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		return err
+	}
+	book := filepath.Join(t.root, "memory.json")
+	defer os.Remove(book)
+	b, _ := json.Marshal(map[string]int64{sleep + " 16": 4 << 30, sleep + " 3": 4 << 30})
+	if err := os.WriteFile(book, b, 0o600); err != nil {
+		return err
+	}
+	first := exec.Command(t.bin, "run", "--max", "600", "--", "sleep", "16")
+	first.Env, first.Dir = t.env, t.co
+	var fout bytes.Buffer
+	first.Stdout, first.Stderr = &fout, &fout
+	t0 := time.Now()
+	if err := first.Start(); err != nil {
+		return err
+	}
+	time.Sleep(2 * time.Second)
+	out, err := t.lease("run", "--max", "600", "--", "sleep", "3")
+	second := time.Since(t0)
+	if err != nil {
+		first.Wait()
+		return fmt.Errorf("the second run: %v: %s", err, out)
+	}
+	if err := first.Wait(); err != nil {
+		return fmt.Errorf("the first run: %v: %s", err, fout.String())
+	}
+	fmt.Printf("  floor %.1f GiB under %.1f GiB available; the first run (16 s, 4 GiB recorded) and a second (3 s, 4 GiB) opened 2 s after it: the second ended %v after the first opened\n", avail-6, avail, second.Round(100*time.Millisecond))
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "lease: waiting") {
+			fmt.Println("  " + l)
+		}
+	}
+	switch {
+	case second < 18*time.Second:
+		return fmt.Errorf("the second run ended %v after the first opened: it ran beside the first, though both peaks do not fit above the floor", second.Round(time.Second))
+	case !strings.Contains(out, "expected to take 4.0 GiB more, and this run 4.0 GiB"):
+		return fmt.Errorf("the second run waited and did not say on what:\n%s", out)
+	}
+	if err := t.clean(); err != nil {
+		return err
+	}
+	return t.zero() // the config and memory.json go back before the next activation reads them
+}
+
 func firstLine(s string) string { l, _, _ := strings.Cut(strings.TrimSpace(s), "\n"); return l }
 
 // srvPid is the pid the daemon holds for a web lease's server.
@@ -1002,7 +1106,21 @@ func legQuiet(t *h) error {
 		return err
 	}
 	time.Sleep(3 * time.Second)
-	// a plain lease run waits until the quiet call ends (I18)
+	held := ""
+	for deadline := time.Now().Add(10 * time.Second); held == "" && time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		ls, _ := t.lease("ls", "--all")
+		for _, l := range strings.Split(ls, "\n") {
+			if strings.Contains(l, "quiet:") && strings.Contains(l, " held ") {
+				held = strings.TrimSpace(l)
+			}
+		}
+	}
+	if held == "" {
+		return fmt.Errorf("the quiet call is not held 13s after its open")
+	}
+	// keeps the machine: its work has no record yet. A reserve: a plain run
+	// whose recorded use fits beside it starts at once (I18)
+	reserve := strings.Contains(held, "keeps ")
 	rOpen := time.Now()
 	r := exec.Command(t.bin, "run", "--max", "3600", "--", "/bin/sh", "-c", fmt.Sprintf("date +%%s > %s/render.start", dir))
 	r.Env, r.Dir = t.env, t.co
@@ -1033,10 +1151,15 @@ func legQuiet(t *h) error {
 	}
 	rs, _ := os.ReadFile(filepath.Join(dir, "render.start"))
 	rsec, _ := strconv.ParseInt(strings.TrimSpace(string(rs)), 10, 64)
-	// The quiet call is held from its open on an idle test install, so the
-	// plain run, opened after it, starts only once its whole run has ended.
+	// The quiet call is held from its open on an idle test install. Keeping
+	// the machine, the plain run opened after it starts only once its whole
+	// run has ended; beside a reserve, the plain run of a fraction of a core
+	// starts at once.
 	qEnd := t0.Add(qd).Unix()
-	if rsec < qEnd-2 || rsec > qEnd+5 {
+	switch {
+	case reserve && rsec > rOpen.Unix()+5:
+		return fmt.Errorf("the plain run started %ds after it opened beside %q: want it to start at once", rsec-rOpen.Unix(), held)
+	case !reserve && (rsec < qEnd-2 || rsec > qEnd+5):
 		return fmt.Errorf("the plain run started %ds after it opened, the quiet call ended %ds after it: want it to start as the quiet call ended", rsec-rOpen.Unix(), qEnd-rOpen.Unix())
 	}
 	// work outside this test install is other work: on a busy machine the
@@ -1063,9 +1186,218 @@ func legQuiet(t *h) error {
 	if ff != "" {
 		extra = append(extra, "ffmpeg")
 	}
-	fmt.Printf("  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run waited %ds on it; the outside render ran in %v; %s",
-		*quietDur, extra, qd.Round(time.Second), rsec-rOpen.Unix(), oTook.Round(time.Millisecond), lastLine(qout.String()))
+	fmt.Printf("  %s\n  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run waited %ds on it; the outside render ran in %v; %s",
+		held, *quietDur, extra, qd.Round(time.Second), rsec-rOpen.Unix(), oTook.Round(time.Millisecond), lastLine(qout.String()))
 	return nil
+}
+
+// ---------- reserve ----------
+
+// legReserve: a quiet run keeps the cores its recorded work needs, not the
+// machine; --alone keeps the machine.
+func legReserve(t *h) error {
+	if err := t.zero(); err != nil { // the next activation reads work.json below
+		return err
+	}
+	path := filepath.Join(t.root, "work.json")
+	book := map[string]int{}
+	if b, err := os.ReadFile(path); err == nil {
+		json.Unmarshal(b, &book)
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		return err
+	}
+	sh, _ := filepath.Abs("/bin/sh")
+	book[sleep+" 25"] = 900 // one core, so a reserve of two
+	book[sh+" -c"] = 500
+	b, _ := json.Marshal(book)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		return err
+	}
+	for _, alone := range []bool{false, true} {
+		args := []string{"run", "--quiet", "--max", "600"}
+		if alone {
+			args = append(args, "--alone")
+		}
+		q := exec.Command(t.bin, append(args, "--", "sleep", "25")...)
+		q.Env, q.Dir = t.env, t.co
+		var qout bytes.Buffer
+		q.Stdout, q.Stderr = &qout, &qout
+		t0 := time.Now()
+		if err := q.Start(); err != nil {
+			return err
+		}
+		held := ""
+		for time.Since(t0) < 10*time.Second && held == "" {
+			time.Sleep(200 * time.Millisecond)
+			ls, _ := t.lease("ls", "--all")
+			for _, l := range strings.Split(ls, "\n") {
+				if strings.Contains(l, "quiet:") && strings.Contains(l, "held") {
+					held = strings.TrimSpace(l)
+				}
+			}
+		}
+		if held == "" {
+			q.Process.Kill()
+			q.Wait()
+			return fmt.Errorf("the quiet run (alone %v) is not held 10s after its open: %s", alone, qout.String())
+		}
+		rOpen := time.Now()
+		out, err := t.lease("run", "--max", "600", "--", "/bin/sh", "-c", "true")
+		waited := time.Since(rOpen)
+		if err != nil {
+			q.Wait()
+			return fmt.Errorf("the plain run: %v: %s", err, out)
+		}
+		if err := q.Wait(); err != nil {
+			return fmt.Errorf("the quiet run: %v: %s", err, qout.String())
+		}
+		qEnd := time.Since(rOpen)
+		fmt.Printf("  %s\n  a plain run beside it waited %v; the quiet run ended %v after its open\n", held, waited.Round(100*time.Millisecond), qEnd.Round(100*time.Millisecond))
+		switch {
+		case !alone && waited > 5*time.Second:
+			return fmt.Errorf("a plain run of half a core waited %v beside a quiet run that keeps two cores: want it to start at once", waited.Round(time.Second))
+		case !alone && !strings.Contains(held, "keeps 2 of "):
+			return fmt.Errorf("the quiet run recorded at one core shows no reserve of two: %s", held)
+		case alone && waited < qEnd-3*time.Second:
+			return fmt.Errorf("a plain run started %v after its open beside a quiet --alone run that ended %v after it: want it to wait it out", waited.Round(time.Second), qEnd.Round(time.Second))
+		}
+	}
+	return nil
+}
+
+// ---------- maxwait ----------
+
+// legMaxWait: a run with no --max waits out the quiet hold that keeps it
+// back, however long, and tells its caller at 10 s what it waits on.
+func legMaxWait(t *h) error {
+	const hold = 130 // seconds: past the 100 s default of d1ad54c
+	q := exec.Command(t.bin, "run", "--quiet", "--alone", "--max", "600", "--", "sleep", strconv.Itoa(hold))
+	q.Env, q.Dir = t.env, t.co
+	var qout bytes.Buffer
+	q.Stdout, q.Stderr = &qout, &qout
+	t0 := time.Now()
+	if err := q.Start(); err != nil {
+		return err
+	}
+	for {
+		ls, _ := t.lease("ls", "--all")
+		if strings.Contains(ls, "held") && strings.Contains(ls, "quiet:") {
+			break
+		}
+		if time.Since(t0) > 10*time.Second {
+			q.Process.Kill()
+			q.Wait()
+			return fmt.Errorf("the quiet run is not held 10s after its open: %s", qout.String())
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	rOpen := time.Now()
+	out, err := t.lease("run", "--", "/bin/sh", "-c", "true")
+	waited := time.Since(rOpen)
+	qerr := q.Wait()
+	qEnd := time.Since(rOpen)
+	if qerr != nil {
+		return fmt.Errorf("the quiet run: %v: %s", qerr, qout.String())
+	}
+	note := ""
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "lease: waiting 10s: ") && note == "" {
+			note = l
+		}
+	}
+	fmt.Printf("  a plain run with no --max beside a %ds quiet --alone hold: exit %d after %v; the hold ended %v after its open\n  %s\n", hold, exitOf(err), waited.Round(time.Second), qEnd.Round(time.Second), note)
+	switch {
+	case err != nil:
+		return fmt.Errorf("the plain run with no --max: exit %d after %v, want it to wait out the hold and run: %s", exitOf(err), waited.Round(time.Second), out)
+	case waited < qEnd-3*time.Second:
+		return fmt.Errorf("the plain run started %v after its open, before the hold ended at %v", waited.Round(time.Second), qEnd.Round(time.Second))
+	case !strings.Contains(note, "quiet"):
+		return fmt.Errorf("the plain run said nothing at 10 s about the hold it waited on: %s", out)
+	}
+	return nil
+}
+
+// ---------- owner ----------
+
+// legOwner: a lease no source can answer for is refused at its get, and
+// one already made is listed by lease doctor (§5.3).
+func legOwner(t *h) error {
+	env := t.env
+	defer func() { t.env = env }()
+	t.env = append(slices.Clone(env), "LEASE_OWNER=builder:l8c-"+t.token)
+	out, err := t.lease("get", "web")
+	fmt.Printf("  get as builder:l8c-…: exit %d: %s\n", exitOf(err), firstLine(out))
+	if exitOf(err) != 2 || !strings.Contains(out, `no owner source serves "builder"`) || !strings.Contains(out, "t3:thread/$T3CODE_THREAD_ID") {
+		if id := kv(out, "LEASE"); id != "" {
+			t.lease("rm", id)
+		}
+		return fmt.Errorf("a get as an owner no source serves: exit %d, want 2 naming t3:thread/$T3CODE_THREAD_ID: %s", exitOf(err), out)
+	}
+	t.env = env // the suite's own owner: a thread T3 has no record of
+	out, err = t.lease("get", "web")
+	if err != nil {
+		return fmt.Errorf("get web as %s: %v: %s", t.owner(), err, out)
+	}
+	id := kv(out, "LEASE")
+	doc, _ := t.lease("doctor", "--label", t.label)
+	line := ""
+	for _, l := range strings.Split(doc, "\n") {
+		if strings.Contains(l, "lease "+id+" ") {
+			line = l
+		}
+	}
+	fmt.Printf("  %s\n", line)
+	if _, err := t.lease("rm", id); err != nil {
+		return err
+	}
+	if !strings.Contains(line, "no such thread in T3's record") {
+		return fmt.Errorf("lease doctor does not list %s, whose owner T3 has no record of:\n%s", id, doc)
+	}
+	return nil
+}
+
+// ---------- place ----------
+
+// legPlace: a heavy command no lease.toml declares is placed by this
+// machine's own entry; a light one is not.
+func legPlace(t *h) error {
+	if err := t.zero(); err != nil { // the next activation reads the config below
+		return err
+	}
+	path := filepath.Join(t.root, "config.toml")
+	was, _ := os.ReadFile(path)
+	defer os.WriteFile(path, was, 0o600)
+	const peer = "l8c-nopeer.invalid" // .invalid never resolves (RFC 6761): nothing leaves this machine
+	if err := t.appendConfig("[place]\npeers = [\"" + peer + "\"]\n[place.run.shell]\nmatch = \"sh -c\"\n[place.run.echo]\nmatch = \"echo\"\n"); err != nil {
+		return err
+	}
+	work := filepath.Join(t.root, "work.json")
+	wasWork, _ := os.ReadFile(work)
+	defer os.WriteFile(work, wasWork, 0o600)
+	echo, _ := exec.LookPath("echo")
+	b, _ := json.Marshal(map[string]int{"/bin/sh -c": 3000, echo + " light": 500})
+	if err := os.WriteFile(work, b, 0o600); err != nil {
+		return err
+	}
+	heavy, err := t.lease("run", "--", "/bin/sh", "-c", "true")
+	line := ""
+	for _, l := range strings.Split(heavy, "\n") {
+		if strings.HasPrefix(l, "lease: place: ") {
+			line = l
+		}
+	}
+	fmt.Printf("  a command recorded at 3 cores: %s\n", line)
+	if err != nil || !strings.Contains(line, "not "+peer+": unreachable") {
+		return fmt.Errorf("a heavy command matched by [place.run]: %v, want a placement decision naming %s:\n%s", err, peer, heavy)
+	}
+	light, err := t.lease("run", "--", "echo", "light")
+	fmt.Printf("  a command recorded at 0.5 cores: %s\n", firstLine(light))
+	if err != nil || strings.Contains(light, "lease: place: ") {
+		return fmt.Errorf("a light command [place.run] matches: %v, want it run here undecided:\n%s", err, light)
+	}
+	return t.zero()
 }
 
 func lastLine(s string) string {

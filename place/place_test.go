@@ -33,10 +33,16 @@ func TestDecide(t *testing.T) {
 	}{
 		{"a Mac draining for quiet moves the suite", suite,
 			m("mac", macDraining, "node", "24.19.0"), m("ovh", ovhCalm, "node", "24.22.3"), "ovh", "here would wait: it drains"},
-		{"a Mac short of cores moves it to a freer OVH", suite,
-			m("mac", macBusy, "node", "24.19.0"), m("ovh", ovhCalm, "node", "24.22.3"), "ovh", "here has no free core (6.1 over) for its 6.7"},
-		{"a calm Mac keeps it", suite,
-			m("mac", macCalm, "node", "24.19.0"), m("ovh", ovhCalm, "node", "24.22.3"), "mac", "here has 9.9 free cores"},
+		{"a heavy suite goes to an OVH with room", suite,
+			m("mac", macBusy, "node", "24.19.0"), m("ovh", ovhCalm, "node", "24.22.3"), "ovh", "heavy: its runs use 6.7 cores, and ovh has 21.6 free cores"},
+		{"even from a calm Mac", suite,
+			m("mac", macCalm, "node", "24.19.0"), m("ovh", ovhCalm, "node", "24.22.3"), "ovh", "heavy: its runs use 6.7 cores"},
+		{"a light job on a Mac short of cores moves to a freer OVH", Job{Cores: 1.5},
+			m("mac", macBusy), m("ovh", ovhCalm), "ovh", "here has no free core (6.1 over) for its 1.5"},
+		{"a calm Mac keeps a light job", Job{Cores: 1.5},
+			m("mac", macCalm), m("ovh", ovhCalm), "mac", "here has 9.9 free cores"},
+		{"a heavy job an OVH has no room for stays on a calm Mac", suite,
+			m("mac", macCalm, "node", "24.19.0"), m("ovh", State{Cores: 24, Load1: 20, Busy: 18, Avail: 20, Floor: 3.1}, "node", "24.22.3"), "mac", "here has 9.9 free cores"},
 		{"a declared stay never moves", Job{Stay: "a timing run (--quiet)"},
 			m("mac", macDraining), m("ovh", ovhCalm), "mac", "stays: a timing run"},
 		{"a tool at another version keeps it here", Job{Cores: 5, Tools: map[string]string{"ffmpeg": "9"}},
@@ -84,9 +90,10 @@ func TestWantedPeer(t *testing.T) {
 }
 
 // With Seen runs near the load on both machines, their history decides,
-// not free cores: the measured suite runs 86 s on a calm Mac and 135 s on
-// OVH, so a calm Mac keeps it even when OVH has more free cores, and a Mac
-// at load 1.5 per core, where it ran 200 s, gives it to OVH.
+// heavy or not, not free cores: the measured suite runs 86 s on a calm Mac
+// and 135 s on OVH, so a calm Mac keeps it even when OVH has more free
+// cores, and a Mac at load 1.5 per core, where it ran 200 s, gives it to
+// OVH. Without that history a heavy job goes to a peer with room.
 func TestHistoryDecides(t *testing.T) {
 	runs := func(load float64, ran ...float64) []Run {
 		var rs []Run
@@ -106,8 +113,11 @@ func TestHistoryDecides(t *testing.T) {
 	if d := Decide(Job{Cores: 9}, mac, []Machine{ovh}); !d.Moved || !strings.Contains(d.Why, "200s here") {
 		t.Fatalf("a loaded Mac kept the suite: %+v", d)
 	}
+	if d := Decide(Job{Cores: 9}, m("mac", State{Cores: 12, Load1: 2.4, Busy: -1}), []Machine{ovh}); !d.Moved || !strings.Contains(d.Why, "heavy") {
+		t.Fatalf("a heavy job with no history here stayed beside a peer with room: %+v", d)
+	}
 	ovh.Runs = ovh.Runs[:2] // too few on OVH: free cores decide
-	if d := Decide(Job{Cores: 9}, mac, []Machine{ovh}); !d.Moved || !strings.Contains(d.Why, "free cores") {
+	if d := Decide(Job{Cores: 1.5}, mac, []Machine{ovh}); !d.Moved || !strings.Contains(d.Why, "free cores") {
 		t.Fatalf("%+v", d)
 	}
 }

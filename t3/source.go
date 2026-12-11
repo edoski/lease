@@ -74,7 +74,7 @@ func (s *Source) Phase(p owner.PhaseParams) []owner.PhaseAnswer {
 	out := make([]owner.PhaseAnswer, len(res))
 	s.asked = make(map[string]Phase, len(res))
 	for i, r := range res {
-		out[i] = owner.PhaseAnswer{Owner: r.Owner, Phase: string(r.Phase), Fresh: r.Phase != Unknown, Why: r.Why}
+		out[i] = owner.PhaseAnswer{Owner: r.Owner, Phase: string(r.Phase), Fresh: r.Phase != Unknown, Why: r.Why, Absent: r.Absent}
 		s.asked[r.Owner] = r.Phase
 	}
 	return out
