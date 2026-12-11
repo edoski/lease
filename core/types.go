@@ -584,6 +584,24 @@ type Call struct {
 	Stuck     *Cause  `json:",omitempty"` // an ended call whose stop failed; the next start retries it
 	Opened    Instant `json:",omitempty"` // its open: a light call opened before the head got there is not held back by its window (I17)
 	Work      string  `json:",omitempty"` // a run's command head, its program and first argument, as its CLI sent it; quiet's lines name a run by it
+	Slot      *Slot   `json:",omitempty"` // --slot: the named slot its command runs in (I23); nil for none
+	StopCLI   bool    `json:",omitempty"` // an ended call's record: it ended for its owner's Ended read while its CLI lived, so its stop, retried too, stops the CLI (I23)
+}
+
+// Slot is a run's named slot (§4.4, I23): a unit of the machine that at
+// most Size calls hold at once, such as one heavy proof at a time, which
+// an agent names with `lease run --slot <name>`. Calls take it in the
+// order they opened. Size is the machine config's for the name when the
+// call opened, 1 by default. Held is when the call took it, 0 while it
+// waits. A call inside the tree of one that holds the same slot holds it
+// through the call that took it for that tree, Via, and the tree counts
+// once, Via's end included. Never changed in place: a grant is a new
+// Slot.
+type Slot struct {
+	Name string
+	Size int
+	Held Instant `json:",omitempty"`
+	Via  CallID  `json:",omitempty"`
 }
 
 // Milli is CPU in thousandths of a core: 1000 is one core kept busy. The

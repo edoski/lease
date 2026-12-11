@@ -3,6 +3,7 @@ package view
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/edoski/lease/core"
 	"github.com/edoski/lease/journal"
@@ -20,6 +21,22 @@ type DoctorReport struct {
 	SysV   []core.SysVID  `json:"sysv"`           // every id a lease's runs recorded
 	// Members names the mark of each asked pid that is a member.
 	Members map[int]string `json:"members"`
+	// Slots is every call that holds a named slot (§4.4, I23).
+	Slots []SlotHold `json:"slots,omitempty"`
+}
+
+// SlotHold is a call holding a named slot, for lease doctor's stale-holder
+// check: its CLI, which the CLI checks is alive, and what the owner source
+// last answered for its owner.
+type SlotHold struct {
+	Slot    string          `json:"slot"`
+	Call    core.CallID     `json:"call"`
+	CLI     core.ProcHandle `json:"cli"`
+	Run     string          `json:"run"`               // its pid, command and owner, as lines name a run
+	Held    core.Instant    `json:"held"`              // when it took the slot
+	Waiting int             `json:"waiting,omitempty"` // calls waiting for the slot
+	Ended   bool            `json:"ended,omitempty"`   // its owner was last read Ended
+	Unknown string          `json:"unknown,omitempty"` // its owner was last read unknown: why
 }
 
 // Doctor is the part of lease doctor's report the state answers, read on
@@ -36,6 +53,19 @@ func (d View) Doctor(st *core.State) (DoctorReport, error) {
 		}
 		for _, a := range l.Added {
 			rep.SysV = append(rep.SysV, sysvOf(a.Run)...)
+		}
+	}
+	for _, name := range core.Slots(st) {
+		waiting := len(core.SlotWaiting(st, name))
+		for _, c := range core.Holders(st, name) {
+			h := SlotHold{Slot: name, Call: c.ID, CLI: c.CLI, Run: core.RunText(c), Held: c.Slot.Held, Waiting: waiting}
+			if a, ok := st.Answers[c.Owner]; ok && !c.Owner.IsZero() && !strings.HasPrefix(c.Owner.String(), "call:") { // a call owner is its call's, which no batch reads
+				h.Ended = a.Effective() == core.Ended
+				if !a.Known {
+					h.Unknown = a.Why
+				}
+			}
+			rep.Slots = append(rep.Slots, h)
 		}
 	}
 	dirs := world.Dirs{Root: d.Root}

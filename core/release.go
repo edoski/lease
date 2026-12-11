@@ -64,7 +64,8 @@ func gradeOfHolder(s *State, h Holder) Grade {
 // apart from call owners, which the core answers itself.
 func (r *red) ask(outside bool) (AskOwners, bool) {
 	s := r.s
-	if len(s.Leases) == 0 {
+	slots := slotOwners(s)
+	if len(s.Leases) == 0 && len(slots) == 0 {
 		s.again, s.againOut = false, false
 		return AskOwners{}, false
 	}
@@ -85,6 +86,10 @@ func (r *red) ask(outside bool) (AskOwners, bool) {
 		if st, ok := l.State.(Shed); ok && st.EndedSeen != 0 {
 			fresh = true
 		}
+	}
+	for _, o := range slots {
+		add(o)
+		fresh = true // a holder ends only on a fresh Ended read (settled)
 	}
 	slices.SortFunc(owners, func(a, b OwnerURI) int {
 		if a.String() < b.String() {
@@ -129,9 +134,13 @@ func (r *red) answers(in Answers) {
 			}
 		}
 	}
+	for _, o := range slotOwners(s) {
+		r.answered(o, in)
+	}
 	if outside {
 		r.retryStuck()
 	}
+	r.settled(in.Batch)
 	r.settle()
 	for _, l := range sortedLeases(s) {
 		st, ok := l.State.(Shed)

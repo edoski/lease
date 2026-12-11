@@ -82,6 +82,10 @@ func Recover(leases []Lease, calls []Call, obs Observed) (*State, []Effect) {
 		r.reissue(l)
 	}
 	for _, id := range sortedCalls(s) {
+		if s.Calls[id].StopCLI {
+			r.end(id) // it ended for its owner's settling: its stop goes on, its CLI's included (I23)
+			continue
+		}
 		if !obs.CLIs[id] { // guard:I12
 			r.end(id)
 		}
@@ -196,5 +200,9 @@ func (c *Call) Clone() Call {
 	d := *c
 	d.Uses = slices.Clone(c.Uses)
 	d.Ports = slices.Clone(c.Ports)
+	if c.Slot != nil {
+		sl := *c.Slot
+		d.Slot = &sl
+	}
 	return d
 }

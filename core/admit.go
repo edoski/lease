@@ -146,6 +146,7 @@ func (r *red) admit() {
 	}
 	slices.Sort(ids)
 	held, window, drain := r.held(), r.window(), r.drain()
+	r.grantSlots(held, window, drain)
 	for _, id := range ids {
 		c := s.Calls[id]
 		if c == nil || c.Exec != "" {
@@ -158,6 +159,9 @@ func (r *red) admit() {
 		case Light:
 			if !r.lightAdmitted(c, held, window, drain) {
 				continue
+			}
+			if !slotHeld(c) { // guard:I23
+				continue // it waits for its slot
 			}
 		}
 		req := s.CallWaits[id]

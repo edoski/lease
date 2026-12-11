@@ -36,3 +36,29 @@ func TestARetriedStopSparesAGroupWhoseIDWasTaken(t *testing.T) {
 		t.Errorf("the first stop took %v, want the group's processes but another user's, [510 601 602]", got)
 	}
 }
+
+// A call that ended for its owner's settling stops its CLI too, by its
+// handle alone: never the CLI's group, which is its caller's shell, and
+// never a process that took the CLI's pid since (I3).
+func TestASettledCallStopsItsCLIAlone(t *testing.T) {
+	cli := core.ProcHandle{Pid: 700, StartUs: 20}
+	procs := []Proc{
+		{H: core.ProcHandle{Pid: 690, StartUs: 5}, Pgid: 690, Name: "shell"},
+		{H: cli, Pgid: 690, Name: "lease"},
+		{H: core.ProcHandle{Pid: 701, StartUs: 21}, Pgid: 690, Name: "agent"},
+	}
+	pids := func(g Groups, procs []Proc) []int {
+		var out []int
+		for _, m := range CallTargets(procs, nil, "c1", g) {
+			out = append(out, m.H.Pid)
+		}
+		return out
+	}
+	if got := pids(Groups{Also: []core.ProcHandle{cli}}, procs); !slices.Equal(got, []int{700}) {
+		t.Errorf("violates I3: took %v, want only the CLI, [700]", got)
+	}
+	reused := []Proc{{H: core.ProcHandle{Pid: 700, StartUs: 99}, Pgid: 700, Name: "new"}}
+	if got := pids(Groups{Also: []core.ProcHandle{cli}}, reused); len(got) != 0 {
+		t.Errorf("violates I3: took %v, a process that took the CLI's pid since", got)
+	}
+}

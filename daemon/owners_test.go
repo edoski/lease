@@ -32,7 +32,11 @@ func (*fakeSource) Schemes() []string { return []string{"t"} }
 func (f *fakeSource) Phase(p owner.PhaseParams) []owner.PhaseAnswer {
 	out := []owner.PhaseAnswer{{Owner: "t:stranger", Phase: "ended", Fresh: true}}
 	for _, o := range p.Owners {
-		out = append(out, owner.PhaseAnswer{Owner: o, Phase: "active", Fresh: true})
+		phase := "active"
+		if o == "t:settled" {
+			phase = "ended" // a thread settled as its run holds a slot
+		}
+		out = append(out, owner.PhaseAnswer{Owner: o, Phase: phase, Fresh: true})
 	}
 	f.answered.Store(true)
 	return out

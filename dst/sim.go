@@ -126,6 +126,8 @@ type Stats struct {
 	LowSteps       int // steps taken with memory below its floor
 	MemoryWaits    int // of them, steps where a call from outside any running tree waited on memory
 	NoOwnerQuiet   int // quiet runs with no owner, from outside every tree, refused (I22)
+	SlotRuns       int // runs let in holding a named slot (I23)
+	SlotSettled    int // slot runs ended by their owner's Ended read (I23)
 }
 
 func (a *Stats) Add(b Stats) {
@@ -147,6 +149,8 @@ func (a *Stats) Add(b Stats) {
 	a.LowSteps += b.LowSteps
 	a.MemoryWaits += b.MemoryWaits
 	a.NoOwnerQuiet += b.NoOwnerQuiet
+	a.SlotRuns += b.SlotRuns
+	a.SlotSettled += b.SlotSettled
 }
 
 // Config shapes one run.

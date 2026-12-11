@@ -9,7 +9,7 @@ import "slices"
 func (r *red) open(in Open) {
 	s := r.s
 	if c := s.Calls[in.Call.ID]; c != nil {
-		if c.Owner.IsZero() && !in.Call.Owner.IsZero() || c.Exec == "" && in.Call.Exec != "" || c.Work == "" && in.Call.Work != "" {
+		if c.Owner.IsZero() && !in.Call.Owner.IsZero() || c.Exec == "" && in.Call.Exec != "" || c.Work == "" && in.Call.Work != "" || c.Slot == nil && in.Call.Slot != nil {
 			// a call rebuilt from its mark after a restart lost its record:
 			// the re-attaching CLI names its owner, its exec and its command
 			// again
@@ -18,6 +18,12 @@ func (r *red) open(in Open) {
 			}
 			if c.Work == "" {
 				c.Work = in.Call.Work
+			}
+			if c.Slot == nil && in.Call.Slot != nil {
+				c.Slot = &Slot{Name: in.Call.Slot.Name, Size: max(1, in.Call.Slot.Size)} // it waits for the slot again
+				if in.Reattach {
+					c.Slot.Held = max(s.now, 1) // it was let in, so it held the slot: it counts again
+				}
 			}
 			if c.Exec == "" && in.Call.Exec != "" {
 				l := s.Leases[in.Call.Exec]
@@ -50,6 +56,14 @@ func (r *red) open(in Open) {
 	if _, quiet := in.Ask.(QuietWaiting); quiet && c.Owner.IsZero() && !r.inRunningTree(&c) { // guard:I22
 		r.refuseWith(in.Req, NoOwnerQuiet())
 		return
+	}
+	if c.Slot != nil {
+		_, quiet := in.Ask.(QuietWaiting)
+		if rf := CheckSlot(c.Slot.Name, quiet, c.Exec != ""); rf != nil {
+			r.refuseWith(in.Req, rf)
+			return
+		}
+		c.Slot = &Slot{Name: c.Slot.Name, Size: max(1, c.Slot.Size)}
 	}
 	for range in.Ports {
 		p, ok := r.claim(ClaimedByCall{c.ID})
@@ -87,7 +101,11 @@ func (r *red) open(in Open) {
 // end: the call's CLI exited. Its holds, ports and quiet go now (I12);
 // everything carrying its mark stops, and the record is tombstoned once that
 // is done (CallStopped). Its own leases follow the release rule.
-func (r *red) end(id CallID) {
+func (r *red) end(id CallID) { r.endCall(id, false) }
+
+// endCall ends the call as end does; with cli, its CLI is stopped too,
+// for a call that ends while its CLI lives (I23).
+func (r *red) endCall(id CallID, cli bool) {
 	s := r.s
 	c := s.Calls[id]
 	if c == nil {
@@ -119,7 +137,7 @@ func (r *red) end(id CallID) {
 	delete(s.CallWaits, id)
 	// the record left until CallStopped claims nothing, so a restart only
 	// stops what carries its mark
-	rec := Call{ID: id, CLI: c.CLI, Owner: c.Owner, Exec: c.Exec, Admission: Light{}}
+	rec := Call{ID: id, CLI: c.CLI, Owner: c.Owner, Exec: c.Exec, Admission: Light{}, StopCLI: cli || c.StopCLI}
 	s.ending[id] = rec
 	r.calls = append(r.calls, JournalCall{Call: rec})
 	r.stopCall(rec)
@@ -127,9 +145,12 @@ func (r *red) end(id CallID) {
 }
 
 // stopCall stops what carries an ended call's mark, on its exec lease's
-// queue when it has one.
+// queue when it has one, and its CLI when its record says so.
 func (r *red) stopCall(rec Call) {
 	stop := StopCall{Call: rec.ID}
+	if rec.StopCLI {
+		stop.CLI = rec.CLI
+	}
 	if l := r.s.Leases[rec.Exec]; l != nil {
 		stop.Exec, stop.Key = l.ID, l.Key
 		r.emit(l, stop)

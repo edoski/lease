@@ -47,9 +47,16 @@ type rig struct {
 	obj    *objKind
 	done   bool
 	skew   atomic.Int64 // the daemon's clock runs this many nanoseconds ahead
+	cfg    *config.Config
 }
 
 func newRig(t *testing.T) *rig {
+	t.Helper()
+	return newRigWith(t, &config.Config{})
+}
+
+// newRigWith is newRig with the machine config cfg.
+func newRigWith(t *testing.T, cfg *config.Config) *rig {
 	t.Helper()
 	root := core.AbsPath(t.TempDir())
 	if len(config.Socket(root)) > 100 { // a socket path's limit is 104 bytes on macOS
@@ -60,7 +67,7 @@ func newRig(t *testing.T) *rig {
 		t.Cleanup(func() { os.RemoveAll(dir) })
 		root = core.AbsPath(dir)
 	}
-	r := &rig{t: t, root: root, bin: t.TempDir(), owner: "test:o1", served: make(chan error, 1), log: &syncBuffer{}}
+	r := &rig{t: t, root: root, bin: t.TempDir(), owner: "test:o1", served: make(chan error, 1), log: &syncBuffer{}, cfg: cfg}
 	r.ids = machine.NewIDs(root)
 	r.p = fake.New(root, r.ids.Of)
 	for _, prog := range []string{"postgres", "pg_isready", "web"} {
@@ -120,7 +127,7 @@ func (r *rig) start() {
 		t.Fatal(err)
 	}
 	r.d, err = New(Deps{
-		Root: r.root, Config: &config.Config{}, Self: "/bin/false", Platform: r.p, IDs: r.ids,
+		Root: r.root, Config: r.cfg, Self: "/bin/false", Platform: r.p, IDs: r.ids,
 		Kinds: []kind.Kind{r.pg, r.obj, workspace.New(filepath.Join(string(r.root), "workspaces.noindex"), nil)}, Journal: log, Leases: leases, Calls: calls, Torn: log.Torn(), Listener: ln, Log: r.log,
 		Now: func() time.Time { return time.Now().Add(time.Duration(r.skew.Load())) },
 	})

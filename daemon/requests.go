@@ -308,6 +308,14 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	if r.Quiet {
 		ask = core.QuietWaiting{Urgent: r.Urgent}
 	}
+	if r.Slot != "" {
+		if rf := core.CheckSlot(r.Slot, r.Quiet, r.Exec != ""); rf != nil {
+			closeFds(fds)
+			d.refuse(c, r, rf)
+			return
+		}
+		call.Slot = &core.Slot{Name: r.Slot, Size: d.cfg.SlotSize(r.Slot)}
+	}
 	if r.Exec != "" {
 		l := d.leaseOf(r.Exec, owner)
 		if l == nil {

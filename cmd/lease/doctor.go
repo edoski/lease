@@ -15,6 +15,7 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/daemon/view"
 	"github.com/edoski/lease/kinds/container"
 	"github.com/edoski/lease/kinds/pg"
@@ -107,6 +108,7 @@ func doctor(args []string) int {
 			report(fix("journal", "this activation "+rep.Torn, "nothing to repair in the journal; read the copy, then delete it"))
 		}
 		report(folderStrays(root, rep)...)
+		report(slotHolders(rep.Slots, machine.HandleOf, restartDaemon(labelOr(label)))...)
 	}
 	switch {
 	case idErr != nil:
@@ -252,6 +254,37 @@ func askDaemon(root core.AbsPath, cfg *config.Config, cfgErr error, ask []int) (
 	}
 	err := json.Unmarshal(r.Body, &rep)
 	return rep, err
+}
+
+// slotHolders flags each stale holder of a named slot (§4.4, I23): one
+// whose CLI is gone, which the daemon's watch ends at once, so its record
+// outlived it; one whose owner reads Ended, which the batch that read it
+// ends; and one whose owner its source cannot answer for, so its owner's
+// settling would not free the slot.
+func slotHolders(holds []view.SlotHold, handleOf func(int) (core.ProcHandle, bool), restart string) []finding {
+	var out []finding
+	for _, h := range holds {
+		what := fmt.Sprintf("slot %s", h.Slot)
+		waiting := ""
+		if h.Waiting > 0 {
+			waiting = fmt.Sprintf(", %d waiting", h.Waiting)
+		}
+		cur, alive := handleOf(h.CLI.Pid)
+		switch {
+		case !alive || cur.StartUs != h.CLI.StartUs:
+			out = append(out, fix(what, fmt.Sprintf("stale holder: call %s (%s) still holds it, but its CLI is gone%s", h.Call, h.Run, waiting),
+				restart+"; a daemon start ends every call whose CLI is gone, and the slot frees"))
+		case h.Ended:
+			out = append(out, fix(what, fmt.Sprintf("stale holder: call %s (%s) still holds it, but its owner reads ended%s", h.Call, h.Run, waiting),
+				"lease why "+string(h.Call)+"; then "+restart))
+		case h.Unknown != "":
+			out = append(out, fix(what, fmt.Sprintf("holder call %s (%s): its owner reads unknown (%s), so its settling would not free the slot%s", h.Call, h.Run, h.Unknown, waiting),
+				"lease doctor's owner lines name the source; the slot frees when the run exits"))
+		default:
+			out = append(out, ok(fmt.Sprintf("%s: held by call %s (%s)%s", what, h.Call, h.Run, waiting)))
+		}
+	}
+	return out
 }
 
 func folderStrays(root core.AbsPath, rep view.DoctorReport) []finding {

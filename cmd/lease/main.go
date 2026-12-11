@@ -2,7 +2,7 @@
 // the installer and the internal verbs (docs/design.md §4.1).
 //
 //	lease get [--for parent|root] [--max S] [--json] <recipe|kind|lease-id> [name=N] [k=v…] [--flag…]
-//	lease run [--place here|PEER] [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet [--urgent WHY]] [--max S] -- <cmd…>
+//	lease run [--place here|PEER] [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet [--urgent WHY] | --slot NAME] [--max S] -- <cmd…>
 //	lease exec <lease> -- <cmd…>
 //	lease stop <lease>
 //	lease rm <lease>
@@ -87,7 +87,7 @@ func main() {
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   lease get [--for parent|root] [--max S] [--json] <recipe|kind|lease-id> [name=N] [k=v…] [--flag…]
-  lease run [--place here|PEER] [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet [--urgent WHY]] [--max S] -- <cmd…>
+  lease run [--place here|PEER] [<lease-id|recipe>,…] [k=v…] [--ports NAME,…] [--quiet [--urgent WHY] | --slot NAME] [--max S] -- <cmd…>
   lease exec <lease> -- <cmd…>
   lease stop <lease>
   lease rm <lease>

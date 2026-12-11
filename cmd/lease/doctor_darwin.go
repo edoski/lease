@@ -291,3 +291,7 @@ func spotlight(owned, others []string) []finding {
 	}
 	return out
 }
+
+// restartDaemon is the command that restarts the daemon under label; its
+// socket starts it again on the next call.
+func restartDaemon(label string) string { return "launchctl kill TERM gui/$(id -u)/" + label }
