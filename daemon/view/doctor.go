@@ -23,6 +23,21 @@ type DoctorReport struct {
 	Members map[int]string `json:"members"`
 	// Slots is every call that holds a named slot (§4.4, I23).
 	Slots []SlotHold `json:"slots,omitempty"`
+	// Unanswered is every lease whose owner no owner source can answer
+	// (§5.3), and Reaps whether the daemon ends such owners once their
+	// leases sit unused UnansweredIdle: only where it acts on some scheme.
+	Unanswered []Unanswered `json:"unanswered,omitempty"`
+	Reaps      bool         `json:"reaps,omitempty"`
+}
+
+// Unanswered is a lease whose owner no owner source can answer: its scheme
+// has no source, or its source has no record of it.
+type Unanswered struct {
+	Lease  core.LeaseID `json:"lease"`
+	Name   string       `json:"name"`
+	Owner  string       `json:"owner"`
+	Unused string       `json:"unused"` // since its last use
+	Why    string       `json:"why"`
 }
 
 // SlotHold is a call holding a named slot, for lease doctor's stale-holder

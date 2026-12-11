@@ -19,6 +19,8 @@ description: Get ports, Postgres, containers and dev sandboxes on this machine t
 - `lease ls` lists your leases; `lease why <lease|pid|port|path>` says who owns something and why it is in its state.
 - `lease logs <lease> [step]` reads a failed step's output; `lease stop <lease>` sheds it (the next use resumes it); `lease rm <lease>` deletes it.
 
+**Your owner is your thread**, which lease reads from `T3CODE_THREAD_ID`. Set `LEASE_OWNER` only to `t3:thread/$T3CODE_THREAD_ID`, or the stamper's helper form: a `get` as any other owner, such as `builder:x`, is refused, since nothing would ever end its lease.
+
 **Recipes** are each repo's `lease.toml`, read from your checkout's root. A checkout with no `lease.toml` answers `no-recipe`: use that repo's own tooling, as its `next` says.
 
 | Repo | Recipe | Use |

@@ -5,7 +5,7 @@
 // everything it made. It touches no process, cluster, container or port it
 // did not start.
 //
-//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,reserve,maxwait,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
+//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,reserve,maxwait,owner,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
 //
 // Legs:
 //   - idle: with nothing leased, an activation exits and leaves zero processes.
@@ -27,6 +27,9 @@
 //   - maxwait: a plain run with no --max behind a quiet hold longer than
 //     the old 100 s default waits the hold out and runs, and says at 10 s
 //     what it waits on.
+//   - owner: a get as an owner no source serves is refused, naming the
+//     form one serves; lease doctor lists a lease whose owner lease-t3
+//     has no record of.
 //   - journal: a journal whose tail is zeros, as ext4 leaves it after a
 //     hard reboot, starts and keeps the cut beside it; one holding a record
 //     a newer release wrote cannot start, and lease run hears why at once.
@@ -63,7 +66,7 @@ import (
 )
 
 var (
-	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,reserve,maxwait,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
+	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,reserve,maxwait,owner,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
 	rootFlag  = flag.String("root", "", "the test root; default ~/.lx/l8c (short, for socket paths)")
 	labelFlag = flag.String("label", "", "the activation's label; default dev.lease.test.l8c (Mac), leasel8c (Linux)")
 	eveDir    = flag.String("eve", "", "a scratch checkout of eve with apps/server installed")
@@ -146,6 +149,7 @@ var legs = map[string]func(*h) error{
 	"quiet":    legQuiet,
 	"reserve":  legReserve,
 	"maxwait":  legMaxWait,
+	"owner":    legOwner,
 	"journal":  legJournal,
 	"bench":    legBench,
 	"eve":      legEve,
@@ -208,7 +212,7 @@ func (t *h) install() error {
 	}
 	ctl := filepath.Join(t.root, "fault")
 	os.WriteFile(ctl, nil, 0o600)
-	t.env = append(os.Environ(), "LEASE_ROOT="+t.root, "LEASE_OWNER=test:l8c/"+t.token, "LEASE_FAULT_CTL="+ctl)
+	t.env = append(os.Environ(), "LEASE_ROOT="+t.root, "LEASE_OWNER="+t.owner(), "LEASE_FAULT_CTL="+ctl)
 	t.env = slices.DeleteFunc(t.env, func(kv string) bool { return strings.HasPrefix(kv, "T3CODE_THREAD_ID=") })
 	if out, err := t.lease("setup", "--label", t.label); err != nil {
 		return fmt.Errorf("lease setup: %v: %s", err, out)
@@ -303,6 +307,14 @@ func (t *h) teardown() {
 	os.RemoveAll(t.root)
 }
 
+// t3Prefix is the owner form lease-t3 serves: setup adds it as a source,
+// so a get as an owner of a scheme no source serves is refused (§5.3).
+const t3Prefix = "t3:thread/"
+
+// owner is the suite's owner: a thread T3 has no record of, which lease-t3
+// answers in shadow mode and the daemon never ends.
+func (t *h) owner() string { return t3Prefix + t.token }
+
 // ---------- running lease ----------
 
 // lease runs one CLI call in the scratch checkout and returns its stdout
@@ -360,7 +372,7 @@ func (t *h) clean() error {
 			return nil
 		}
 		for _, l := range s.Leases {
-			if l.State != "deleting" && strings.HasPrefix(l.Owner, "test:l8c/") {
+			if l.State != "deleting" && strings.HasPrefix(l.Owner, t3Prefix+"l8c") {
 				t.lease("rm", l.ID)
 			}
 		}
@@ -1200,6 +1212,45 @@ func legMaxWait(t *h) error {
 		return fmt.Errorf("the plain run started %v after its open, before the hold ended at %v", waited.Round(time.Second), qEnd.Round(time.Second))
 	case !strings.Contains(note, "quiet"):
 		return fmt.Errorf("the plain run said nothing at 10 s about the hold it waited on: %s", out)
+	}
+	return nil
+}
+
+// ---------- owner ----------
+
+// legOwner: a lease no source can answer for is refused at its get, and
+// one already made is listed by lease doctor (§5.3).
+func legOwner(t *h) error {
+	env := t.env
+	defer func() { t.env = env }()
+	t.env = append(slices.Clone(env), "LEASE_OWNER=builder:l8c-"+t.token)
+	out, err := t.lease("get", "web")
+	fmt.Printf("  get as builder:l8c-…: exit %d: %s\n", exitOf(err), firstLine(out))
+	if exitOf(err) != 2 || !strings.Contains(out, `no owner source serves "builder"`) || !strings.Contains(out, "t3:thread/$T3CODE_THREAD_ID") {
+		if id := kv(out, "LEASE"); id != "" {
+			t.lease("rm", id)
+		}
+		return fmt.Errorf("a get as an owner no source serves: exit %d, want 2 naming t3:thread/$T3CODE_THREAD_ID: %s", exitOf(err), out)
+	}
+	t.env = env // the suite's own owner: a thread T3 has no record of
+	out, err = t.lease("get", "web")
+	if err != nil {
+		return fmt.Errorf("get web as %s: %v: %s", t.owner(), err, out)
+	}
+	id := kv(out, "LEASE")
+	doc, _ := t.lease("doctor", "--label", t.label)
+	line := ""
+	for _, l := range strings.Split(doc, "\n") {
+		if strings.Contains(l, "lease "+id+" ") {
+			line = l
+		}
+	}
+	fmt.Printf("  %s\n", line)
+	if _, err := t.lease("rm", id); err != nil {
+		return err
+	}
+	if !strings.Contains(line, "no such thread in T3's record") {
+		return fmt.Errorf("lease doctor does not list %s, whose owner T3 has no record of:\n%s", id, doc)
 	}
 	return nil
 }

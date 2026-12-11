@@ -23,8 +23,9 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// fakeSource serves scheme "t": every owner asked is active, and it also
-// answers t:stranger, which nobody asked. In mode "once" it exits after its
+// fakeSource serves scheme "t": every owner asked is active, t:settled
+// ended and t:absent absent from its record, and it also answers
+// t:stranger, which nobody asked. In mode "once" it exits after its
 // first phase answer.
 type fakeSource struct{ answered atomic.Bool }
 
@@ -35,6 +36,10 @@ func (f *fakeSource) Phase(p owner.PhaseParams) []owner.PhaseAnswer {
 		phase := "active"
 		if o == "t:settled" {
 			phase = "ended" // a thread settled as its run holds a slot
+		}
+		if o == "t:absent" { // read, and not in its record
+			out = append(out, owner.PhaseAnswer{Owner: o, Phase: "unknown", Why: "no such owner in the record", Absent: true})
+			continue
 		}
 		out = append(out, owner.PhaseAnswer{Owner: o, Phase: phase, Fresh: true})
 	}

@@ -174,6 +174,17 @@ func (d *Daemon) get(c *wire.Conn, peer core.ProcHandle, r *wire.Request) {
 	d.getFor(c, r, owner, owner, call)
 }
 
+// unanswerable refuses a lease for an owner no source can answer: nothing
+// would ever read it ended, so its lease would outlive its agent until
+// UnansweredIdle (§5.3). next names the owner form a source serves.
+func unanswerable(owner core.OwnerURI, why, served string) *core.Refusal {
+	next := "set LEASE_OWNER to an owner a source in [owner] sources serves"
+	if served != "" {
+		next = "LEASE_OWNER=" + served + ", or unset LEASE_OWNER, then rerun"
+	}
+	return &core.Refusal{Class: core.ClassRefused, Cause: fmt.Sprintf("owner %s: %s, so nothing would end its lease with it", owner, why), Next: next}
+}
+
 // getFor makes or holds the lease for owner, asked by caller.
 func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerURI, call core.CallID) {
 	params := map[string]string{}
@@ -192,6 +203,10 @@ func (d *Daemon) getFor(c *wire.Conn, r *wire.Request, owner, caller core.OwnerU
 		owner, caller = core.CallOwner(call), core.CallOwner(call) // a run's own lease lives for the call
 	}
 	d.offLoop(func() func() {
+		if why := d.owners.unanswered(owner.Scheme()); why != "" {
+			rf := unanswerable(owner, why, d.owners.served())
+			return func() { d.refuse(c, r, rf) }
+		}
 		pl, rf := d.plan.For(r, name, params, maxOf(r.Max))
 		return func() {
 			if rf != nil {
@@ -719,8 +734,17 @@ func (d *Daemon) doctor(c *wire.Conn, r *wire.Request) {
 		return
 	}
 	pids := r.Pids
+	st := d.exe.State()
+	byOwner := map[string][]view.Unanswered{}
+	for _, l := range st.Leases {
+		if l.Owner.Scheme() != "call" {
+			byOwner[l.Owner.String()] = append(byOwner[l.Owner.String()], view.Unanswered{Lease: l.ID, Name: l.Name, Owner: l.Owner.String(), Unused: d.view.Ago(l.LastUse)})
+		}
+	}
+	rep.Reaps = len(d.cfg.Owner.Acting) > 0
 	d.offLoop(func() func() {
 		d.view.Members(&rep, pids)
+		rep.Unanswered = d.owners.unansweredLeases(byOwner)
 		b, _ := json.Marshal(rep)
 		c.Write(wire.Reply{ID: r.ID, Body: b})
 		return func() {}

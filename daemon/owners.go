@@ -6,14 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon/view"
 	"github.com/edoski/lease/owner"
 )
 
@@ -46,6 +49,14 @@ type response struct {
 }
 
 const sourceWait = 5 * time.Second // one RPC's bound
+
+// UnansweredIdle is how long every lease of an owner no source can answer
+// must sit unused, with no call of its owner open, before the daemon reads
+// the owner ended (docs/design.md §5.3): the one bound on a lease's life
+// that is not an operation's, set from the history of 5 to 11 Dec, where
+// no owner came back to its leases after more than 49.1 h and no owner no
+// source answers after more than 9.3 h.
+const UnansweredIdle = 72 * time.Hour
 
 func startOwners(d *Daemon) *owners {
 	o := &owners{d: d}
@@ -200,11 +211,122 @@ func (o *owners) of(scheme string) *source {
 	return nil
 }
 
+// unanswered says why no configured source can ever answer for scheme:
+// every source is up and none serves it. "" when one does, when a source is
+// not up to say, when none is configured, and for a call's own owners,
+// which the core ends with their call.
+func (o *owners) unanswered(scheme string) string {
+	if len(o.srcs) == 0 || scheme == "call" {
+		return ""
+	}
+	for _, s := range o.srcs {
+		select {
+		case <-s.up(o.d):
+		case <-time.After(sourceWait):
+			return ""
+		}
+		s.mu.Lock()
+		dead, serves := s.dead, slices.Contains(s.schemes, scheme)
+		s.mu.Unlock()
+		if dead || serves {
+			return ""
+		}
+	}
+	return fmt.Sprintf("no owner source serves %q", scheme)
+}
+
+// unansweredLeases are the leases of byOwner whose owner no source can
+// answer: its scheme has none, or its source read its record and has no
+// such owner. Off the loop: it asks the sources.
+func (o *owners) unansweredLeases(byOwner map[string][]view.Unanswered) []view.Unanswered {
+	byScheme := map[string][]string{}
+	for ow := range byOwner {
+		if u, err := core.ParseOwner(ow); err == nil {
+			byScheme[u.Scheme()] = append(byScheme[u.Scheme()], ow)
+		}
+	}
+	why := map[string]string{}
+	for scheme, list := range byScheme {
+		if w := o.unanswered(scheme); w != "" {
+			for _, ow := range list {
+				why[ow] = w
+			}
+			continue
+		}
+		answers, err := o.phase(scheme, list, false)
+		if err != nil {
+			continue
+		}
+		for _, an := range answers {
+			if an.Absent && an.Phase == "unknown" {
+				why[an.Owner] = an.Why
+			}
+		}
+	}
+	var out []view.Unanswered
+	for _, ow := range slices.Sorted(maps.Keys(why)) {
+		for _, u := range byOwner[ow] {
+			u.Why = why[ow]
+			out = append(out, u)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b view.Unanswered) int { return strings.Compare(string(a.Lease), string(b.Lease)) })
+	return out
+}
+
+// served is the first [owner] from template whose scheme a source serves,
+// such as t3:thread/$T3CODE_THREAD_ID; "" if none.
+func (o *owners) served() string {
+	for _, f := range o.d.cfg.Owner.From {
+		if scheme, _, ok := strings.Cut(f, ":"); ok && !strings.HasPrefix(scheme, "$") && o.unanswered(scheme) == "" {
+			return f
+		}
+	}
+	return ""
+}
+
+// unused are the owners every lease of which has sat unused UnansweredIdle,
+// held by no call and no other owner, with no call of theirs open and no
+// other owner's lease held: what the daemon may read ended once no source
+// can answer for them.
+func unused(st *core.State, now time.Time) map[core.OwnerURI]bool {
+	cut := core.Instant(now.Add(-UnansweredIdle).UnixMicro())
+	out := map[core.OwnerURI]bool{}
+	busy := map[core.OwnerURI]bool{}
+	for _, c := range st.Calls {
+		busy[c.Owner] = true
+	}
+	for _, l := range st.Leases {
+		if l.LastUse > cut {
+			busy[l.Owner] = true
+		}
+		for h := range l.Holds {
+			switch h := h.(type) {
+			case core.HeldByCall:
+				busy[l.Owner] = true
+			case core.HeldByOwner:
+				busy[l.Owner], busy[h.URI] = true, true
+			case core.HeldByLease: // a lease's own need, used when it is
+			}
+		}
+		out[l.Owner] = true
+	}
+	for ow := range busy {
+		delete(out, ow)
+	}
+	return out
+}
+
 // ask sends one owner batch. Acting sources' answers go to the core; a
-// shadow source's are journaled and the core gets none of them. The core's
-// batch is answered exactly once, off the command path (§5.3).
+// shadow source's are journaled and the core gets none of them. An owner no
+// source can answer, by its scheme or by its source's absent, is read
+// ended once unused holds it, where the machine acts on some scheme: the
+// core sheds its leases, and deletes them on a second read in a later
+// batch (I5). The core's batch is answered exactly once, off the command
+// path (§5.3).
 func (o *owners) ask(a core.AskOwners) {
 	st := o.d.exe.State()
+	idle := unused(st, o.d.clock())
 	held := map[core.OwnerURI][]string{}
 	for _, l := range st.Leases {
 		held[l.Owner] = append(held[l.Owner], string(l.ID))
@@ -220,7 +342,14 @@ func (o *owners) ask(a core.AskOwners) {
 		for _, ow := range a.Owners {
 			byScheme[ow.Scheme()] = append(byScheme[ow.Scheme()], ow.String())
 		}
+		gone := map[string]string{} // owners no source can answer, and why
 		for scheme, list := range byScheme {
+			if why := o.unanswered(scheme); why != "" {
+				for _, ow := range list {
+					gone[ow] = why
+				}
+				continue
+			}
 			answers, err := o.phase(scheme, list, a.Fresh)
 			if err != nil {
 				o.d.logf("owner source for %s: phase: %v", scheme, err)
@@ -230,8 +359,21 @@ func (o *owners) ask(a core.AskOwners) {
 				o.journal(a.Batch, answers, held)
 				continue
 			}
+			for _, an := range answers {
+				if an.Absent && an.Phase == "unknown" {
+					gone[an.Owner] = an.Why
+				}
+			}
 			for ow, an := range owner.Answers(a.Batch, answers).Got {
 				got[ow] = an
+			}
+		}
+		if len(o.d.cfg.Owner.Acting) > 0 {
+			for s, why := range gone {
+				if ow, err := core.ParseOwner(s); err == nil && idle[ow] {
+					got[ow] = core.Answer{Known: true, Phase: core.Ended, Fresh: true, Batch: a.Batch,
+						Why: fmt.Sprintf("%s, and its leases sat unused %s", why, UnansweredIdle)}
+				}
 			}
 		}
 		return func() { o.d.deliver(core.Answers{Batch: a.Batch, Got: got}) }

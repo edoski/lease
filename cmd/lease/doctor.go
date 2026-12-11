@@ -15,6 +15,7 @@ import (
 
 	"github.com/edoski/lease/config"
 	"github.com/edoski/lease/core"
+	"github.com/edoski/lease/daemon"
 	"github.com/edoski/lease/daemon/machine"
 	"github.com/edoski/lease/daemon/view"
 	"github.com/edoski/lease/kinds/container"
@@ -109,6 +110,7 @@ func doctor(args []string) int {
 		}
 		report(folderStrays(root, rep)...)
 		report(slotHolders(rep.Slots, machine.HandleOf, restartDaemon(labelOr(label)))...)
+		report(unanswered(rep)...)
 	}
 	switch {
 	case idErr != nil:
@@ -254,6 +256,22 @@ func askDaemon(root core.AbsPath, cfg *config.Config, cfgErr error, ask []int) (
 	}
 	err := json.Unmarshal(r.Body, &rep)
 	return rep, err
+}
+
+// unanswered flags each lease whose owner no owner source can answer
+// (§5.3): nothing reads its owner ended, so only its idle bound, or a
+// remove by hand, ever ends it.
+func unanswered(rep view.DoctorReport) []finding {
+	var out []finding
+	for _, u := range rep.Unanswered {
+		ends := fmt.Sprintf("shed once its owner's leases sit unused %s, deleted after", daemon.UnansweredIdle)
+		if !rep.Reaps {
+			ends = "nothing ends it: [owner] acting names no scheme"
+		}
+		out = append(out, fix(fmt.Sprintf("lease %s (%s)", u.Lease, u.Name), fmt.Sprintf("owner %s: %s; unused %s; %s", u.Owner, u.Why, u.Unused, ends),
+			fmt.Sprintf("LEASE_OWNER='%s' lease rm %s removes it now", u.Owner, u.Lease)))
+	}
+	return out
 }
 
 // slotHolders flags each stale holder of a named slot (§4.4, I23): one
