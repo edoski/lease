@@ -224,7 +224,9 @@ func TestThisMachinesEntriesPlaceHeavyWorkOnly(t *testing.T) {
 // branch and upstream, local branches, tags, and remote-tracking refs,
 // origin/HEAD still naming the default branch, each checkout its own even
 // when two share the peer's repository, and a branch deleted here gone
-// there. On 11 Dec 2026 eve's gate, placed on OVH, died on `git merge-base
+// there, a work folder from before (a worktree of the peer's repository)
+// replaced, the commit a run uses held in the peer's repository against
+// its gc, and a remote's token left here. On 11 Dec 2026 eve's gate, placed on OVH, died on `git merge-base
 // origin/main HEAD` ("Not a valid object name origin/main"), which passed
 // here.
 func TestAPlacedRunSeesTheCheckoutsRefs(t *testing.T) {
@@ -252,6 +254,7 @@ func TestAPlacedRunSeesTheCheckoutsRefs(t *testing.T) {
 	git(t, here, "checkout", "-qb", `fix/v1.2"q`, "--track", "origin/dev")
 	commit(here, "four")
 	git(t, here, "branch", "extra", "origin/main")
+	git(t, here, "remote", "set-url", "origin", "https://x-access-token:secret@example.invalid/up.git")
 	git(t, base, "init", "-q", "--bare", "repo.git")
 
 	state := func(dir string) string {
@@ -281,12 +284,19 @@ func TestAPlacedRunSeesTheCheckoutsRefs(t *testing.T) {
 		if err := checkoutAt(base, work, sp); err != nil {
 			t.Fatal(err)
 		}
+		if held := git(t, base, "--git-dir=repo.git", "rev-parse", "refs/place/"+key+"/work/w-"+key+".0"); held != sp.SHA {
+			t.Fatalf("the peer's repository holds %s for the run, not %s", held, sp.SHA)
+		}
 		return work
 	}
 	work := run(here, "k1")
 	if got, want := state(work), state(here); got != want {
 		t.Fatalf("placed:\n%s\nhere:\n%s", got, want)
 	}
+	if url := git(t, work, "remote", "get-url", "origin"); url != "https://example.invalid/up.git" {
+		t.Fatalf("the remote's url there: %s", url)
+	}
+	git(t, base, "--git-dir=repo.git", "worktree", "add", "-q", "--detach", "w-k2.0", git(t, work, "rev-parse", "HEAD"))
 	otherWork := run(other, "k2")
 	if got, want := state(otherWork), state(other); got != want {
 		t.Fatalf("a second checkout of the repository, placed:\n%s\nhere:\n%s", got, want)

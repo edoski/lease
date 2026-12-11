@@ -249,13 +249,15 @@ func prune(base, key string, whole bool) {
 		return
 	}
 	os.RemoveAll(filepath.Join(base, "in-"+key))
-	os.Remove(filepath.Join(base, "w-"+key+".origin"))
 	bare := filepath.Join(base, "repo.git")
 	if refs, err := exec.Command("git", "--git-dir="+bare, "for-each-ref", "--format=delete %(refname)", "refs/place/"+key+"/").Output(); err == nil && len(refs) > 0 {
 		del := exec.Command("git", "--git-dir="+bare, "update-ref", "--stdin")
 		del.Stdin = bytes.NewReader(refs)
-		del.Run()
+		if del.Run() != nil {
+			return // the origin stays, so the next placement prunes it again
+		}
 	}
+	os.Remove(filepath.Join(base, "w-"+key+".origin"))
 	if rest, _ := filepath.Glob(filepath.Join(base, "w-*")); !whole || len(rest) > 0 {
 		return
 	}
@@ -392,8 +394,9 @@ func checkoutAt(base, work string, sp spec) error {
 	}
 	bare := filepath.Join(base, "repo.git")
 	alternates := filepath.Join(work, ".git", "objects", "info", "alternates")
-	if _, err := os.Stat(alternates); err != nil {
+	if _, err := os.Stat(alternates); err != nil { // none yet, or a worktree of the bare repo, as before 11 Dec
 		os.RemoveAll(work)
+		exec.Command("git", "--git-dir="+bare, "worktree", "prune").Run()
 		if out, err := exec.Command("git", "init", "-q", work).CombinedOutput(); err != nil {
 			return fmt.Errorf("git init: %v: %s", err, firstLine(string(out)))
 		}
@@ -404,10 +407,16 @@ func checkoutAt(base, work string, sp spec) error {
 			return err
 		}
 	}
+	at := "refs/place/" + sp.Key + "/"
+	// The bare repo cannot see this folder's HEAD, so its gc would not keep the
+	// commit a run uses once a later push moved the checkout's refs: a ref
+	// per work folder keeps it, as a worktree's HEAD did.
+	if _, err := git("", "--git-dir="+bare, "update-ref", at+"work/"+filepath.Base(work), sp.SHA); err != nil {
+		return err
+	}
 	if _, err := git("", "checkout", "-q", "-f", "--detach", sp.SHA); err != nil {
 		return err
 	}
-	at := "refs/place/" + sp.Key + "/"
 	pushed, err := git("", "--git-dir="+bare, "for-each-ref", "--format=%(objectname) %(refname)", at+"heads/", at+"remotes/", at+"tags/")
 	if err != nil {
 		return err
@@ -432,6 +441,7 @@ func checkoutAt(base, work string, sp spec) error {
 			delete(symrefs, f[1])
 		case len(f) == 2 && want[f[1]] == f[0]:
 			delete(want, f[1])
+		case len(f) == 2 && want[f[1]] != "": // moved: updated in place
 		case len(f) >= 2:
 			fmt.Fprintf(&drop, "delete %s\n", f[1])
 		}
@@ -452,10 +462,12 @@ func checkoutAt(base, work string, sp spec) error {
 			return err
 		}
 	}
-	if sp.Head != "" && ours[sp.Head] == sp.SHA { // else HEAD moved there after it was read: stay detached
+	if sp.Head != "" && ours[sp.Head] == sp.SHA {
 		if _, err := git("", "symbolic-ref", "HEAD", sp.Head); err != nil {
 			return err
 		}
+	} else if sp.Head != "" {
+		fmt.Fprintf(os.Stderr, "WARN=place: %s moved during the push; HEAD is detached at %.12s\n", strings.TrimPrefix(sp.Head, "refs/heads/"), sp.SHA)
 	}
 	if err := os.WriteFile(filepath.Join(work, ".git", "place.config"), []byte(configFile(sp.Config)), 0o644); err != nil {
 		return err

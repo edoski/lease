@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -518,6 +519,9 @@ func readGit(checkout string, sp *spec) error {
 		k, v, _ := strings.Cut(e, "\n")
 		remote := strings.HasPrefix(k, "remote.") && (strings.HasSuffix(k, ".url") || strings.HasSuffix(k, ".fetch"))
 		upstream := sp.Head != "" && (k == branch+"remote" || k == branch+"merge")
+		if remote && strings.HasSuffix(k, ".url") {
+			v = noSecret(v)
+		}
 		if remote || upstream {
 			sp.Config = append(sp.Config, [2]string{k, v})
 		}
@@ -525,12 +529,26 @@ func readGit(checkout string, sp *spec) error {
 	return nil
 }
 
+// noSecret is a remote's URL without a password or an http token, which
+// would sit in the peer's argv and work folders.
+func noSecret(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	if _, pw := u.User.Password(); pw || u.Scheme == "http" || u.Scheme == "https" {
+		u.User = nil
+		return u.String()
+	}
+	return raw
+}
+
 // push sends the checkout's HEAD, branches, tags and remote-tracking refs
 // to url, the peer's bare repo, under refs/place/<key>/, dropping those it
 // no longer has.
-func push(checkout, url, key string, env ...string) error {
+func push(checkout, to, key string, env ...string) error {
 	at := "refs/place/" + key + "/"
-	cmd := exec.Command("git", "-C", checkout, "push", "-q", "--prune", url, "+HEAD:"+at+"head",
+	cmd := exec.Command("git", "-C", checkout, "push", "-q", "--atomic", "--prune", to, "+HEAD:"+at+"head",
 		"+refs/heads/*:"+at+"heads/*", "+refs/remotes/*:"+at+"remotes/*", "+refs/tags/*:"+at+"tags/*")
 	cmd.Env = append(os.Environ(), env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
