@@ -1,6 +1,8 @@
 package world
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -11,7 +13,8 @@ import (
 // Dirs is lease's root on disk: <root>/<key>/plan.json for each lease, and
 // <root>/c/<call>/ for each call. A plan is written without fsync: a
 // machine crash that loses it also loses the processes it would describe,
-// and a folder left without one is a stray for lease doctor, never removed.
+// and a folder left without one is a stray for lease doctor, never removed
+// unless it holds no file at all (RemoveEmpty).
 type Dirs struct{ Root core.AbsPath }
 
 func (d Dirs) WritePlan(l *core.Lease) error {
@@ -58,4 +61,35 @@ func (d Dirs) Folders() (Leftovers, error) {
 		}
 	}
 	return out, nil
+}
+
+// RemoveEmpty removes the lease folder of key k when it holds no file, only
+// folders, if any, and says whether it did. Nothing in it can be lost, so a
+// stray no lease will ever reap does not wait for a hand at lease doctor.
+func (d Dirs) RemoveEmpty(k core.Key) bool {
+	dir := filepath.Join(string(d.Root), string(k))
+	if !Empty(dir) {
+		return false
+	}
+	return os.RemoveAll(dir) == nil
+}
+
+// Empty says dir is a folder holding nothing but folders: no file, link or
+// other entry at any depth. Any error reads not empty, so what cannot be
+// read is kept.
+func Empty(dir string) bool {
+	fi, err := os.Lstat(dir)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	errFull := errors.New("not empty")
+	return filepath.WalkDir(dir, func(_ string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !e.IsDir() {
+			return errFull
+		}
+		return nil
+	}) == nil
 }

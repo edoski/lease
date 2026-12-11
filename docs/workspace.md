@@ -21,17 +21,17 @@ At delete, lease rereads the checkout's mark (`<root>/<key>/lease.json`, its lea
 
 | Kept for | Read as |
 |---|---|
-| uncommitted or untracked files git does not ignore | `git status --porcelain --untracked-files=all` |
+| uncommitted or untracked files git does not ignore, untracked log files (`*.log`) aside | `git status --porcelain --untracked-files=all` |
 | a stash | `refs/stash` |
 | a rebase, merge, cherry-pick, revert or bisect in progress | the git dir |
 | commits of HEAD or any local branch on no remote branch | `git rev-list <ref> --not --remotes <first commit checked out>` |
 | a kept path that exists | each line of `WORKSPACE_KEEP` (and `keep=`): a path or glob relative to the checkout, or absolute inside it; `**` matches any number of folders. A line lease cannot read (outside the checkout, a bad pattern) parks too |
-| anything in the lease's folder beside the checkout | a sibling clone, a moved checkout, a `git worktree add ../x` |
+| anything in the lease's folder beside the checkout but log files and folders holding only logs or nothing | a sibling clone, a moved checkout, a `git worktree add ../x` |
 | linked worktrees, files hidden from status (assume-unchanged, skip-worktree) | `git worktree list`, `git ls-files -v` |
 | a stash or commits on no remote branch inside a submodule | each initialised submodule, recursively |
 | a process whose working folder is inside | `lsof -d cwd` on macOS, `/proc/*/cwd` on Linux |
 
-Ignored output (`node_modules`, build folders, renders) goes with the checkout unless kept: an owner whose ignored files matter adds them to `WORKSPACE_KEEP` (`echo 'out/takes' >> "$WORKSPACE_KEEP"`).
+A checkout its owner removed, or emptied of all but logs, goes too. Log files go with the checkout, inside it or beside it, as soon as the owner reads ended twice, which may come before a parent's follow-up to a finished task (`docs/lease-t3.md`): list a log that must outlive the checkout in `WORKSPACE_KEEP`. On 11 Dec 2026 a checkout was parked for nothing but two passing test logs its owner wrote beside it. Ignored output (`node_modules`, build folders, renders) goes with the checkout unless kept: an owner whose ignored files matter adds them to `WORKSPACE_KEEP` (`echo 'out/takes' >> "$WORKSPACE_KEEP"`).
 
 A checkout that holds any of them is **parked**: its whole folder moves to `<root>/parked/<repo>-<key>` with `PARKED` naming the lease and every reason, and the lease is deleted as usual. `lease doctor` prints one `fix workspace parked <path>: lease <id>: <why>; next: …` line per parked checkout until someone pushes or copies what matters and removes it. Lease never deletes a parked checkout.
 

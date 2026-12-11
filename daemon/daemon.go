@@ -375,8 +375,19 @@ func (d *Daemon) Run(j world.Job, done func(core.Input)) {
 }
 
 func (d *Daemon) Recovered(r world.Recovery, effs []core.Effect) {
-	if len(r.Strays) > 0 {
-		d.logf("recover: %d stray folders for lease doctor: %v", len(r.Strays), r.Strays)
+	var kept, removed []core.Key
+	for _, k := range r.Strays {
+		if !slices.Contains(r.Carried, k) && (world.Dirs{Root: d.root}).RemoveEmpty(k) {
+			removed = append(removed, k)
+		} else {
+			kept = append(kept, k)
+		}
+	}
+	if len(removed) > 0 {
+		d.logf("recover: removed %d stray folders that held no file: %v", len(removed), removed)
+	}
+	if len(kept) > 0 {
+		d.logf("recover: %d stray folders for lease doctor: %v", len(kept), kept)
 	}
 	if len(r.Rebuilt)+len(r.Marked) > 0 {
 		d.logf("recover: rebuilt %v from plan.json, calls %v from their marks", r.Rebuilt, r.Marked)

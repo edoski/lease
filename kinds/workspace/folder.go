@@ -229,8 +229,8 @@ func (k Kind) reap(ctx context.Context, key core.Key, id core.LeaseID) error {
 }
 
 // unsafe lists what removing the folder would lose: anything beside the
-// checkout, a process working in it, kept paths, and what git holds that
-// no remote has. A checkout never finished holds nothing. A check that
+// checkout but logs and empty folders, a process working in it, kept paths,
+// and what git holds that no remote has. A checkout never finished holds nothing. A check that
 // fails is itself a reason: what lease cannot read, it keeps.
 func (k Kind) unsafe(ctx context.Context, dir string, m Mark) ([]string, error) {
 	if !m.Ready {
@@ -243,9 +243,11 @@ func (k Kind) unsafe(ctx context.Context, dir string, m Mark) ([]string, error) 
 	}
 	var beside []string
 	for _, e := range ents {
-		if n := e.Name(); n != markFile && n != keepFile && n != m.Base {
-			beside = append(beside, n)
+		n := e.Name()
+		if n == markFile || n == keepFile || n == m.Base || onlyLogs(filepath.Join(dir, n)) {
+			continue
 		}
+		beside = append(beside, n)
 	}
 	if len(beside) > 0 {
 		why = append(why, "beside the checkout: "+list(beside))
@@ -261,8 +263,8 @@ func (k Kind) unsafe(ctx context.Context, dir string, m Mark) ([]string, error) 
 		why = append(why, "in use by "+list(users))
 	}
 	ws := filepath.Join(dir, m.Base)
-	if _, err := os.Lstat(ws); errors.Is(err, fs.ErrNotExist) {
-		return why, nil
+	if _, err := os.Lstat(ws); errors.Is(err, fs.ErrNotExist) || onlyLogs(ws) {
+		return why, nil // the checkout gone, or emptied of all but logs: nothing of it to lose
 	}
 	kept, bad := keptPaths(dir, ws)
 	if len(kept) > 0 {
@@ -274,6 +276,25 @@ func (k Kind) unsafe(ctx context.Context, dir string, m Mark) ([]string, error) 
 	lost, err := k.git(m.PATH).unsaved(ctx, ws, m.Start)
 	return append(why, lost...), err
 }
+
+// onlyLogs says p is a log file, or a folder holding nothing but log files
+// and folders: output a run wrote, which a checkout's removal loses nothing
+// by, beside the checkout or untracked inside it (a kept path still keeps
+// one). Any error reads no, so what cannot be read is kept.
+func onlyLogs(p string) bool {
+	errOther := errors.New("not a log")
+	return filepath.WalkDir(p, func(q string, e fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case e.IsDir(), e.Type().IsRegular() && isLog(e.Name()):
+			return nil
+		}
+		return errOther
+	}) == nil
+}
+
+func isLog(name string) bool { return strings.HasSuffix(strings.ToLower(name), ".log") }
 
 // keptPaths are the keep file's paths and globs that match something, and
 // the lines it cannot read, each of which parks: a path outside the

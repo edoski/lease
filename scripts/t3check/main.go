@@ -97,6 +97,29 @@ var lifecycleWant = map[string]t3.Phase{"thread.settled": t3.Ended, "thread.unse
 var work = map[string]bool{"run.created": true, "run.updated": true, "run-attempt.created": true, "run-attempt.updated": true,
 	"message.updated": true, "turn-item.updated": true, "provider-turn.updated": true}
 
+// late is an event of a thread that read ended, so with no run in flight,
+// which is no work:
+//   - in a helper's own thread (thread:subagent:…) that a subagent row
+//     names, which no owner names: a helper's owner is its parent's thread
+//     and its agent id, judged by the helper's row, which the helper row
+//     below checks. A helper thread no row names stays counted here;
+//   - a checkpoint, and an update of a run already ended that leaves it
+//     ended: T3 captures a run's checkpoint after the run completes and
+//     logs it after the settle the completion caused.
+func late(helpers map[string]helperState, thread, typ, item string, hadRun bool, prev, status string) bool {
+	ended := func(s string) bool { return s != "" && t3.FoldRun("", s) == "" }
+	_, helper := helpers[thread]
+	switch {
+	case strings.HasPrefix(thread, "thread:subagent:") && helper:
+		return true
+	case typ == "turn-item.updated" && item == "checkpoint":
+		return true
+	case typ == "run.updated" && hadRun && ended(prev) && ended(status):
+		return true
+	}
+	return false
+}
+
 func replay(ctx context.Context, db *sql.DB) *replayed {
 	rows, err := db.QueryContext(ctx, `SELECT sequence, stream_id, event_type,
 		CASE WHEN event_type LIKE 'thread.%' THEN json_extract(payload_json, '$.title') END,
@@ -129,6 +152,7 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 		return p
 	}
 	seen := map[string]bool{}
+	lastRun := map[[2]string]string{} // every run's last status, those seen only through updates included
 	helpers := map[[2]string]string{}
 	byChild := map[string]helperState{}
 	for rows.Next() {
@@ -145,6 +169,10 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 			rep.threads++
 		}
 		before := phase(id) // what lease-t3 read when this event landed
+		prevRun, hadRun := lastRun[[2]string{id, runID.String}]
+		if runID.Valid {
+			lastRun[[2]string{id, runID.String}] = runStatus.String
+		}
 		// A run counts from its run.created on. Imported history carries a
 		// lone `running` update per run and no end, so a run seen only
 		// through updates is left out: the replay then reads ended more
@@ -182,7 +210,7 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 			if before == t3.Ended {
 				rep.stopRequests++
 			}
-		} else if work[typ] && before == t3.Ended && !migrated.Bool {
+		} else if work[typ] && before == t3.Ended && !migrated.Bool && !late(byChild, id, typ, itemType.String, hadRun, prevRun, runStatus.String) {
 			rep.work[typ]++
 			if len(rep.workEx) < 5 {
 				rep.workEx = append(rep.workEx, fmt.Sprintf("seq %d %s %s", seq, typ, id))
