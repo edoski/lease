@@ -29,6 +29,7 @@ type owners struct {
 	srcs   []*source
 	shadow *os.File
 	mu     sync.Mutex
+	last   map[string][]string // each scheme's owners the last batch asked, under mu
 }
 
 type source struct {
@@ -253,7 +254,7 @@ func (o *owners) unansweredLeases(byOwner map[string][]view.Unanswered) []view.U
 			}
 			continue
 		}
-		answers, err := o.phase(scheme, list, false)
+		answers, err := o.phase(scheme, o.withLast(scheme, list), false)
 		if err != nil {
 			continue
 		}
@@ -350,7 +351,7 @@ func (o *owners) ask(a core.AskOwners) {
 				}
 				continue
 			}
-			answers, err := o.phase(scheme, list, a.Fresh)
+			answers, err := o.batchPhase(scheme, list, a.Fresh)
 			if err != nil {
 				o.d.logf("owner source for %s: phase: %v", scheme, err)
 				continue
@@ -382,6 +383,33 @@ func (o *owners) ask(a core.AskOwners) {
 
 // phase asks scheme's source for the phases of list, and keeps only the
 // answers for owners in list: a source speaks for what it was asked.
+// batchPhase is phase for an owner batch, which asks every owner the core
+// tracks: a source watches the owners of the last request it answered for
+// a change to hint, so a read outside a batch (doctor's) asks them too.
+func (o *owners) batchPhase(scheme string, list []string, fresh bool) ([]owner.PhaseAnswer, error) {
+	o.mu.Lock()
+	if o.last == nil {
+		o.last = map[string][]string{}
+	}
+	o.last[scheme] = slices.Clone(list)
+	o.mu.Unlock()
+	return o.phase(scheme, list, fresh)
+}
+
+// withLast is list with the owners the last batch asked of scheme, so a
+// read outside a batch leaves the source watching what the batch did.
+func (o *owners) withLast(scheme string, list []string) []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := slices.Clone(list)
+	for _, ow := range o.last[scheme] {
+		if !slices.Contains(out, ow) {
+			out = append(out, ow)
+		}
+	}
+	return out
+}
+
 func (o *owners) phase(scheme string, list []string, fresh bool) ([]owner.PhaseAnswer, error) {
 	s := o.of(scheme)
 	if s == nil {

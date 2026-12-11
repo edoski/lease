@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -117,5 +118,19 @@ func TestOwnersRestartDeadSource(t *testing.T) {
 	got, err := o.phase("t", []string{"t:b"}, true)
 	if err != nil || len(got) != 1 || got[0].Owner != "t:b" {
 		t.Fatalf("after the source died: %+v %v, want t:b answered", got, err)
+	}
+}
+
+// Doctor's read of absent owners asks the last batch's owners too, so the
+// source keeps watching them for a change: a slot holder's thread settled
+// after a doctor is still hinted (I23).
+func TestADoctorReadKeepsTheBatchsOwnersWatched(t *testing.T) {
+	o := testOwners(t, "serve")
+	if _, err := o.batchPhase("t", []string{"t:a", "t:slot"}, true); err != nil {
+		t.Fatal(err)
+	}
+	got := o.withLast("t", []string{"t:absent"})
+	if !slices.Equal(got, []string{"t:absent", "t:a", "t:slot"}) {
+		t.Fatalf("doctor asks %v, want its owner and the batch's", got)
 	}
 }
