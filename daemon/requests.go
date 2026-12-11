@@ -16,8 +16,10 @@ import (
 	"github.com/edoski/lease/wire"
 )
 
-// DefaultMax is a get's --max (§4.1).
-const DefaultMax = 100 * time.Second
+// DefaultMax is a wait's --max when it names none (§4.1): 30 minutes, past
+// which a wait is long enough that the agent should hear why. A run quiet
+// keeps back waits on to the end of that hold or drain (core.QuietEnds).
+const DefaultMax = 30 * time.Minute
 
 // handle serves one request on the loop.
 func (d *Daemon) handle(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds []int) {
@@ -65,13 +67,24 @@ func (d *Daemon) newReq(c *wire.Conn, r *wire.Request) (core.ReqID, *pending) {
 }
 
 // arm bounds a request by its --max: past it the core answers "waiting".
+// A request with no --max of its own that quiet still keeps back waits on
+// until quiet's bound for it, and is answered then if it still waits.
 func (d *Daemon) arm(id core.ReqID, p *pending, max float64) {
-	p.timer = time.AfterFunc(maxOf(max), func() {
+	d.armFor(id, p, maxOf(max), max <= 0)
+}
+
+func (d *Daemon) armFor(id core.ReqID, p *pending, wait time.Duration, byDefault bool) {
+	p.timer = time.AfterFunc(wait, func() {
 		d.post(func() {
-			if d.pend[id] == p {
-				p.maxed = true
-				d.deliver(core.Expired{Req: id, Now: d.now()})
+			if d.pend[id] != p {
+				return
 			}
+			if end := core.QuietEnds(d.exe.State(), id); byDefault && end > d.now() {
+				d.armFor(id, p, time.Duration(end-d.now())*time.Microsecond+time.Second, false) // past the bound its own timer acts at
+				return
+			}
+			p.maxed = true
+			d.deliver(core.Expired{Req: id, Now: d.now()})
 		})
 	})
 }

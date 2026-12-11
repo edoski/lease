@@ -376,6 +376,41 @@ func (r *red) drain() bool {
 	return on
 }
 
+// QuietEnds is the latest instant quiet may still keep back the call req
+// waits for: the lapse of the hold that runs, and during a drain the
+// drain's end and the hold after it; for the queue's head, its drain's
+// end, where it is refused. 0 for no call's wait, or an exec's, which
+// waits for its lease, never on quiet. The daemon lets a wait with no
+// --max of its own run on to it (§4.1), so a plain run a hold keeps back
+// waits the hold out rather than exiting before it ends.
+func QuietEnds(s *State, req ReqID) Instant {
+	var c *Call
+	for id, q := range s.CallWaits {
+		if q == req {
+			c = s.Calls[id]
+		}
+	}
+	if c == nil || c.Exec != "" {
+		return 0
+	}
+	if w, quiet := c.Admission.(QuietWaiting); quiet {
+		if len(s.Queue) > 0 && s.Queue[0] == c.ID && w.Head != 0 {
+			return w.Head.Add(QuietDrainAfter + QuietDrainMax)
+		}
+		return 0
+	}
+	var end Instant
+	for _, h := range s.Calls {
+		if q, held := h.Admission.(QuietHeld); held {
+			end = max(end, q.Since.Add(QuietHoldMax))
+		}
+	}
+	if head, on := Drain(s, s.now); on {
+		end = max(end, head.Admission.(QuietWaiting).Head.Add(QuietDrainAfter+QuietDrainMax+QuietHoldMax))
+	}
+	return end
+}
+
 // Drain is the queue's head and whether the machine drains for it at now:
 // the head has waited QuietDrainAfter there, and its drain has not run
 // QuietDrainMax (I20). It ends with the head's hold, or at that bound,

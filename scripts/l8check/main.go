@@ -5,7 +5,7 @@
 // everything it made. It touches no process, cluster, container or port it
 // did not start.
 //
-//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,reserve,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
+//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,reserve,maxwait,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
 //
 // Legs:
 //   - idle: with nothing leased, an activation exits and leaves zero processes.
@@ -24,6 +24,9 @@
 //   - reserve: a quiet run whose work.json records one core keeps two of
 //     the machine's cores, and a plain run starts beside it at once; with
 //     --alone it keeps the whole machine, and the plain run waits it out.
+//   - maxwait: a plain run with no --max behind a quiet hold longer than
+//     the old 100 s default waits the hold out and runs, and says at 10 s
+//     what it waits on.
 //   - journal: a journal whose tail is zeros, as ext4 leaves it after a
 //     hard reboot, starts and keeps the cut beside it; one holding a record
 //     a newer release wrote cannot start, and lease run hears why at once.
@@ -60,7 +63,7 @@ import (
 )
 
 var (
-	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,reserve,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
+	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,reserve,maxwait,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
 	rootFlag  = flag.String("root", "", "the test root; default ~/.lx/l8c (short, for socket paths)")
 	labelFlag = flag.String("label", "", "the activation's label; default dev.lease.test.l8c (Mac), leasel8c (Linux)")
 	eveDir    = flag.String("eve", "", "a scratch checkout of eve with apps/server installed")
@@ -142,6 +145,7 @@ var legs = map[string]func(*h) error{
 	"faults":   legFaults,
 	"quiet":    legQuiet,
 	"reserve":  legReserve,
+	"maxwait":  legMaxWait,
 	"journal":  legJournal,
 	"bench":    legBench,
 	"eve":      legEve,
@@ -1144,6 +1148,58 @@ func legReserve(t *h) error {
 		case alone && waited < qEnd-3*time.Second:
 			return fmt.Errorf("a plain run started %v after its open beside a quiet --alone run that ended %v after it: want it to wait it out", waited.Round(time.Second), qEnd.Round(time.Second))
 		}
+	}
+	return nil
+}
+
+// ---------- maxwait ----------
+
+// legMaxWait: a run with no --max waits out the quiet hold that keeps it
+// back, however long, and tells its caller at 10 s what it waits on.
+func legMaxWait(t *h) error {
+	const hold = 130 // seconds: past the 100 s default of d1ad54c
+	q := exec.Command(t.bin, "run", "--quiet", "--alone", "--max", "600", "--", "sleep", strconv.Itoa(hold))
+	q.Env, q.Dir = t.env, t.co
+	var qout bytes.Buffer
+	q.Stdout, q.Stderr = &qout, &qout
+	t0 := time.Now()
+	if err := q.Start(); err != nil {
+		return err
+	}
+	for {
+		ls, _ := t.lease("ls", "--all")
+		if strings.Contains(ls, "held") && strings.Contains(ls, "quiet:") {
+			break
+		}
+		if time.Since(t0) > 10*time.Second {
+			q.Process.Kill()
+			q.Wait()
+			return fmt.Errorf("the quiet run is not held 10s after its open: %s", qout.String())
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	rOpen := time.Now()
+	out, err := t.lease("run", "--", "/bin/sh", "-c", "true")
+	waited := time.Since(rOpen)
+	qerr := q.Wait()
+	qEnd := time.Since(rOpen)
+	if qerr != nil {
+		return fmt.Errorf("the quiet run: %v: %s", qerr, qout.String())
+	}
+	note := ""
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "lease: waiting 10s: ") && note == "" {
+			note = l
+		}
+	}
+	fmt.Printf("  a plain run with no --max beside a %ds quiet --alone hold: exit %d after %v; the hold ended %v after its open\n  %s\n", hold, exitOf(err), waited.Round(time.Second), qEnd.Round(time.Second), note)
+	switch {
+	case err != nil:
+		return fmt.Errorf("the plain run with no --max: exit %d after %v, want it to wait out the hold and run: %s", exitOf(err), waited.Round(time.Second), out)
+	case waited < qEnd-3*time.Second:
+		return fmt.Errorf("the plain run started %v after its open, before the hold ended at %v", waited.Round(time.Second), qEnd.Round(time.Second))
+	case !strings.Contains(note, "quiet"):
+		return fmt.Errorf("the plain run said nothing at 10 s about the hold it waited on: %s", out)
 	}
 	return nil
 }
