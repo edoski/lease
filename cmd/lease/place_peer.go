@@ -434,7 +434,7 @@ func checkoutAt(base, work string, sp spec) error {
 	}
 	want, symrefs := maps.Clone(ours), maps.Clone(sp.Symrefs)
 	var drop, set strings.Builder
-	for l := range strings.Lines(have) { // only what changed is written: rewriting 1,600 refs cost eve's checkout 0.3 s a run
+	for l := range strings.Lines(have) { // only what changed is written: rewriting 1,600 refs cost a checkout 0.3 s a run
 		f := strings.Fields(l)
 		switch {
 		case len(f) == 3 && symrefs[f[1]] == f[2]:
