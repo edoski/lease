@@ -125,6 +125,7 @@ type Stats struct {
 	Undrained      int // heads refused at the drain's end
 	LowSteps       int // steps taken with memory below its floor
 	MemoryWaits    int // of them, steps where a call from outside any running tree waited on memory
+	PeakWaits      int // calls that waited for their recorded peak to fit (I21)
 	NoOwnerQuiet   int // quiet runs with no owner, from outside every tree, refused (I22)
 	SlotRuns       int // runs let in holding a named slot (I23)
 	SlotSettled    int // slot runs ended by their owner's Ended read (I23)
@@ -148,6 +149,7 @@ func (a *Stats) Add(b Stats) {
 	a.Undrained += b.Undrained
 	a.LowSteps += b.LowSteps
 	a.MemoryWaits += b.MemoryWaits
+	a.PeakWaits += b.PeakWaits
 	a.NoOwnerQuiet += b.NoOwnerQuiet
 	a.SlotRuns += b.SlotRuns
 	a.SlotSettled += b.SlotSettled

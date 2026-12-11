@@ -5,7 +5,7 @@
 // everything it made. It touches no process, cluster, container or port it
 // did not start.
 //
-//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,reserve,maxwait,owner,place,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
+//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,reserve,maxwait,owner,place,memfit,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
 //
 // Legs:
 //   - idle: with nothing leased, an activation exits and leaves zero processes.
@@ -34,6 +34,9 @@
 //     work.json records as heavy runs, in a checkout whose lease.toml
 //     declares nothing; a light one it matches runs here undecided. Its
 //     peer is unreachable, so nothing leaves this machine.
+//   - memfit: two runs whose memory.json records 4 GiB each, under a floor
+//     6 GiB below what is available: the second waits until the first
+//     ends, and says it waits on the memory the first is expected to take.
 //   - journal: a journal whose tail is zeros, as ext4 leaves it after a
 //     hard reboot, starts and keeps the cut beside it; one holding a record
 //     a newer release wrote cannot start, and lease run hears why at once.
@@ -70,7 +73,7 @@ import (
 )
 
 var (
-	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,reserve,maxwait,owner,place,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
+	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,reserve,maxwait,owner,place,memfit,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
 	rootFlag  = flag.String("root", "", "the test root; default ~/.lx/l8c (short, for socket paths)")
 	labelFlag = flag.String("label", "", "the activation's label; default dev.lease.test.l8c (Mac), leasel8c (Linux)")
 	eveDir    = flag.String("eve", "", "a scratch checkout of eve with apps/server installed")
@@ -161,6 +164,7 @@ var legs = map[string]func(*h) error{
 	"shadow":   legShadow,
 	"gtm":      legGtm,
 	"memory":   legMemory,
+	"memfit":   legMemFit,
 }
 
 func (t *h) fail(leg, why string) { t.failed = append(t.failed, leg+": "+why) }
@@ -797,6 +801,79 @@ func legMemory(t *h) error {
 		return err
 	}
 	return t.zero() // the config goes back before the next activation reads it
+}
+
+// legMemFit: a run is let in by the memory its command recorded, not by one
+// floor check. Both runs fit above the floor alone and not together, and
+// the machine stays above the floor throughout, so the floor alone never
+// holds either: before memory.json the second ran beside the first.
+func legMemFit(t *h) error {
+	ls, err := t.lease("ls", "--all")
+	if err != nil {
+		return fmt.Errorf("ls --all: %v: %s", err, ls)
+	}
+	var avail float64
+	for _, l := range strings.Split(ls, "\n") {
+		if strings.HasPrefix(l, "memory: ") {
+			fmt.Sscanf(l, "memory: %f GiB available", &avail)
+		}
+	}
+	if avail < 10 {
+		return fmt.Errorf("the machine has %.1f GiB available: the leg needs 10 GiB\n%s", avail, ls)
+	}
+	if err := t.zero(); err != nil { // the next activation reads the floor and memory.json below
+		return err
+	}
+	cfg := filepath.Join(t.root, "config.toml")
+	was, _ := os.ReadFile(cfg)
+	defer os.WriteFile(cfg, was, 0o600)
+	if err := t.appendConfig(fmt.Sprintf("[memory]\nfloor = \"%dM\"\n", int((avail-6)*1024))); err != nil {
+		return err
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		return err
+	}
+	book := filepath.Join(t.root, "memory.json")
+	defer os.Remove(book)
+	b, _ := json.Marshal(map[string]int64{sleep + " 16": 4 << 30, sleep + " 3": 4 << 30})
+	if err := os.WriteFile(book, b, 0o600); err != nil {
+		return err
+	}
+	first := exec.Command(t.bin, "run", "--max", "600", "--", "sleep", "16")
+	first.Env, first.Dir = t.env, t.co
+	var fout bytes.Buffer
+	first.Stdout, first.Stderr = &fout, &fout
+	t0 := time.Now()
+	if err := first.Start(); err != nil {
+		return err
+	}
+	time.Sleep(2 * time.Second)
+	out, err := t.lease("run", "--max", "600", "--", "sleep", "3")
+	second := time.Since(t0)
+	if err != nil {
+		first.Wait()
+		return fmt.Errorf("the second run: %v: %s", err, out)
+	}
+	if err := first.Wait(); err != nil {
+		return fmt.Errorf("the first run: %v: %s", err, fout.String())
+	}
+	fmt.Printf("  floor %.1f GiB under %.1f GiB available; the first run (16 s, 4 GiB recorded) and a second (3 s, 4 GiB) opened 2 s after it: the second ended %v after the first opened\n", avail-6, avail, second.Round(100*time.Millisecond))
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "lease: waiting") {
+			fmt.Println("  " + l)
+		}
+	}
+	switch {
+	case second < 18*time.Second:
+		return fmt.Errorf("the second run ended %v after the first opened: it ran beside the first, though both peaks do not fit above the floor", second.Round(time.Second))
+	case !strings.Contains(out, "expected to take 4.0 GiB more, and this run 4.0 GiB"):
+		return fmt.Errorf("the second run waited and did not say on what:\n%s", out)
+	}
+	if err := t.clean(); err != nil {
+		return err
+	}
+	return t.zero() // the config and memory.json go back before the next activation reads them
 }
 
 func firstLine(s string) string { l, _, _ := strings.Cut(strings.TrimSpace(s), "\n"); return l }

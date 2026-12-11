@@ -34,7 +34,7 @@ The ListenerOf p50 is half of P1's 0.74–0.81 ms because the check stops at the
 - The reconcile scan's platform part is `platform.Leftovers(p, dirs.Folders())`.
 - `Peer` reads a client by `SO_PEERPIDFD`, which needs Linux 6.5 (OVH runs 7.0); on an older kernel it fails with that reason.
 - `Kill(key, "", …)` stops the lease's slice, so only the delete may call it. A shed kills step by step and leaves the empty slice active, which costs nothing. The parent `lease.slice` stays active for good.
-- `CPU` reads `/proc/stat`'s `cpu` line (idle is `idle` and `iowait`) and counts its `cpuN` lines; `CallCPU` scans once, then reads each member of the calls' `/proc/<pid>/stat` `utime`, `stime`, `cutime` and `cstime`, checked against its start time. Inferred until CI: compiled and its parsing unit-tested, not run on Linux.
+- `CPU` reads `/proc/stat`'s `cpu` line (idle is `idle` and `iowait`) and counts its `cpuN` lines; `CallUse` scans once, then reads each member of the calls' `/proc/<pid>/stat` `utime`, `stime`, `cutime`, `cstime` and `rss` (times the page size), checked against its start time. Inferred until CI: compiled and its parsing unit-tested, not run on Linux.
 - `Watch` reports one exit and never closes its channel. It reports the real exit code of a process this daemon spawned, even when the Watch comes after the exit; one a signal killed reads 128 + the signal's number, with its name, as on macOS and in a shell. A process adopted after a restart reports code -1, because only a parent can read an exit status. OOM is read from the scope's `memory.events` (`oom_kill`, which counts machine-wide OOM kills too).
 
 ## For the kinds (L5, L6)

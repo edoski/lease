@@ -20,12 +20,16 @@ import (
 // The sampler also reads the machine's memory each tick, for the floor
 // (I21): a call waiting on memory needs a reading to be let in.
 //
-// Every run's CPU use is recorded (§4.4); nothing admits by it. No OS event
-// says what a call used, so while any call is open, and only then, the
-// sampler reads the machine's CPU and each running call's tree once a
-// second. At a call's end the 90th percentile of its per-second use is
-// written to <root>/work.json under the run's work key (core.Call.Work):
-// the command's program, as PATH finds it, and its first argument.
+// Every run's CPU and memory use is recorded (§4.4, I21). No OS event says
+// what a call used, so while any call is open, and only then, the sampler
+// reads the machine's CPU and each running call's tree once a second. At
+// a call's end the 90th percentile of its per-second CPU use is written
+// to <root>/work.json, and the most memory its tree held at once to
+// <root>/memory.json, under the run's work key (core.Call.Work): the
+// command's program, as PATH finds it, and its first argument. A quiet
+// hold's reserve admits by the first (I18), and every new run from
+// outside a running tree by the second (I21). Each reading of the
+// machine's memory carries what each running tree holds then.
 
 // sampleEvery is the sampler's interval; tests shorten it.
 var sampleEvery = time.Second
@@ -44,6 +48,8 @@ type sampler struct {
 	last  view.CPU                      // the machine over the last tick's interval, for ls --all; zero if it read none
 	trees map[core.CallID]time.Duration // the last reading of each tree
 	uses  map[core.CallID][]core.Milli  // each interval's use, by call
+	peaks map[core.CallID]core.Bytes    // the most memory each tracked run's tree held at once
+	held  map[core.CallID]core.Bytes    // what each running tree held at the last reading: core.Reading.Used
 	works map[core.CallID]string        // each tracked run's work key, kept past its call's end for learn
 	// own is the CPU time of each process of the held quiet call's tree
 	// and leases at the last reading, by handle; ownOf is that call.
@@ -63,9 +69,10 @@ func (d *Daemon) sampling() {
 		if st.Calls[id] != nil {
 			continue
 		}
-		d.learn(s.works[id], s.uses[id])
+		d.learn(s.works[id], s.uses[id], s.peaks[id])
 		delete(s.uses, id)
 		delete(s.works, id)
+		delete(s.peaks, id)
 	}
 	for id := range s.beside {
 		if st.Calls[id] == nil {
@@ -137,9 +144,9 @@ func (d *Daemon) tick(gen uint64) {
 		now := d.clock()
 		mem, merr := d.p.Memory()
 		cpu, err := d.p.CPU()
-		var used map[core.CallID]time.Duration
+		var used map[core.CallID]platform.Use
 		if err == nil && len(all) > 0 {
-			used, err = d.p.CallCPU(all)
+			used, err = d.p.CallUse(all)
 		}
 		var own map[core.ProcHandle]time.Duration
 		if err == nil && held != "" {
@@ -148,6 +155,14 @@ func (d *Daemon) tick(gen uint64) {
 		d.post(func() {
 			if !s.on || gen != s.gen {
 				return
+			}
+			if err == nil {
+				s.held = treeMem(trees, used)
+				for id, b := range s.held {
+					if _, tracked := s.uses[id]; tracked {
+						s.peaks[id] = max(s.peaks[id], b)
+					}
+				}
 			}
 			d.memory(mem, merr) // a call waiting on memory is let in by the reading that ends the hold (I21)
 			s.last = view.CPU{} // a tick that reads no interval leaves no reading
@@ -160,6 +175,17 @@ func (d *Daemon) tick(gen uint64) {
 			s.timer = time.AfterFunc(sampleEvery, func() { d.post(func() { d.tick(gen) }) })
 		})
 	}()
+}
+
+// treeMem is what each running tree's calls hold, by the call at its root.
+func treeMem(trees map[core.CallID][]core.CallID, used map[core.CallID]platform.Use) map[core.CallID]core.Bytes {
+	out := make(map[core.CallID]core.Bytes, len(trees))
+	for id, members := range trees {
+		for _, c := range members {
+			out[id] += used[c].Mem
+		}
+	}
+	return out
 }
 
 // readMemory reads the machine's memory and gives the reading to the core.
@@ -175,11 +201,11 @@ func (d *Daemon) readMemory() {
 func (d *Daemon) memory(m platform.Mem, err error) {
 	if err != nil {
 		d.logf("memory: %v", err)
-		d.deliver(core.Memory{Now: d.now(), Reading: core.Reading{Cores: d.p.Load().Cores}})
+		d.deliver(core.Memory{Now: d.now(), Reading: core.Reading{Cores: d.p.Load().Cores, Used: d.samp.held}})
 		return
 	}
 	floor, _ := d.cfg.Floor(m.Total) // checked when the config loaded
-	d.deliver(core.Memory{Now: d.now(), Reading: core.Reading{Avail: m.Avail, Floor: floor, Cores: d.p.Load().Cores}})
+	d.deliver(core.Memory{Now: d.now(), Reading: core.Reading{Avail: m.Avail, Floor: floor, Cores: d.p.Load().Cores, Used: d.samp.held}})
 }
 
 // sampled turns two readings into the interval's use, by tree, and the
@@ -187,7 +213,7 @@ func (d *Daemon) memory(m platform.Mem, err error) {
 // an interval whose counters read backwards (a wrap) is dropped. This is
 // where a reading would enter the core if admission ever read the machine;
 // today it is only recorded.
-func (d *Daemon) sampled(now time.Time, cpu platform.CPUTimes, trees map[core.CallID][]core.CallID, used map[core.CallID]time.Duration, held core.CallID, own map[core.ProcHandle]time.Duration) {
+func (d *Daemon) sampled(now time.Time, cpu platform.CPUTimes, trees map[core.CallID][]core.CallID, used map[core.CallID]platform.Use, held core.CallID, own map[core.ProcHandle]time.Duration) {
 	s := &d.samp
 	prev, prevAt, prevTrees := s.cpu, s.at, s.trees
 	prevOwn, prevOwnOf := s.own, s.ownOf
@@ -195,7 +221,7 @@ func (d *Daemon) sampled(now time.Time, cpu platform.CPUTimes, trees map[core.Ca
 	s.own, s.ownOf = own, held
 	for id, members := range trees {
 		for _, c := range members {
-			s.trees[id] += used[c]
+			s.trees[id] += used[c].CPU
 		}
 	}
 	dt := now.Sub(prevAt)
@@ -275,16 +301,17 @@ func cores(m core.Milli) string { return fmt.Sprintf("%.1f", float64(m)/1000) }
 // each run's end rewrites, near 256 KB at the longest key.
 const maxWorks = 500
 
-// workBook is what each run used, by work key: <root>/work.json, one JSON
-// object whose members run from the least recently run key to the most.
-type workBook struct {
+// workBook is what each run used, by work key: <root>/work.json, its CPU,
+// or <root>/memory.json, its memory, each one JSON object whose members run
+// from the least recently run key to the most.
+type workBook[V core.Milli | core.Bytes] struct {
 	keys []string // least recently run first
-	use  map[string]core.Milli
+	use  map[string]V
 }
 
 // learnt records a run's use under its key, now the most recently run,
 // and drops the least recently run keys past maxWorks.
-func (b *workBook) learnt(work string, m core.Milli) {
+func (b *workBook[V]) learnt(work string, m V) {
 	if _, known := b.use[work]; known {
 		b.keys = slices.DeleteFunc(b.keys, func(k string) bool { return k == work })
 	}
@@ -298,7 +325,7 @@ func (b *workBook) learnt(work string, m core.Milli) {
 
 // encode writes the book as one JSON object in its keys' order, which a
 // map would lose.
-func (b *workBook) encode() ([]byte, error) {
+func (b *workBook[V]) encode() ([]byte, error) {
 	var out bytes.Buffer
 	out.WriteString("{")
 	for i, k := range b.keys {
@@ -315,9 +342,9 @@ func (b *workBook) encode() ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// decodeWorkBook reads work.json's members in their order.
-func decodeWorkBook(data []byte) (*workBook, error) {
-	b := &workBook{use: map[string]core.Milli{}}
+// decodeWorkBook reads a book's members in their order.
+func decodeWorkBook[V core.Milli | core.Bytes](data []byte) (*workBook[V], error) {
+	b := &workBook[V]{use: map[string]V{}}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
 		return nil, fmt.Errorf("not a JSON object")
@@ -327,7 +354,7 @@ func decodeWorkBook(data []byte) (*workBook, error) {
 		if err != nil {
 			return nil, err
 		}
-		var m core.Milli
+		var m V
 		if err := dec.Decode(&m); err != nil {
 			return nil, err
 		}
@@ -336,49 +363,61 @@ func decodeWorkBook(data []byte) (*workBook, error) {
 	return b, nil
 }
 
-func (d *Daemon) workPath() string { return filepath.Join(string(d.root), "work.json") }
+// works reads work.json once, and mems memory.json; a file that does not
+// parse is started over.
+func (d *Daemon) works() *workBook[core.Milli] { return readBook(d, &d.work, "work.json") }
+func (d *Daemon) mems() *workBook[core.Bytes]  { return readBook(d, &d.mem, "memory.json") }
 
-// works reads work.json once; a file that does not parse is started over.
-func (d *Daemon) works() *workBook {
-	if d.work != nil {
-		return d.work
+func readBook[V core.Milli | core.Bytes](d *Daemon, book **workBook[V], name string) *workBook[V] {
+	if *book != nil {
+		return *book
 	}
-	d.work = &workBook{use: map[string]core.Milli{}}
-	data, err := os.ReadFile(d.workPath())
+	*book = &workBook[V]{use: map[string]V{}}
+	data, err := os.ReadFile(filepath.Join(string(d.root), name))
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
-			d.logf("work.json: %v", err)
+			d.logf("%s: %v", name, err)
 		}
-		return d.work
+		return *book
 	}
-	b, err := decodeWorkBook(data)
+	b, err := decodeWorkBook[V](data)
 	if err != nil {
-		d.logf("work.json: %v; learning again", err)
-		return d.work
+		d.logf("%s: %v; learning again", name, err)
+		return *book
 	}
-	d.work = b
-	return d.work
+	*book = b
+	return *book
 }
 
-// learn records the 90th percentile of a finished run's per-second use
-// under its work key. A run shorter than one interval teaches nothing.
-func (d *Daemon) learn(work string, uses []core.Milli) {
+// writeBook replaces <root>/<name> with the book, whole.
+func writeBook[V core.Milli | core.Bytes](d *Daemon, book *workBook[V], name string) {
+	path := filepath.Join(string(d.root), name)
+	b, err := book.encode()
+	if err == nil {
+		tmp := path + ".tmp"
+		if err = os.WriteFile(tmp, b, 0o600); err == nil {
+			err = os.Rename(tmp, path)
+		}
+	}
+	if err != nil {
+		d.logf("%s: %v", name, err)
+	}
+}
+
+// learn records the 90th percentile of a finished run's per-second use,
+// and the most memory its tree held at once, under its work key. A run
+// shorter than one interval teaches nothing.
+func (d *Daemon) learn(work string, uses []core.Milli, peak core.Bytes) {
 	if work == "" || len(uses) == 0 {
 		return
 	}
 	sorted := slices.Sorted(slices.Values(uses))
 	p90 := sorted[(len(sorted)*9+9)/10-1]
-	book := d.works()
-	book.learnt(work, p90)
-	b, err := book.encode()
-	if err == nil {
-		tmp := d.workPath() + ".tmp"
-		if err = os.WriteFile(tmp, b, 0o600); err == nil {
-			err = os.Rename(tmp, d.workPath())
-		}
+	d.works().learnt(work, p90)
+	writeBook(d, d.works(), "work.json")
+	if peak > 0 {
+		d.mems().learnt(work, peak)
+		writeBook(d, d.mems(), "memory.json")
 	}
-	if err != nil {
-		d.logf("work.json: %v", err)
-	}
-	d.logf("learned: %s uses %d milli-cores (p90 of %d seconds)", work, p90, len(uses))
+	d.logf("learned: %s uses %d milli-cores (p90 of %d seconds), %s at most", work, p90, len(uses), core.GiB(peak))
 }

@@ -43,9 +43,17 @@ func (s *Sim) memWalk(left int) {
 	}
 }
 
-// reading is the daemon's reading of the machine's memory now.
+// reading is the daemon's reading of the machine's memory now, with what
+// each running call with a recorded peak holds: up to a little past it, as
+// a run's use moves around its peak.
 func (s *Sim) reading() core.Memory {
-	return core.Memory{Now: s.now, Reading: core.Reading{Avail: s.w.mem, Floor: memFloor, Cores: memCores}}
+	used := map[core.CallID]core.Bytes{}
+	for _, id := range slices.Sorted(maps.Keys(s.st.Calls)) {
+		if c := s.st.Calls[id]; c.Mem > 0 && core.Running(s.st, c) {
+			used[id] = core.Bytes(s.rng.Int64N(int64(c.Mem + c.Mem/4)))
+		}
+	}
+	return core.Memory{Now: s.now, Reading: core.Reading{Avail: s.w.mem, Floor: memFloor, Cores: memCores, Used: used}}
 }
 
 // Run executes one seeded schedule: random agents and faults, then every

@@ -116,6 +116,7 @@ func TestV1FixtureConverts(t *testing.T) {
 			jc.Call.Work = ""                          // added after v1, with omitempty: quiet's lines name a run by it
 			jc.Call.Slot, jc.Call.StopCLI = nil, false // added after v1, with omitempty: named slots
 			jc.Call.CPU = 0                            // added after v1, with omitempty: a quiet hold's reserve
+			jc.Call.Mem = 0                            // added after v1, with omitempty: admission by recorded memory
 			want[i] = jc
 		}
 	}

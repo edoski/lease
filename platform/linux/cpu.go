@@ -54,32 +54,34 @@ func parseStat(b []byte) (platform.CPUTimes, error) {
 	return t, nil
 }
 
-// CallCPU reads one scan's members of the calls, then each one's
-// /proc/<pid>/stat: utime, stime, and its reaped children's cutime and
-// cstime.
-func (p *Linux) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error) {
+// CallUse reads one scan's members of the calls, then each one's
+// /proc/<pid>/stat: utime, stime, its reaped children's cutime and
+// cstime, and its resident set.
+func (p *Linux) CallUse(calls []core.CallID) (map[core.CallID]platform.Use, error) {
 	_, found, err := p.scan()
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[core.CallID]time.Duration, len(calls))
+	out := make(map[core.CallID]platform.Use, len(calls))
 	for _, c := range calls {
-		out[c] = 0
+		out[c] = platform.Use{}
 	}
 	for _, m := range found {
 		ct, ok := m.Tag.(platform.CallTag)
 		if !ok || !slices.Contains(calls, ct.Call) {
 			continue
 		}
-		if t, ok := cpuOf(m.H); ok {
-			out[ct.Call] += t
+		if u, ok := useOf(m.H); ok {
+			o := out[ct.Call]
+			o.CPU, o.Mem = o.CPU+u.CPU, o.Mem+u.Mem
+			out[ct.Call] = o
 		}
 	}
 	return out, nil
 }
 
 // ProcCPU reads one scan's members of the calls and the leases, then each
-// one's CPU time, as CallCPU does.
+// one's CPU time, as CallUse does.
 func (p *Linux) ProcCPU(calls []core.CallID, keys []core.Key) (map[core.ProcHandle]time.Duration, error) {
 	_, found, err := p.scan()
 	if err != nil {
@@ -99,38 +101,50 @@ func (p *Linux) ProcCPU(calls []core.CallID, keys []core.Key) (map[core.ProcHand
 
 // cpuOf is h's CPU time with its reaped children's; false if h is gone.
 func cpuOf(h core.ProcHandle) (time.Duration, bool) {
+	u, ok := useOf(h)
+	return u.CPU, ok
+}
+
+// useOf is h's CPU time with its reaped children's, and its resident set;
+// false if h is gone.
+func useOf(h core.ProcHandle) (platform.Use, bool) {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(h.Pid) + "/stat")
 	if err != nil {
-		return 0, false
+		return platform.Use{}, false
 	}
-	ticks, startUs, ok := parseCPU(b)
+	ticks, startUs, rss, ok := parseCPU(b)
 	if !ok || startUs != h.StartUs {
-		return 0, false // the pid is another process now
+		return platform.Use{}, false // the pid is another process now
 	}
-	return time.Duration(ticks*ticksUs) * time.Microsecond, true
+	return platform.Use{CPU: time.Duration(ticks*ticksUs) * time.Microsecond, Mem: core.Bytes(rss) * core.Bytes(os.Getpagesize())}, true
 }
 
 // parseCPU reads a stat line's utime, stime, cutime and cstime (fields 14
-// to 17) and its start time (field 22).
-func parseCPU(b []byte) (ticks, startUs int64, ok bool) {
+// to 17), its start time (field 22) and its resident set in pages (field
+// 24).
+func parseCPU(b []byte) (ticks, startUs, rss int64, ok bool) {
 	i := bytes.LastIndexByte(b, ')')
 	if i < 0 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	f := strings.Fields(string(b[i+1:]))
-	if len(f) < 20 {
-		return 0, 0, false
+	if len(f) < 22 {
+		return 0, 0, 0, false
 	}
 	for _, v := range f[11:15] {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
-			return 0, 0, false
+			return 0, 0, 0, false
 		}
 		ticks += n
 	}
 	start, err := strconv.ParseInt(f[19], 10, 64)
 	if err != nil {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	return ticks, start * ticksUs, true
+	rss, err = strconv.ParseInt(f[21], 10, 64)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	return ticks, start * ticksUs, rss, true
 }

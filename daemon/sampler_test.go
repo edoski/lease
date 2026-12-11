@@ -233,12 +233,12 @@ func TestWorkJSONKeepsTheMostRecentlyRunKeys(t *testing.T) {
 	r := newRig(t)
 	r.onLoop(func() {
 		for i := range maxWorks + 2 {
-			r.d.learn(fmt.Sprintf("/bin/w %d", i), []core.Milli{core.Milli(i + 1)})
+			r.d.learn(fmt.Sprintf("/bin/w %d", i), []core.Milli{core.Milli(i + 1)}, 0)
 			if i == 0 {
-				r.d.learn("/bin/kept", []core.Milli{5})
+				r.d.learn("/bin/kept", []core.Milli{5}, 0)
 			}
 		}
-		r.d.learn("/bin/kept", []core.Milli{7})
+		r.d.learn("/bin/kept", []core.Milli{7}, 0)
 	})
 	b, err := os.ReadFile(filepath.Join(string(r.root), "work.json"))
 	var book map[string]core.Milli
@@ -259,7 +259,7 @@ func TestWorkJSONKeepsTheMostRecentlyRunKeys(t *testing.T) {
 		}
 	}
 	r.d.work = nil // read back as a new daemon would: the order survives
-	r.onLoop(func() { r.d.learn("/bin/new", []core.Milli{1}) })
+	r.onLoop(func() { r.d.learn("/bin/new", []core.Milli{1}, 0) })
 	b, _ = os.ReadFile(filepath.Join(string(r.root), "work.json"))
 	book = nil
 	json.Unmarshal(b, &book)

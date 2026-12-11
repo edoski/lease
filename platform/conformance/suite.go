@@ -70,7 +70,7 @@ func Run(t *testing.T, h Harness) {
 		{"Clone", s.clone},
 		{"LayoutAndLoad", s.layoutAndLoad},
 		{"CPU", s.cpu},
-		{"CallCPU", s.callCPU},
+		{"CallUse", s.callUse},
 		{"MovedTmp", s.movedTmp},
 	} {
 		t.Run(c.name, c.f)
@@ -749,9 +749,10 @@ func (s *suite) cpu(t *testing.T) {
 	}
 }
 
-// callCPU: a call's CPU time is what its marked processes used, with what
-// the children they reaped used, and nothing of another call's.
-func (s *suite) callCPU(t *testing.T) {
+// callUse: a call's CPU time is what its marked processes used, with what
+// the children they reaped used, and nothing of another call's; its memory
+// is what its live processes hold.
+func (s *suite) callUse(t *testing.T) {
 	p, root, _ := s.setup(t)
 	dir := t.TempDir()
 	call, other := core.CallID("4242@99"), core.CallID("4343@99")
@@ -761,15 +762,18 @@ func (s *suite) callCPU(t *testing.T) {
 	s.outside(t, s.h.Helper, []string{"TMPDIR=" + string(core.CallTmpDir(root, other))}, "sleep")
 	waitFile(t, filepath.Join(dir, "a"))
 	waitFile(t, filepath.Join(dir, "b"))
-	got, err := p.CallCPU([]core.CallID{call, other})
+	got, err := p.CallUse([]core.CallID{call, other})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got[call] < 550*time.Millisecond || got[call] > 5*time.Second {
-		t.Errorf("CallCPU gives the call %v, want its 300 ms burn and its reaped child's 300 ms", got[call])
+	if got[call].CPU < 550*time.Millisecond || got[call].CPU > 5*time.Second {
+		t.Errorf("CallUse gives the call %v, want its 300 ms burn and its reaped child's 300 ms", got[call].CPU)
 	}
-	if d, ok := got[other]; !ok || d > 200*time.Millisecond {
-		t.Errorf("CallCPU gives the other call %v %v, want an idle process's", d, ok)
+	if u, ok := got[other]; !ok || u.CPU > 200*time.Millisecond {
+		t.Errorf("CallUse gives the other call %v %v, want an idle process's", u.CPU, ok)
+	}
+	if u := got[other]; u.Mem < 64<<10 || u.Mem > 1<<30 {
+		t.Errorf("CallUse gives the other call's live process %d bytes, want a sleeping helper's memory", u.Mem)
 	}
 	procs, err := p.ProcCPU([]core.CallID{call}, nil)
 	if err != nil {
@@ -789,7 +793,7 @@ func (s *suite) callCPU(t *testing.T) {
 
 // movedTmp: what a call's command starts is the call's though it moves
 // its TMPDIR out of the call's folder and leads its own session, as a
-// renderer does for its browser and encoder: it is a member, CallCPU
+// renderer does for its browser and encoder: it is a member, CallUse
 // counts its burn, and KillCall stops it.
 func (s *suite) movedTmp(t *testing.T) {
 	p, root, _ := s.setup(t)
@@ -804,12 +808,12 @@ func (s *suite) movedTmp(t *testing.T) {
 	if m, _, ok := p.MemberOf(child); !ok || m != (core.Mark(core.CallMark{ID: call})) {
 		t.Errorf("MemberOf(%d) = %v %v, want the call", child, m, ok)
 	}
-	got, err := p.CallCPU([]core.CallID{call})
+	got, err := p.CallUse([]core.CallID{call})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got[call] < 250*time.Millisecond {
-		t.Errorf("CallCPU gives the call %v, want its child's 300 ms burn", got[call])
+	if got[call].CPU < 250*time.Millisecond {
+		t.Errorf("CallUse gives the call %v, want its child's 300 ms burn", got[call].CPU)
 	}
 	if _, err := p.KillCall(call, platform.Groups{}, "TERM", time.Second); err != nil {
 		t.Fatal(err)

@@ -16,10 +16,11 @@ func TestParseStat(t *testing.T) {
 }
 
 func TestParseCPU(t *testing.T) {
-	// fields 14 to 17 are 11, 12, 13, 14 ticks; field 22, the start, 777
+	// fields 14 to 17 are 11, 12, 13, 14 ticks; field 22, the start, 777;
+	// field 24, the resident set, 10 pages
 	b := []byte("42 (a (b) c) S 1 42 42 0 -1 4194560 1 2 3 4 11 12 13 14 20 0 1 0 777 1000 10")
-	ticks, startUs, ok := parseCPU(b)
-	if !ok || ticks != 11+12+13+14 || startUs != 777*ticksUs {
-		t.Fatalf("parseCPU = %d %d %v", ticks, startUs, ok)
+	ticks, startUs, rss, ok := parseCPU(b)
+	if !ok || ticks != 11+12+13+14 || startUs != 777*ticksUs || rss != 10 {
+		t.Fatalf("parseCPU = %d %d %d %v", ticks, startUs, rss, ok)
 	}
 }

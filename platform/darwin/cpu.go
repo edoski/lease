@@ -37,6 +37,7 @@ const (
 	rusageInfoV1         = 1
 	sizeofRusageInfoV1   = 144
 	offRiUserTime        = 16 // ri_user_time, then ri_system_time
+	offRiPhysFootprint   = 72 // ri_phys_footprint: what Activity Monitor calls a process's memory
 	offRiChildUserTime   = 96 // ri_child_user_time, then ri_child_system_time
 )
 
@@ -70,31 +71,34 @@ func (d *Darwin) CPU() (platform.CPUTimes, error) {
 	return platform.CPUTimes{Cores: d.Load().Cores, Busy: uint64(ticks[0]) + uint64(ticks[1]) + uint64(ticks[3]), Idle: uint64(ticks[2])}, nil
 }
 
-// CallCPU reads one scan's members of the calls, then each one's
-// proc_pid_rusage: its own CPU time and what its reaped children used.
-func (d *Darwin) CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error) {
+// CallUse reads one scan's members of the calls, then each one's
+// proc_pid_rusage: its own CPU time, what its reaped children used, and
+// its physical footprint.
+func (d *Darwin) CallUse(calls []core.CallID) (map[core.CallID]platform.Use, error) {
 	_, found, err := d.scan()
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[core.CallID]time.Duration, len(calls))
+	out := make(map[core.CallID]platform.Use, len(calls))
 	for _, c := range calls {
-		out[c] = 0
+		out[c] = platform.Use{}
 	}
 	for _, m := range found {
 		ct, ok := m.Tag.(platform.CallTag)
 		if !ok || !slices.Contains(calls, ct.Call) {
 			continue
 		}
-		if t, ok := cpuOf(m.H); ok {
-			out[ct.Call] += t
+		if u, ok := useOf(m.H); ok {
+			o := out[ct.Call]
+			o.CPU, o.Mem = o.CPU+u.CPU, o.Mem+u.Mem
+			out[ct.Call] = o
 		}
 	}
 	return out, nil
 }
 
 // ProcCPU reads one scan's members of the calls and the leases, then each
-// one's CPU time, as CallCPU does.
+// one's CPU time, as CallUse does.
 func (d *Darwin) ProcCPU(calls []core.CallID, keys []core.Key) (map[core.ProcHandle]time.Duration, error) {
 	_, found, err := d.scan()
 	if err != nil {
@@ -114,18 +118,25 @@ func (d *Darwin) ProcCPU(calls []core.CallID, keys []core.Key) (map[core.ProcHan
 
 // cpuOf is h's CPU time with its reaped children's; false if h is gone.
 func cpuOf(h core.ProcHandle) (time.Duration, bool) {
+	u, ok := useOf(h)
+	return u.CPU, ok
+}
+
+// useOf is h's CPU time with its reaped children's, and its physical
+// footprint; false if h is gone.
+func useOf(h core.ProcHandle) (platform.Use, bool) {
 	var buf [sizeofRusageInfoV1]byte
 	r, _, _ := syscall_syscall6(libc_proc_pid_rusage_trampoline_addr, uintptr(h.Pid), rusageInfoV1, uintptr(unsafe.Pointer(&buf[0])), 0, 0, 0)
 	if int32(r) != 0 {
-		return 0, false
+		return platform.Use{}, false
 	}
 	if now, ok := handleOf(h.Pid); !ok || !h.Same(now) {
-		return 0, false // the pid is another process now
+		return platform.Use{}, false // the pid is another process now
 	}
 	var abs uint64
 	for _, off := range []int{offRiUserTime, offRiUserTime + 8, offRiChildUserTime, offRiChildUserTime + 8} {
 		abs += binary.LittleEndian.Uint64(buf[off:])
 	}
 	numer, denom := timebase()
-	return time.Duration(abs * numer / denom), true
+	return platform.Use{CPU: time.Duration(abs * numer / denom), Mem: core.Bytes(binary.LittleEndian.Uint64(buf[offRiPhysFootprint:]))}, true
 }

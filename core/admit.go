@@ -150,6 +150,9 @@ func (r *red) holdHead() {
 		if s.Low { // guard:I21
 			break // the head waits for memory as all new work does; its --max bounds the wait (I12)
 		}
+		if !MemFits(s, c) { // guard:I21
+			break
+		}
 		c.Admission = QuietHeld{Since: s.now, Urgent: w.Urgent, Drained: s.now >= w.Head.Add(QuietDrainAfter), Alone: w.Alone}
 		s.Queue = s.Queue[1:]
 		r.calls = append(r.calls, JournalCall{Call: c.Clone()})
@@ -233,6 +236,9 @@ func (r *red) lightAdmitted(c *Call, held *Call, window, drain bool) bool {
 		return true
 	}
 	if r.s.Low { // guard:I21
+		return false
+	}
+	if !MemFits(r.s, c) { // guard:I21
 		return false
 	}
 	if drain { // guard:I20
@@ -589,6 +595,8 @@ func (r *red) quietWaiting(c *Call, w QuietWaiting) *Refusal {
 	}
 	if s.Low {
 		cause += "; " + MemText(s.Mem)
+	} else if !MemFits(s, c) {
+		cause += "; " + FitText(s, c)
 	}
 	return &Refusal{Class: ClassWaiting, Cause: cause, Next: "rerun with run_in_background and --max 3600"}
 }
@@ -617,6 +625,9 @@ func (r *red) lightWaiting(c *Call) *Refusal {
 	}
 	if s.Low {
 		return &Refusal{Class: ClassWaiting, Cause: MemText(s.Mem), Next: next}
+	}
+	if !r.inRunningTree(c) && !MemFits(s, c) {
+		return &Refusal{Class: ClassWaiting, Cause: FitText(s, c), Next: next}
 	}
 	if head, on := Drain(s, s.now); on {
 		calls, leases := Outside(s, head)
@@ -705,6 +716,43 @@ func RunText(c *Call) string {
 // is" (I21).
 func MemText(m Reading) string {
 	return fmt.Sprintf("memory: %s available, floor %s; new work waits until %s is", GiB(m.Avail), GiB(m.Floor), GiB(m.Resume()))
+}
+
+// Pending is the memory the running calls from outside every running tree
+// are still expected to take (I21): each one's recorded peak (Call.Mem)
+// less what the last reading saw its tree use. A call no reading has seen
+// yet counts whole: on 9 Dec OVH let in about 25 heavy runs at once, each
+// above the floor when it opened and none yet near its peak, and one was
+// OOM-killed.
+func Pending(s *State) Bytes {
+	var p Bytes
+	for _, c := range s.Calls {
+		if c.Mem > 0 && Running(s, c) && !InRunningTree(s, c) {
+			p += max(0, c.Mem-s.Mem.Used[c.ID])
+		}
+	}
+	return p
+}
+
+// MemFits: c's recorded peak fits in the memory available above the floor
+// once the running calls take what they are still expected to (Pending).
+// A run whose peak is not recorded fits, as one does with no floor; and
+// so does any run while nothing running is expected to take more, so a run
+// bigger than the room still runs once the others are past their peaks.
+func MemFits(s *State, c *Call) bool {
+	m := s.Mem
+	if m.Floor == 0 || c.Mem <= 0 {
+		return true
+	}
+	p := Pending(s)
+	return p == 0 || m.Avail-p-c.Mem >= m.Floor
+}
+
+// FitText is a wait on memory by recorded use in a waiting line: "memory:
+// 9.0 GiB available, floor 3.1 GiB; running work is expected to take 4.0
+// GiB more, and this run 3.5 GiB" (I21).
+func FitText(s *State, c *Call) string {
+	return fmt.Sprintf("memory: %s available, floor %s; running work is expected to take %s more, and this run %s", GiB(s.Mem.Avail), GiB(s.Mem.Floor), GiB(Pending(s)), GiB(c.Mem))
 }
 
 // GiB is b in GiB, to a tenth: "2.9 GiB".

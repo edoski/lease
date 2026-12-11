@@ -352,6 +352,9 @@ func (s *Sim) runCall(owner core.OwnerURI, parent *cli) {
 	if s.rng.IntN(4) > 0 {
 		call.CPU = core.Milli(100 + s.rng.IntN(7000)) // work.json knows it: a quiet hold admits beside its reserve by it (I18)
 	}
+	if s.rng.IntN(2) == 0 {
+		call.Mem = core.Bytes(256<<20 + s.rng.Int64N(8<<30-256<<20)) // memory.json knows its peak: it waits until that fits (I21)
+	}
 	if _, light := c.ask.(core.Light); light {
 		switch s.rng.IntN(5) {
 		case 0:

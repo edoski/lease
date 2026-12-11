@@ -325,6 +325,7 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	if len(r.Work) <= maxWork {
 		call.Work = r.Work
 		call.CPU = d.works().use[r.Work] // what it used when it last ran: a quiet hold admits by it (I18)
+		call.Mem = d.mems().use[r.Work]  // and the memory it peaked at: every new run admits by it (I21)
 	}
 	var ask core.Ask = core.Light{}
 	if r.Urgent != "" {

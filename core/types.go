@@ -587,6 +587,7 @@ type Call struct {
 	Slot      *Slot   `json:",omitempty"` // --slot: the named slot its command runs in (I23); nil for none
 	StopCLI   bool    `json:",omitempty"` // an ended call's record: it ended for its owner's Ended read while its CLI lived, so its stop, retried too, stops the CLI (I23)
 	CPU       Milli   `json:",omitempty"` // what its work used when it last ran: work.json's p90 for its key at its open (§4.4); 0 unknown
+	Mem       Bytes   `json:",omitempty"` // the memory its work's tree peaked at when it last ran: memory.json's for its key at its open (I21); 0 unknown
 }
 
 // Slot is a run's named slot (§4.4, I23): a unit of the machine that at
@@ -621,6 +622,10 @@ type Reading struct {
 	Avail Bytes
 	Floor Bytes
 	Cores int // the machine's logical cores: what a quiet call's reserve leaves to other work (I18); 0 unknown
+	// Used is the memory each running call's tree used at the sampler's
+	// last reading, by the call at its root (I21); a call it has not read
+	// is missing. Never changed in place: each reading is a new map.
+	Used map[CallID]Bytes
 }
 
 // Resume is where a wait on memory ends once a reading fell below the

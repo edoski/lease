@@ -67,9 +67,10 @@ type Platform interface {
 	// CPU is the machine's CPU time since boot, summed over its cores, in
 	// the OS's ticks: an interval's idle share is read from two readings.
 	CPU() (CPUTimes, error)
-	// CallCPU is, for each call, the CPU time its marked processes used,
-	// with what the children they reaped used, from one scan (§4.4).
-	CallCPU(calls []core.CallID) (map[core.CallID]time.Duration, error)
+	// CallUse is, for each call, the CPU time its marked processes used,
+	// with what the children they reaped used, and the memory they hold
+	// now, from one scan (§4.4, I21).
+	CallUse(calls []core.CallID) (map[core.CallID]Use, error)
 	// ProcCPU is, for each live process that is a member of one of calls
 	// or of a lease keyed in keys, its CPU time with what the children it
 	// reaped used, by handle, from one scan. A quiet hold reads its own
@@ -94,6 +95,14 @@ type Mem struct {
 type CPUTimes struct {
 	Cores      int
 	Busy, Idle uint64
+}
+
+// Use is what a call's processes used: their CPU time, with what the
+// children they reaped used, and the memory they hold now (macOS: each
+// one's physical footprint; Linux: its resident set).
+type Use struct {
+	CPU time.Duration
+	Mem core.Bytes
 }
 
 // SpawnSpec is one process to start in a step's unit.
