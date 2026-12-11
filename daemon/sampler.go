@@ -50,6 +50,7 @@ type sampler struct {
 	own    map[core.ProcHandle]time.Duration
 	ownOf  core.CallID
 	beside map[core.CallID][]core.Milli // each interval of a quiet call's hold after its first: the machine's busy beyond its own tree and leases
+	spare  map[core.CallID]core.Milli   // what each hold left to other work (core.Spare): 0 for the whole machine
 }
 
 // sampling starts the sampler when a call opens, stops it when none is
@@ -69,6 +70,7 @@ func (d *Daemon) sampling() {
 	for id := range s.beside {
 		if st.Calls[id] == nil {
 			delete(s.beside, id)
+			delete(s.spare, id)
 		}
 	}
 	switch open := len(st.Calls) > 0; {
@@ -97,6 +99,10 @@ func (d *Daemon) tick(gen uint64) {
 	for _, id := range slices.Sorted(maps.Keys(st.Calls)) {
 		if _, ok := st.Calls[id].Admission.(core.QuietHeld); ok {
 			held = id
+			if s.spare == nil {
+				s.spare = map[core.CallID]core.Milli{}
+			}
+			s.spare[id] = core.Spare(st, st.Calls[id])
 		}
 		if st.Calls[id].Work == "" || !core.Running(st, st.Calls[id]) {
 			continue
@@ -169,11 +175,11 @@ func (d *Daemon) readMemory() {
 func (d *Daemon) memory(m platform.Mem, err error) {
 	if err != nil {
 		d.logf("memory: %v", err)
-		d.deliver(core.Memory{Now: d.now()})
+		d.deliver(core.Memory{Now: d.now(), Reading: core.Reading{Cores: d.p.Load().Cores}})
 		return
 	}
 	floor, _ := d.cfg.Floor(m.Total) // checked when the config loaded
-	d.deliver(core.Memory{Now: d.now(), Reading: core.Reading{Avail: m.Avail, Floor: floor}})
+	d.deliver(core.Memory{Now: d.now(), Reading: core.Reading{Avail: m.Avail, Floor: floor, Cores: d.p.Load().Cores}})
 }
 
 // sampled turns two readings into the interval's use, by tree, and the
@@ -228,12 +234,14 @@ func (d *Daemon) sampled(now time.Time, cpu platform.CPUTimes, trees map[core.Ca
 }
 
 // besideWarn is a quiet call's line at its end about the other work that
-// ran while it held the machine (I18): work lease did not start, which it
-// never stops or slows, and lease work a hold does not keep out, such as
-// an exec or a leased server. It can only mark the timing. It warns once
-// that work kept a whole core busy on average, a core the timing did not
-// have, and logs every hold's reading. A hold the daemon restarted during
-// reads from the restart on.
+// ran while it held its reserve (I18): work lease did not start, which it
+// never stops or slows, lease work a hold does not keep out, such as an
+// exec or a leased server, and the runs it let in beside its reserve. It
+// can only mark the timing. It warns once that work took a whole core of
+// the reserve on average, a core the timing did not have: busy beyond
+// what the hold left to others (core.Spare; none for the whole machine).
+// It logs every hold's reading. A hold the daemon restarted during reads
+// from the restart on.
 func (d *Daemon) besideWarn(id core.CallID) []string {
 	beside := d.samp.beside[id]
 	if len(beside) == 0 {
@@ -246,11 +254,16 @@ func (d *Daemon) besideWarn(id core.CallID) []string {
 	mean := core.Milli(sum / len(beside))
 	sorted := slices.Sorted(slices.Values(beside))
 	p90 := sorted[(len(sorted)*9+9)/10-1]
-	d.logf("quiet %s: other work used %d milli-cores on average, p90 %d, over %d seconds of its hold", id, mean, p90, len(beside))
-	if mean < 1000 {
+	spare := d.samp.spare[id]
+	d.logf("quiet %s: other work used %d milli-cores on average, p90 %d, over %d seconds of its hold, which left %d to it", id, mean, p90, len(beside), spare)
+	if mean < spare+1000 {
 		return nil
 	}
-	return []string{fmt.Sprintf("quiet disturbed by other work: %s of %d cores busy on average outside its run and its leases while it held the machine (p90 %s); lease stops none of it", cores(mean), d.samp.cpu.Cores, cores(p90))}
+	held := "the machine"
+	if spare > 0 {
+		held = fmt.Sprintf("its reserve of %s", cores(core.Milli(d.samp.cpu.Cores)*1000-spare))
+	}
+	return []string{fmt.Sprintf("quiet disturbed by other work: %s of %d cores busy on average outside its run and its leases while it held %s (p90 %s); lease stops none of it", cores(mean), d.samp.cpu.Cores, held, cores(p90))}
 }
 
 // cores is m in cores, to a tenth: "2.3".

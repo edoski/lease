@@ -115,6 +115,7 @@ func TestV1FixtureConverts(t *testing.T) {
 			jc.Call.Admission = withoutLaterFields(jc.Call.Admission)
 			jc.Call.Work = ""                          // added after v1, with omitempty: quiet's lines name a run by it
 			jc.Call.Slot, jc.Call.StopCLI = nil, false // added after v1, with omitempty: named slots
+			jc.Call.CPU = 0                            // added after v1, with omitempty: a quiet hold's reserve
 			want[i] = jc
 		}
 	}
@@ -158,16 +159,18 @@ func TestV1FixtureConverts(t *testing.T) {
 func withoutLaterFields(a core.Admission) core.Admission {
 	switch a := a.(type) {
 	case core.QuietHeld:
-		a.Drained = false
+		a.Drained, a.Alone = false, false
 		return a
 	case core.Light:
 		if a.Lapsed != nil {
 			h := *a.Lapsed
-			h.Drained = false
+			h.Drained, h.Alone = false, false
 			a.Lapsed = &h
 		}
 		return a
 	case core.QuietWaiting:
+		a.Alone = false
+		return a
 	}
 	return a
 }

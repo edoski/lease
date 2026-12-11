@@ -132,7 +132,7 @@ func run(args []string) int {
 	var targets, ports []string
 	params := map[string]string{}
 	var passed []string
-	quiet, urgent, urgentSet := false, "", false
+	quiet, alone, urgent, urgentSet := false, false, "", false
 	slot, slotSet := "", false
 	max := 0.0
 	mode, placedArg := "", ""
@@ -156,6 +156,8 @@ func run(args []string) int {
 		switch {
 		case a == "--quiet":
 			quiet = true
+		case a == "--alone":
+			alone = true
 		case a == "--urgent" && i+1 < len(pre):
 			i++
 			urgent, urgentSet = pre[i], true
@@ -193,6 +195,9 @@ func run(args []string) int {
 		default:
 			refused("bad params: unexpected word "+a, "")
 		}
+	}
+	if rf := core.CheckAlone(alone, quiet); rf != nil {
+		refuse(rf)
 	}
 	if urgentSet {
 		if rf := core.CheckUrgent(urgent, quiet); rf != nil {
@@ -233,7 +238,7 @@ func run(args []string) int {
 	owner := c.owner()
 	start := time.Now()
 	var load0 *core.LoadStamp
-	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Urgent: urgent, Slot: slot, Work: workOf(cmd), Max: max, Admitted: admitted(c.root), Place: entry, From: pr.from()}
+	open := &wire.Request{Op: wire.OpOpen, Owner: owner, Ports: ports, Quiet: quiet, Alone: alone, Urgent: urgent, Slot: slot, Work: workOf(cmd), Max: max, Admitted: admitted(c.root), Place: entry, From: pr.from()}
 	reattach := func() error {
 		open.Reattach = true // the open was answered: the call was let in
 		rep := c.do(open, nil, nil)

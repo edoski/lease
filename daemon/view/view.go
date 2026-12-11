@@ -260,15 +260,24 @@ func (d View) quiet(st *core.State, c *core.Call) string {
 		}
 		return ", urgent: " + why
 	}
+	keeps := func(alone bool) string { // a hold that keeps the whole machine says nothing more, unless --alone asked for it
+		switch {
+		case core.Spare(st, c) > 0:
+			return fmt.Sprintf(", keeps %d of %d cores", core.Reserve(st, c)/1000, st.Mem.Cores)
+		case alone:
+			return ", alone"
+		}
+		return ""
+	}
 	switch a := c.Admission.(type) {
 	case core.QuietHeld:
-		s := "held " + d.ago(a.Since) + urgent(a.Urgent)
+		s := "held " + d.ago(a.Since) + keeps(a.Alone) + urgent(a.Urgent)
 		if a.Drained {
 			s += ", drained"
 		}
 		return s
 	case core.QuietWaiting:
-		s := fmt.Sprintf("waiting %s%s, %d ahead", d.since(c.Opened), urgent(a.Urgent), slices.Index(st.Queue, c.ID))
+		s := fmt.Sprintf("waiting %s%s%s, %d ahead", d.since(c.Opened), keeps(a.Alone), urgent(a.Urgent), slices.Index(st.Queue, c.ID))
 		if a.Head != 0 {
 			start := a.Head.Add(core.QuietDrainAfter)
 			if d.now() < start {
@@ -490,6 +499,9 @@ func (d View) whyCall(st *core.State, c *core.Call) string {
 			machine := "the machine"
 			if h.Drained {
 				machine = "the drained machine"
+			}
+			if sp := core.Spare(st, held); sp > 0 {
+				machine = fmt.Sprintf("%d of %s's %d cores, and work beside it expects %.1f of the %.1f it leaves", core.Reserve(st, held)/1000, machine, st.Mem.Cores, float64(core.Beside(st, held))/1000, float64(sp)/1000)
 			}
 			fmt.Fprintf(&b, "light, waiting until it ends: quiet %s holds %s: %s, held %s, which lapses in %s\n", held.ID, machine, core.RunText(held), d.ago(h.Since), d.until(h.Since.Add(core.QuietHoldMax)))
 			return b.String()

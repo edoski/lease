@@ -9,9 +9,10 @@ import (
 
 // Admission (§4.4). Light work runs at once. It waits on the queue's head
 // at most its window, LightWaitMax (I17), and on a held quiet until the
-// hold ends. A quiet call is held once no work from outside its tree runs
-// and no light call a hold kept back waits, and for at most QuietHoldMax
-// (I18).
+// hold ends, and only when it does not fit beside the quiet call's reserve
+// (fits). A quiet call is held once the work from outside its tree fits
+// beside its reserve, nothing at all with --alone, and no light call a hold
+// kept back waits, and for at most QuietHoldMax (I18).
 // Quiet calls queue urgent first, then in arrival order, and nothing held
 // is preempted (I19). A head that has waited QuietDrainAfter drains the
 // machine: light work from outside its tree waits until the drain ends,
@@ -44,7 +45,7 @@ func (r *red) memory(m Reading) {
 func (r *red) queue(c *Call, a Ask) {
 	switch a := a.(type) {
 	case QuietWaiting:
-		c.Admission = QuietWaiting{Urgent: a.Urgent}
+		c.Admission = QuietWaiting{Urgent: a.Urgent, Alone: a.Alone}
 	case Light, nil:
 		return
 	}
@@ -96,8 +97,8 @@ func urgency(c *Call) string {
 }
 
 // admit lapses every hold past QuietHoldMax, holds the queue's head once
-// no work from outside its tree runs, refuses a head whose drain ended
-// without that, then answers every call it lets in.
+// the work from outside its tree fits beside its reserve, refuses a head
+// whose drain ended without that, then answers every call it lets in.
 func (r *red) admit() {
 	s := r.s
 	if !s.Low {
@@ -112,6 +113,19 @@ func (r *red) admit() {
 			}
 		}
 	}
+	// Light calls a hold kept back run before the next head is held; once
+	// they run, that head may fit beside them, so it is tried again. A pass
+	// that lets no such call in changes nothing more.
+	r.holdHead()
+	for r.answerLight() {
+		r.holdHead()
+	}
+}
+
+// holdHead holds the queue's head once the work from outside its tree fits
+// beside its reserve, and refuses a head whose drain ended without that.
+func (r *red) holdHead() {
+	s := r.s
 	for len(s.Queue) > 0 {
 		if r.held() != nil { // guard:I20
 			break // a head's clocks start only once nothing holds quiet
@@ -123,7 +137,7 @@ func (r *red) admit() {
 			c.Admission = w
 			r.calls = append(r.calls, JournalCall{Call: c.Clone()})
 		}
-		if r.outsideWork(c) { // guard:I18
+		if !r.roomFor(c) { // guard:I18
 			if req, asked := s.CallWaits[c.ID]; asked && s.now >= w.Head.Add(QuietDrainAfter+QuietDrainMax) { // guard:I20
 				r.undrained(c, w, req)
 				continue
@@ -136,10 +150,17 @@ func (r *red) admit() {
 		if s.Low { // guard:I21
 			break // the head waits for memory as all new work does; its --max bounds the wait (I12)
 		}
-		c.Admission = QuietHeld{Since: s.now, Urgent: w.Urgent, Drained: s.now >= w.Head.Add(QuietDrainAfter)}
+		c.Admission = QuietHeld{Since: s.now, Urgent: w.Urgent, Drained: s.now >= w.Head.Add(QuietDrainAfter), Alone: w.Alone}
 		s.Queue = s.Queue[1:]
 		r.calls = append(r.calls, JournalCall{Call: c.Clone()})
 	}
+}
+
+// answerLight answers every waiting call admission lets in, and reports
+// whether it let in a run from outside every running tree while the head
+// waited with nothing held: one the head must now fit beside.
+func (r *red) answerLight() bool {
+	s := r.s
 	ids := make([]CallID, 0, len(s.CallWaits))
 	for id := range s.CallWaits {
 		ids = append(ids, id)
@@ -147,6 +168,7 @@ func (r *red) admit() {
 	slices.Sort(ids)
 	held, window, drain := r.held(), r.window(), r.drain()
 	r.grantSlots(held, window, drain)
+	beside := false
 	for _, id := range ids {
 		c := s.Calls[id]
 		if c == nil || c.Exec != "" {
@@ -163,11 +185,13 @@ func (r *red) admit() {
 			if !slotHeld(c) { // guard:I23
 				continue // it waits for its slot
 			}
+			beside = beside || len(s.Queue) > 0 && held == nil && !r.inRunningTree(c)
 		}
 		req := s.CallWaits[id]
 		delete(s.CallWaits, id)
 		r.reply(Reply{Req: req, Ports: c.Ports})
 	}
+	return beside
 }
 
 // unpark lets in each exec that opened while the floor held: it uses its
@@ -194,15 +218,16 @@ func (r *red) unpark() {
 	}
 }
 
-// lightAdmitted: light work runs unless quiet work holds it back. A drain
-// holds it back until the drain ends (I20), and a hold for its whole
-// length (I18): a timing run's machine refilled after a few seconds gives
-// the timing nothing. The queue's head holds back only the light calls
-// that open in its window (I17); one a hold kept back opened before the
-// head got there, and runs before the head is held (keptBack). Inside a
-// running call's tree light work always runs (I15). held, window and
-// drain are read once per pass: answering a light call changes none of
-// them.
+// lightAdmitted: light work runs unless quiet work holds it back, and quiet
+// work holds back only what does not fit beside its reserve (fits). A
+// drain holds it back until the drain ends (I20), and a hold for its whole
+// length (I18): a timing run's reserve taken by a refill after a few
+// seconds gives the timing nothing. The queue's head holds back only the
+// light calls that open in its window (I17); one a hold kept back opened
+// before the head got there, and runs before the head is held (keptBack).
+// Inside a running call's tree light work always runs (I15). held, window
+// and drain are read once per pass; fits reads the calls answered before
+// it in the pass as running.
 func (r *red) lightAdmitted(c *Call, held *Call, window, drain bool) bool {
 	if r.inRunningTree(c) { // guard:I15
 		return true
@@ -211,18 +236,93 @@ func (r *red) lightAdmitted(c *Call, held *Call, window, drain bool) bool {
 		return false
 	}
 	if drain { // guard:I20
-		return false
+		head, _ := Drain(r.s, r.s.now)
+		return r.fits(head, c)
 	}
 	if held != nil { // guard:I18
-		return false
+		return r.fits(held, c)
 	}
 	if !window {
 		return true
 	}
-	if w, _ := r.s.Calls[r.s.Queue[0]].Admission.(QuietWaiting); c.Opened < w.Head { // guard:I17
+	head := r.s.Calls[r.s.Queue[0]]
+	if w, _ := head.Admission.(QuietWaiting); c.Opened < w.Head { // guard:I17
 		return true
 	}
+	return r.fits(head, c)
+}
+
+// Reserve is the cores quiet call q keeps for its timing (§4.4, I18): what
+// its work used when it last ran, work.json's p90 for its key, rounded up
+// to whole cores, and one core more for the machine's own processes. It is
+// the whole machine for --alone, for work lease has not recorded, and on a
+// machine whose cores the last reading did not give.
+func Reserve(s *State, q *Call) Milli {
+	whole := Milli(s.Mem.Cores) * 1000
+	if alone(q) || q.CPU <= 0 || whole <= 0 {
+		return whole
+	}
+	return min(whole, (q.CPU+999)/1000*1000+1000)
+}
+
+// alone: q asked for the whole machine (--alone).
+func alone(q *Call) bool {
+	switch a := q.Admission.(type) {
+	case QuietWaiting:
+		return a.Alone
+	case QuietHeld:
+		return a.Alone
+	case Light:
+	}
 	return false
+}
+
+// Spare is what quiet call q leaves to work from outside its tree: the
+// machine's cores less its reserve, 0 when it keeps the whole machine.
+func Spare(s *State, q *Call) Milli {
+	return max(0, Milli(s.Mem.Cores)*1000-Reserve(s, q))
+}
+
+// Beside is the use expected of the work from outside q's tree that runs
+// now: each run from outside every running tree at what its work used when
+// it last ran (its tree's runs are in that), one core for a run lease has
+// not recorded, and one core for each lease starting.
+func Beside(s *State, q *Call) Milli {
+	calls, leases := Outside(s, q)
+	var sum Milli
+	for _, c := range calls {
+		if !InRunningTree(s, c) {
+			sum += Expect(c)
+		}
+	}
+	return sum + Milli(len(leases))*1000
+}
+
+// Expect is what run c is expected to use: its work's last p90, one core
+// when lease has not recorded it.
+func Expect(c *Call) Milli {
+	if c.CPU > 0 {
+		return c.CPU
+	}
+	return 1000
+}
+
+// roomFor: quiet call q may be held now: nothing from outside its tree
+// runs, or what runs fits in what its reserve leaves (I18).
+func (r *red) roomFor(q *Call) bool {
+	if !r.outsideWork(q) {
+		return true
+	}
+	sp := Spare(r.s, q)
+	return sp > 0 && Beside(r.s, q) <= sp
+}
+
+// fits: light call c may run beside quiet call q, held or at the head:
+// what runs from outside q's tree and c together fit in what q's reserve
+// leaves (I18).
+func (r *red) fits(q, c *Call) bool {
+	sp := Spare(r.s, q)
+	return sp > 0 && Beside(r.s, q)+Expect(c) <= sp
 }
 
 // keptBack: a light call from outside every running tree waits that opened
@@ -411,6 +511,16 @@ func CheckUrgent(why string, quiet bool) *Refusal {
 	return nil
 }
 
+// CheckAlone refuses --alone on a run that is not quiet: only a quiet run
+// holds the machine, so only it can keep all of it.
+func CheckAlone(alone, quiet bool) *Refusal {
+	if alone && !quiet {
+		return &Refusal{Class: ClassRefused, Cause: "bad params: --alone keeps the whole machine for a quiet run; a plain run holds none of it",
+			Next: "lease run -- <cmd…>, or lease run --quiet --alone -- <cmd…> for a timing that needs the machine to itself"}
+	}
+	return nil
+}
+
 // quietWaiting is a quiet call's line at --max: its place, and what the
 // queue waits for, named: the hold or the head ahead of it, or the head's
 // outside work, each with its pid, command, owner and age.
@@ -434,6 +544,9 @@ func (r *red) quietWaiting(c *Call, w QuietWaiting) *Refusal {
 			cause += fmt.Sprintf("; the head is %s, waiting %s there on %d running outside it", RunText(head), duration(since(s.now, hw.Head)), n)
 		case n > 0:
 			cause += fmt.Sprintf(", %d running outside it: %s", n, outsideText(s, calls, leases))
+			if sp := Spare(s, c); sp > 0 {
+				cause += fmt.Sprintf("; they expect %s of the %s cores its reserve of %s leaves", cores(Beside(s, c)), cores(sp), cores(Reserve(s, c)))
+			}
 		default:
 			cause += ", 0 running outside it"
 		}
@@ -473,18 +586,40 @@ func (r *red) lightWaiting(c *Call) *Refusal {
 	if head, on := Drain(s, s.now); on {
 		calls, leases := Outside(s, head)
 		return &Refusal{Class: ClassWaiting, Next: "lease why " + string(head.ID) + ", or " + next,
-			Cause: fmt.Sprintf("draining for quiet: %d running; the head is %s, waiting %s", len(calls)+len(leases), RunText(head), duration(since(s.now, head.Opened)))}
+			Cause: fmt.Sprintf("draining for quiet: %d running; the head is %s, waiting %s%s", len(calls)+len(leases), RunText(head), duration(since(s.now, head.Opened)), besideText(s, head, c))}
 	}
 	if h := r.held(); h != nil {
 		a := h.Admission.(QuietHeld)
 		machine := "the machine"
+		if Spare(s, h) > 0 {
+			machine = fmt.Sprintf("%s of %d cores", cores(Reserve(s, h)), s.Mem.Cores)
+		}
 		if a.Drained {
-			machine = "the drained machine"
+			machine = "the drained " + strings.TrimPrefix(machine, "the ")
 		}
 		return &Refusal{Class: ClassWaiting, Next: "lease why " + string(h.ID) + ", or " + next,
-			Cause: fmt.Sprintf("quiet: %s, holds %s for %s, at most %s more", RunText(h), machine, duration(since(s.now, a.Since)), duration(since(a.Since.Add(QuietHoldMax), s.now)))}
+			Cause: fmt.Sprintf("quiet: %s, holds %s for %s, at most %s more%s", RunText(h), machine, duration(since(s.now, a.Since)), duration(since(a.Since.Add(QuietHoldMax), s.now)), besideText(s, h, c))}
 	}
 	return Refuse(ClassWaiting, "quiet")
+}
+
+// besideText is why light call c does not fit beside quiet call q, for its
+// waiting line: what runs beside q's reserve and what c needs; "" when q
+// keeps the whole machine.
+func besideText(s *State, q, c *Call) string {
+	sp := Spare(s, q)
+	if sp <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("; work beside it expects %s of the %s cores it leaves, and this run %s", cores(Beside(s, q)), cores(sp), cores(Expect(c)))
+}
+
+// cores is m in cores, to a tenth: "2.3", "12".
+func cores(m Milli) string {
+	if m%1000 == 0 {
+		return fmt.Sprintf("%d", m/1000)
+	}
+	return fmt.Sprintf("%.1f", float64(m)/1000)
 }
 
 // Command is a run's command head in a line, from its work key: its

@@ -296,6 +296,7 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 	call := core.Call{ID: id, CLI: peer, Owner: owner, Admitted: core.CallID(r.Admitted)}
 	if len(r.Work) <= maxWork {
 		call.Work = r.Work
+		call.CPU = d.works().use[r.Work] // what it used when it last ran: a quiet hold admits by it (I18)
 	}
 	var ask core.Ask = core.Light{}
 	if r.Urgent != "" {
@@ -305,8 +306,13 @@ func (d *Daemon) open(c *wire.Conn, peer core.ProcHandle, r *wire.Request, fds [
 			return
 		}
 	}
+	if rf := core.CheckAlone(r.Alone, r.Quiet); rf != nil {
+		closeFds(fds)
+		d.refuse(c, r, rf)
+		return
+	}
 	if r.Quiet {
-		ask = core.QuietWaiting{Urgent: r.Urgent}
+		ask = core.QuietWaiting{Urgent: r.Urgent, Alone: r.Alone}
 	}
 	if r.Slot != "" {
 		if rf := core.CheckSlot(r.Slot, r.Quiet, r.Exec != ""); rf != nil {

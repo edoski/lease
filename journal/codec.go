@@ -76,6 +76,7 @@ type wCall struct {
 	Work     string          `json:"Work,omitempty"`
 	Slot     *core.Slot      `json:"Slot,omitempty"`
 	StopCLI  bool            `json:"StopCLI,omitempty"`
+	CPU      core.Milli      `json:"CPU,omitempty"`
 }
 
 // A Proc, Job or Need with its interface field replaced by a union; the
@@ -191,7 +192,7 @@ func callOut(c *core.Call) *wCall {
 	return &wCall{
 		ID: c.ID, CLI: c.CLI, Owner: ownerOut(c.Owner), Admitted: c.Admitted, Exec: c.Exec,
 		Uses: c.Uses, Ports: c.Ports, Quiet: admissionOut(c.Admission), Stuck: c.Stuck, Opened: c.Opened, Work: c.Work,
-		Slot: c.Slot, StopCLI: c.StopCLI,
+		Slot: c.Slot, StopCLI: c.StopCLI, CPU: c.CPU,
 	}
 }
 
@@ -445,7 +446,7 @@ func callIn(w *wCall) (core.Call, error) {
 	if err != nil {
 		return core.Call{}, err
 	}
-	c := core.Call{ID: w.ID, CLI: w.CLI, Owner: owner, Admitted: w.Admitted, Exec: w.Exec, Uses: w.Uses, Ports: w.Ports, Stuck: w.Stuck, Opened: w.Opened, Work: w.Work, Slot: w.Slot, StopCLI: w.StopCLI}
+	c := core.Call{ID: w.ID, CLI: w.CLI, Owner: owner, Admitted: w.Admitted, Exec: w.Exec, Uses: w.Uses, Ports: w.Ports, Stuck: w.Stuck, Opened: w.Opened, Work: w.Work, Slot: w.Slot, StopCLI: w.StopCLI, CPU: w.CPU}
 	c.Admission, err = admissionIn(w.Quiet)
 	return c, err
 }

@@ -5,7 +5,7 @@
 // everything it made. It touches no process, cluster, container or port it
 // did not start.
 //
-//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
+//	go run ./scripts/l8check [-legs idle,dropenv,shedport,execkill,e3,faults,quiet,reserve,journal,bench,memory,eve,gtm] [-eve DIR] [-gtm DIR]
 //
 // Legs:
 //   - idle: with nothing leased, an activation exits and leaves zero processes.
@@ -21,6 +21,9 @@
 //     lease run, Chrome and ffmpeg inside its tree without waiting on
 //     itself; a plain lease run waits until it ends, never beside it; a
 //     process outside lease does not wait.
+//   - reserve: a quiet run whose work.json records one core keeps two of
+//     the machine's cores, and a plain run starts beside it at once; with
+//     --alone it keeps the whole machine, and the plain run waits it out.
 //   - journal: a journal whose tail is zeros, as ext4 leaves it after a
 //     hard reboot, starts and keeps the cut beside it; one holding a record
 //     a newer release wrote cannot start, and lease run hears why at once.
@@ -57,7 +60,7 @@ import (
 )
 
 var (
-	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
+	legsFlag  = flag.String("legs", "idle,dropenv,shedport,execkill,e3,shadow,faults,quiet,reserve,journal,bench,memory", "legs to run, comma-separated (add eve,gtm with -eve, -gtm)")
 	rootFlag  = flag.String("root", "", "the test root; default ~/.lx/l8c (short, for socket paths)")
 	labelFlag = flag.String("label", "", "the activation's label; default dev.lease.test.l8c (Mac), leasel8c (Linux)")
 	eveDir    = flag.String("eve", "", "a scratch checkout of eve with apps/server installed")
@@ -138,6 +141,7 @@ var legs = map[string]func(*h) error{
 	"e3":       legE3,
 	"faults":   legFaults,
 	"quiet":    legQuiet,
+	"reserve":  legReserve,
 	"journal":  legJournal,
 	"bench":    legBench,
 	"eve":      legEve,
@@ -1065,6 +1069,82 @@ func legQuiet(t *h) error {
 	}
 	fmt.Printf("  quiet call of %v with a get, a nested run and %v in its tree took %v; the plain run waited %ds on it; the outside render ran in %v; %s",
 		*quietDur, extra, qd.Round(time.Second), rsec-rOpen.Unix(), oTook.Round(time.Millisecond), lastLine(qout.String()))
+	return nil
+}
+
+// ---------- reserve ----------
+
+// legReserve: a quiet run keeps the cores its recorded work needs, not the
+// machine; --alone keeps the machine.
+func legReserve(t *h) error {
+	if err := t.zero(); err != nil { // the next activation reads work.json below
+		return err
+	}
+	path := filepath.Join(t.root, "work.json")
+	book := map[string]int{}
+	if b, err := os.ReadFile(path); err == nil {
+		json.Unmarshal(b, &book)
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		return err
+	}
+	sh, _ := filepath.Abs("/bin/sh")
+	book[sleep+" 25"] = 900 // one core, so a reserve of two
+	book[sh+" -c"] = 500
+	b, _ := json.Marshal(book)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		return err
+	}
+	for _, alone := range []bool{false, true} {
+		args := []string{"run", "--quiet", "--max", "600"}
+		if alone {
+			args = append(args, "--alone")
+		}
+		q := exec.Command(t.bin, append(args, "--", "sleep", "25")...)
+		q.Env, q.Dir = t.env, t.co
+		var qout bytes.Buffer
+		q.Stdout, q.Stderr = &qout, &qout
+		t0 := time.Now()
+		if err := q.Start(); err != nil {
+			return err
+		}
+		held := ""
+		for time.Since(t0) < 10*time.Second && held == "" {
+			time.Sleep(200 * time.Millisecond)
+			ls, _ := t.lease("ls", "--all")
+			for _, l := range strings.Split(ls, "\n") {
+				if strings.Contains(l, "quiet:") && strings.Contains(l, "held") {
+					held = strings.TrimSpace(l)
+				}
+			}
+		}
+		if held == "" {
+			q.Process.Kill()
+			q.Wait()
+			return fmt.Errorf("the quiet run (alone %v) is not held 10s after its open: %s", alone, qout.String())
+		}
+		rOpen := time.Now()
+		out, err := t.lease("run", "--max", "600", "--", "/bin/sh", "-c", "true")
+		waited := time.Since(rOpen)
+		if err != nil {
+			q.Wait()
+			return fmt.Errorf("the plain run: %v: %s", err, out)
+		}
+		if err := q.Wait(); err != nil {
+			return fmt.Errorf("the quiet run: %v: %s", err, qout.String())
+		}
+		qEnd := time.Since(rOpen)
+		fmt.Printf("  %s\n  a plain run beside it waited %v; the quiet run ended %v after its open\n", held, waited.Round(100*time.Millisecond), qEnd.Round(100*time.Millisecond))
+		switch {
+		case !alone && waited > 5*time.Second:
+			return fmt.Errorf("a plain run of half a core waited %v beside a quiet run that keeps two cores: want it to start at once", waited.Round(time.Second))
+		case !alone && !strings.Contains(held, "keeps 2 of "):
+			return fmt.Errorf("the quiet run recorded at one core shows no reserve of two: %s", held)
+		case alone && waited < qEnd-3*time.Second:
+			return fmt.Errorf("a plain run started %v after its open beside a quiet --alone run that ended %v after it: want it to wait it out", waited.Round(time.Second), qEnd.Round(time.Second))
+		}
+	}
 	return nil
 }
 
