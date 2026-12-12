@@ -128,7 +128,9 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 		CASE WHEN event_type LIKE 'thread.%' THEN json_extract(payload_json, '$.settledOverride') END,
 		CASE WHEN event_type LIKE 'thread.%' THEN json_extract(payload_json, '$.settledAt') IS NULL AND json_extract(payload_json, '$.deletedAt') IS NULL END,
 		CASE WHEN event_type = 'subagent.updated' THEN json_extract(payload_json, '$.nativeTaskRef.nativeId') END,
-		CASE WHEN event_type = 'subagent.updated' THEN json_extract(payload_json, '$.status') END,
+		CASE WHEN event_type IN ('subagent.updated','provider-turn.updated') THEN json_extract(payload_json, '$.status') END,
+		CASE WHEN event_type IN ('subagent.updated','provider-turn.updated') THEN json_extract(payload_json, '$.startedAt') END,
+		CASE WHEN event_type IN ('subagent.updated','provider-turn.updated') THEN json_extract(payload_json, '$.completedAt') END,
 		CASE WHEN event_type = 'subagent.updated' THEN json_extract(payload_json, '$.childThreadId') END,
 		CASE WHEN event_type = 'turn-item.updated' THEN json_extract(payload_json, '$.type') END,
 		occurred_at,
@@ -158,10 +160,11 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 	for rows.Next() {
 		var seq int64
 		var id, typ string
+		var start, finish sql.NullString
 		var title, kind, settled, agent, status, child, itemType, runID, runStatus, message sql.NullString
 		var at string
 		var deleted, open, migrated sql.NullBool
-		check.Must(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &child, &itemType, &at, &migrated, &runID, &runStatus, &message))
+		check.Must(rows.Scan(&seq, &id, &typ, &title, &deleted, &kind, &settled, &open, &agent, &status, &start, &finish, &child, &itemType, &at, &migrated, &runID, &runStatus, &message))
 		rep.events++
 		rep.maxSeq = seq
 		if !seen[id] {
@@ -224,11 +227,8 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 			}
 			helpers[k] = status.String
 			if child.Valid {
-				ended := false
-				if p, ok := helperPhase[status.String]; ok && p == t3.Ended {
-					ended = true
-				}
-				byChild[child.String] = helperState{ended: ended, at: at, agent: agent.String}
+				byChild[child.String] = helperState{status: status.String, at: at, agent: agent.String,
+					start: start.String, finish: finish.String}
 			}
 		}
 		// A helper's own thread doing work while the helper reads ended. Its
@@ -237,7 +237,12 @@ func replay(ctx context.Context, db *sql.DB) *replayed {
 		// 4 Dec, nothing else after it), so neither is work: any message
 		// within 5 s, or the result message within a minute. A tool call, a
 		// run, and any other message after 5 s still are.
-		if h, ok := byChild[id]; ok && h.ended && work[typ] && !migrated.Bool {
+		if h, ok := byChild[id]; ok && helperPhase[h.status] == t3.Ended && work[typ] && !migrated.Bool {
+			// T3 can record the provider's final turn after closing the helper.
+			// Compare the work's timestamps, not the delivery delay.
+			if typ == "provider-turn.updated" && status.String == "completed" && h.coversCompletion(start.String, finish.String) {
+				continue
+			}
 			after := seconds(h.at, at)
 			result := strings.HasSuffix(message.String, "task%3A"+url.PathEscape(h.agent)+"%3Aresult") && after < 60
 			trailing := (typ == "message.updated" || itemType.String == "assistant_message") && (after < 5 || result)
@@ -268,7 +273,7 @@ func (rep *replayed) print() bool {
 	fmt.Printf("- stop requests (run_interrupt_request) on a thread that read ended, with no run in flight: %d (no work)\n", rep.stopRequests)
 	fmt.Printf("- deletes are judged by the delete event's own snapshot; the snapshot's deletedAt is the field both sides read\n")
 	fmt.Printf("- helpers: %d subagent updates\n", rep.helperEvents)
-	fmt.Printf("  - **work in a helper's own thread while it read ended (messages within 5 s of its end, and its result message's rewrites within a minute, excepted): %d**\n", len(rep.helperWorked))
+	fmt.Printf("  - **work in a helper's own thread while it read ended (excluding trailing messages and already completed turns): %d**\n", len(rep.helperWorked))
 	list(rep.helperWorked)
 	fmt.Printf("  - an ended helper running again, a resumed subagent (it reads active again, so a shed lease resumes at its next use; no delete): %d\n", len(rep.helperResumed))
 	list(rep.helperResumed)
@@ -523,8 +528,18 @@ func size(p string) string {
 }
 
 type helperState struct {
-	ended     bool
-	at, agent string
+	status, at, agent string
+	start, finish     string
+}
+
+func (h helperState) coversCompletion(start, finish string) bool {
+	if h.status != "completed" || start != h.start {
+		return false
+	}
+	from, err1 := time.Parse(time.RFC3339Nano, start)
+	to, err2 := time.Parse(time.RFC3339Nano, finish)
+	end, err3 := time.Parse(time.RFC3339Nano, h.finish)
+	return err1 == nil && err2 == nil && err3 == nil && !to.Before(from) && !to.After(end)
 }
 
 // deciding folds a thread's run statuses the way lease-t3 reads its runs.
